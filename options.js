@@ -118,6 +118,7 @@ const ui = {
   bridgeUrl: document.getElementById("bridgeUrl"),
   t3Url: document.getElementById("t3Url"),
   ollamaUrl: document.getElementById("ollamaUrl"),
+  llamaCppUrl: document.getElementById("llamaCppUrl"),
   opencodeServeUrl: document.getElementById("opencodeServeUrl"),
   tagTemplate: document.getElementById("tagTemplate"),
   autoSync: document.getElementById("autoSync"),
@@ -173,6 +174,7 @@ function hydrateForm() {
   ui.bridgeUrl.value = settings.bridgeUrl || DEFAULTS.bridgeUrl;
   ui.t3Url.value = settings.t3Url || DEFAULTS.t3Url;
   ui.ollamaUrl.value = settings.ollamaUrl || DEFAULTS.ollamaUrl;
+  ui.llamaCppUrl.value = settings.llamaCppUrl || DEFAULTS.llamaCppUrl;
   ui.opencodeServeUrl.value = settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl;
   ui.openaiBaseUrl.value = settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl;
   ui.openaiKey.value = apiKeys["openai-api"] || "";
@@ -386,6 +388,7 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
   const bridgeUrl = (ui.bridgeUrl.value.trim() || settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
   const t3Url = (ui.t3Url.value.trim() || settings.t3Url || DEFAULTS.t3Url).replace(/\/$/, "");
   const ollamaUrl = (ui.ollamaUrl.value.trim() || settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
+  const llamaCppUrl = (ui.llamaCppUrl.value.trim() || settings.llamaCppUrl || DEFAULTS.llamaCppUrl).replace(/\/$/, "");
 
   const bridgeData = await fetchJson(`${bridgeUrl}/api/discover`, 3000);
 
@@ -406,7 +409,9 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
       const prev = nextConfigured[agent.id] || {};
       nextConfigured[agent.id] = {
         enabled: prev.enabled !== undefined ? prev.enabled : Boolean(agent.installed),
-        model: prev.model || (agent.id === "ollama" && agent.models?.[0] ? agent.models[0] : ""),
+        model:
+          prev.model ||
+          ((agent.id === "ollama" || agent.id === "llamacpp") && agent.models?.[0] ? agent.models[0] : ""),
         name: agent.name,
         browseConfigured: Boolean(agent.browseConfigured),
         supportsNativeChat: Boolean(agent.supportsNativeChat),
@@ -455,14 +460,18 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
       ui.onboardingBridgeBadge.textContent = "Bridge offline";
       ui.onboardingBridgeBadge.className = "badge is-warn";
     }
-    const [t3Up, ollamaData, relayUp] = await Promise.all([
+    const [t3Up, ollamaData, llamaCppData, relayUp] = await Promise.all([
       probeReachable(t3Url, 1500),
       fetchJson(`${ollamaUrl}/api/tags`, 1500),
+      fetchJson(`${llamaCppUrl}/v1/models`, 1500),
       probeReachable("http://127.0.0.1:19988/status", 1200),
     ]);
 
     const ollamaModels = Array.isArray(ollamaData?.models)
       ? ollamaData.models.map((m) => m.name).filter(Boolean)
+      : [];
+    const llamaCppModels = Array.isArray(llamaCppData?.data || llamaCppData?.models)
+      ? (llamaCppData.data || llamaCppData.models).map((m) => m.id || m.name).filter(Boolean)
       : [];
 
     const fallbackAgents = AGENT_CATALOG.map((a) => {
@@ -496,6 +505,21 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
           running: up,
           models: ollamaModels,
           statusNote: up ? `Running (${ollamaModels.length} model(s))` : "Not reachable",
+          browseConfigured: up,
+        };
+      }
+      if (a.id === "llamacpp") {
+        const up = Boolean(llamaCppData);
+        return {
+          ...a,
+          installed: up,
+          running: up,
+          models: llamaCppModels,
+          statusNote: up
+            ? llamaCppModels.length > 0
+              ? `Running (${llamaCppModels.length} model(s))`
+              : "Server running"
+            : "Not reachable",
           browseConfigured: false,
         };
       }
@@ -586,7 +610,12 @@ function renderAgentList(agents) {
       browseBadge.textContent = "Tab context";
     } else if (agent.browseConfigured) {
       browseBadge.className = "badge badge-ok";
-      browseBadge.textContent = agent.browseSupport === "builtin+mcp" ? "Browse (built-in/MCP)" : "Browse MCP ready";
+      browseBadge.textContent =
+        agent.browseSupport === "builtin+mcp"
+          ? "Browse (built-in/MCP)"
+          : agent.browseSupport === "extension"
+            ? "Browser tools"
+            : "Browse MCP ready";
     } else if (agent.installed) {
       browseBadge.className = "badge badge-warn";
       browseBadge.textContent = "Browse not linked";
@@ -774,11 +803,13 @@ async function onSave(event) {
   let bridgeUrl;
   let t3Url;
   let ollamaUrl;
+  let llamaCppUrl;
   let opencodeServeUrl;
   try {
     bridgeUrl = normalizeT3Url(ui.bridgeUrl.value);
     t3Url = normalizeT3Url(ui.t3Url.value);
     ollamaUrl = normalizeT3Url(ui.ollamaUrl.value);
+    llamaCppUrl = normalizeT3Url(ui.llamaCppUrl.value);
     opencodeServeUrl = normalizeT3Url(ui.opencodeServeUrl.value);
   } catch (error) {
     setStatus(ui.status, error.message, "error");
@@ -802,6 +833,7 @@ async function onSave(event) {
       bridgeUrl,
       t3Url,
       ollamaUrl,
+      llamaCppUrl,
       opencodeServeUrl,
       tagTemplate,
       autoSync,
@@ -812,6 +844,7 @@ async function onSave(event) {
       bridgeUrl,
       t3Url,
       ollamaUrl,
+      llamaCppUrl,
       opencodeServeUrl,
       tagTemplate,
       autoSync,

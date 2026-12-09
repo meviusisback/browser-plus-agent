@@ -199,9 +199,10 @@ async function ensureOpenCodeServer() {
   return opencodeServerBoot;
 }
 
-async function warmupAgent({ agentId, model, ollamaUrl }) {
+async function warmupAgent({ agentId, model, ollamaUrl, llamaCppUrl }) {
   const nextAgentId = String(agentId || "").trim();
   const baseUrl = (ollamaUrl || "http://127.0.0.1:11434").replace(/\/$/, "");
+  const llamaBaseUrl = (llamaCppUrl || "http://127.0.0.1:8080").replace(/\/$/, "");
 
   // Always make sure browse relay is alive if browse is installed.
   const relay = await probeHttp("http://127.0.0.1:19988/status", 500);
@@ -245,6 +246,22 @@ async function warmupAgent({ agentId, model, ollamaUrl }) {
     }
     currentWarmed = { agentId: "ollama", model: targetModel, ollamaUrl: baseUrl };
     return { ok: true, agentId: "ollama", warm: Boolean(targetModel), model: targetModel };
+  }
+
+  if (nextAgentId === "llamacpp") {
+    await cooldownPreviousAgent("llamacpp", model || "", "");
+    const probe = await probeHttp(`${llamaBaseUrl}/v1/models`, 1200);
+    let targetModel = model || "";
+    if (!targetModel && probe.reachable) {
+      try {
+        const parsed = JSON.parse(probe.text);
+        targetModel = parsed?.data?.[0]?.id || parsed?.models?.[0]?.name || "";
+      } catch {
+        targetModel = "";
+      }
+    }
+    currentWarmed = { agentId: "llamacpp", model: targetModel, ollamaUrl: "" };
+    return { ok: true, agentId: "llamacpp", warm: probe.reachable, model: targetModel, mode: "server" };
   }
 
   await cooldownPreviousAgent(nextAgentId, model || "", "");
@@ -348,13 +365,24 @@ const AGENT_DEFS = [
   {
     id: "ollama",
     name: "Ollama",
-    description: "Local LLMs via HTTP API (works directly without MCP)",
+    description: "Local LLMs via HTTP API (with built-in browser tools)",
     binaries: ["ollama"],
+    browseKey: null,
+    browseSupport: "extension",
+    mcpConfigPaths: [],
+    supportsNativeChat: true,
+    defaultHttpUrl: "http://127.0.0.1:11434",
+  },
+  {
+    id: "llamacpp",
+    name: "llama.cpp",
+    description: "Local LLMs via llama-server OpenAI-compatible HTTP API",
+    binaries: ["llama-server", "llama-cli"],
     browseKey: null,
     browseSupport: "context-only",
     mcpConfigPaths: [],
     supportsNativeChat: true,
-    defaultHttpUrl: "http://127.0.0.1:11434",
+    defaultHttpUrl: "http://127.0.0.1:8080",
   },
   {
     id: "t3",
@@ -613,6 +641,7 @@ async function discoverAll() {
   const [
     browse,
     ollamaProbe,
+    llamaCppProbe,
     t3Probe,
     opencodeProbe,
     hermesProbe,
@@ -622,6 +651,7 @@ async function discoverAll() {
   ] = await Promise.all([
     discoverBrowse(),
     probeHttp("http://127.0.0.1:11434/api/tags", 1200),
+    probeHttp("http://127.0.0.1:8080/v1/models", 1200),
     probeHttp("http://127.0.0.1:3773/api/auth/session", 1200),
     probeHttp("http://127.0.0.1:4096/global/health", 1200),
     probeHttp("http://127.0.0.1:9119/", 1200),
@@ -635,6 +665,16 @@ async function discoverAll() {
     try {
       const data = JSON.parse(ollamaProbe.text);
       ollamaModels = (data.models || []).map((m) => m.name).filter(Boolean);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  let llamaCppModels = [];
+  if (llamaCppProbe.reachable) {
+    try {
+      const data = JSON.parse(llamaCppProbe.text);
+      llamaCppModels = (data.data || data.models || []).map((m) => m.id || m.name).filter(Boolean);
     } catch {
       /* ignore */
     }
@@ -664,6 +704,17 @@ async function discoverAll() {
         ? `${ollamaModels.length} model(s) available`
         : installed
           ? "Installed (start with `ollama serve`)"
+          : "Not installed";
+    } else if (def.id === "llamacpp") {
+      running = llamaCppProbe.reachable;
+      installed = installed || running;
+      models = llamaCppModels;
+      statusNote = running
+        ? llamaCppModels.length > 0
+          ? `${llamaCppModels.length} model(s) available`
+          : "Server running (:8080)"
+        : installed
+          ? "Installed (start with `llama-server`)"
           : "Not installed";
     } else if (def.id === "t3") {
       running = t3Probe.reachable;
@@ -700,7 +751,8 @@ async function discoverAll() {
     const browseConfigured =
       (def.browseKey && browseAgentSet.has(def.browseKey)) ||
       def.mcpConfigPaths.some((p) => fileMentionsBrowse(p)) ||
-      def.browseSupport === "builtin+mcp";
+      def.browseSupport === "builtin+mcp" ||
+      (def.browseSupport === "extension" && running);
 
     agents.push({
       id: def.id,
@@ -943,6 +995,97 @@ async function handleOllamaChat(req, res, body) {
   }
 }
 
+async function handleLlamaCppChat(req, res, body) {
+  const requestId = body.requestId || crypto.randomUUID();
+  const baseUrl = (body.llamaCppUrl || "http://127.0.0.1:8080").replace(/\/$/, "");
+  let model = body.model || "";
+
+  if (!model) {
+    const modelsProbe = await probeHttp(`${baseUrl}/v1/models`, 2000);
+    if (modelsProbe.reachable) {
+      try {
+        const parsed = JSON.parse(modelsProbe.text);
+        model = parsed?.data?.[0]?.id || parsed?.models?.[0]?.name || "";
+      } catch {
+        model = "";
+      }
+    }
+  }
+
+  const controller = new AbortController();
+  activeRuns.set(requestId, { abort: () => controller.abort() });
+  req.on("close", () => {
+    controller.abort();
+    activeRuns.delete(requestId);
+  });
+
+  sendSse(res, "start", { requestId, agentId: "llamacpp", model: model || "default" });
+
+  try {
+    const messages =
+      Array.isArray(body.history) && body.history.length > 0
+        ? body.history
+        : [{ role: "user", content: body.message }];
+
+    const payload = { messages, stream: true };
+    if (model) payload.model = model;
+
+    const upstream = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    }).catch((err) => {
+      if (err?.name === "AbortError") throw err;
+      const code = err?.cause?.code || err?.code || "";
+      if (code === "ECONNREFUSED" || /fetch failed/i.test(String(err?.message || ""))) {
+        throw new Error(
+          `Cannot reach llama.cpp server at ${baseUrl}. Start \`llama-server -m <model.gguf> --port 8080\` or update the URL in Settings.`,
+        );
+      }
+      throw err;
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      throw new Error(`llama.cpp returned HTTP ${upstream.status}`);
+    }
+
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const dataStr = trimmed.slice(5).trim();
+        if (!dataStr || dataStr === "[DONE]") continue;
+        try {
+          const chunk = JSON.parse(dataStr);
+          const delta = chunk.choices?.[0]?.delta?.content;
+          if (delta) sendSse(res, "delta", { text: delta });
+        } catch {
+          /* skip partial SSE line */
+        }
+      }
+    }
+
+    sendSse(res, "done", { sessionId: body.sessionId || requestId, exitCode: 0 });
+  } catch (error) {
+    if (error.name !== "AbortError") {
+      sendSse(res, "error", { message: error.message || String(error) });
+    }
+  } finally {
+    activeRuns.delete(requestId);
+    res.end();
+  }
+}
+
 async function handleChat(req, res, body) {
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
@@ -961,6 +1104,10 @@ async function handleChat(req, res, body) {
 
   if (agentId === "ollama") {
     await handleOllamaChat(req, res, body);
+    return;
+  }
+  if (agentId === "llamacpp") {
+    await handleLlamaCppChat(req, res, body);
     return;
   }
 

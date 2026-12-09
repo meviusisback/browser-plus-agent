@@ -491,6 +491,12 @@
           </div>
 
           <div class="field">
+            <label for="llamaCppUrl">Direct llama.cpp URL</label>
+            <input class="input input-mono" type="url" id="llamaCppUrl" name="llamaCppUrl" placeholder="http://127.0.0.1:8080" spellcheck="false" autocomplete="off" required />
+            <p class="hint"><code>llama-server</code> OpenAI-compatible endpoint (works without the bridge).</p>
+          </div>
+
+          <div class="field">
             <label for="opencodeServeUrl">Direct OpenCode Serve URL</label>
             <input class="input input-mono" type="url" id="opencodeServeUrl" name="opencodeServeUrl" placeholder="http://127.0.0.1:4096" spellcheck="false" autocomplete="off" required />
             <p class="hint">Optional: run <code>opencode serve --cors "*"</code> for zero-bridge OpenCode.</p>
