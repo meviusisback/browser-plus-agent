@@ -4,7 +4,21 @@
   "version": "1.0.0",
   "description": "Opens T3 Code in Chrome's side panel and syncs the active tab title and URL into its prompt as context.",
   "minimum_chrome_version": "116",
-  "permissions": ["sidePanel", "tabs", "storage"],
+  "permissions": [
+    "sidePanel",
+    "tabs",
+    "storage",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "allow_t3_iframe",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
