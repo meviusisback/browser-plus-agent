@@ -13,19 +13,5 @@
       "resourceTypes": ["sub_frame"],
       "requestDomains": ["127.0.0.1", "localhost", "app.t3.codes"]
     }
-  },
-  {
-    "id": 2,
-    "priority": 1,
-    "action": {
-      "type": "modifyHeaders",
-      "requestHeaders": [
-        { "header": "sec-fetch-site", "operation": "set", "value": "same-origin" }
-      ]
-    },
-    "condition": {
-      "resourceTypes": ["websocket"],
-      "requestDomains": ["127.0.0.1", "localhost", "app.t3.codes"]
-    }
   }
 ]

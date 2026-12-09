@@ -19,6 +19,7 @@ const DIST_DIR = join(ROOT, "dist");
 /** Everything Chrome needs at runtime. */
 const INCLUDE = [
   "manifest.json",
+  "rules.json",
   "background.js",
   "content.js",
   "sidepanel.html",

@@ -64,6 +64,7 @@ const manifestRefs = [
   manifest.side_panel?.default_path,
   manifest.options_ui?.page,
   ...(manifest.content_scripts ?? []).flatMap((entry) => entry.js ?? []),
+  ...(manifest.declarative_net_request?.rule_resources ?? []).map((entry) => entry.path),
   ...Object.values(manifest.icons ?? {}),
   ...Object.values(manifest.action?.default_icon ?? {}),
 ].filter(Boolean);

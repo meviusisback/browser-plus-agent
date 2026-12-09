@@ -164,6 +164,12 @@ async function probeServer({ loadFrame = false } = {}) {
     clearTimeout(timeout);
   }
 
+  if (reachable && loadFrame) {
+    // Ensure T3 session cookies are marked SameSite=None; Secure before the iframe loads
+    // so both HTTP API calls and the /ws WebSocket authenticate inside the side panel.
+    await chrome.runtime.sendMessage({ type: "SYNC_T3_COOKIES", url }).catch(() => {});
+  }
+
   setOnline(reachable, { loadFrame });
 
   if (!reachable) {

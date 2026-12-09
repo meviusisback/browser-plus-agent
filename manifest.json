@@ -8,6 +8,7 @@
     "sidePanel",
     "tabs",
     "storage",
+    "cookies",
     "declarativeNetRequestWithHostAccess"
   ],
   "declarative_net_request": {

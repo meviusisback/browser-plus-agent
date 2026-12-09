@@ -14,7 +14,7 @@
  * restarts and T3 Code loading after the event happened.
  */
 
-import { ACTIVE_TAB_KEY, DEFAULTS, isT3Url } from "./lib/config.js";
+import { ACTIVE_TAB_KEY, DEFAULTS, T3_KNOWN_ORIGINS, isT3Url } from "./lib/config.js";
 
 /** Schemes that are browser internals and never useful as context. */
 const INTERNAL_URL = /^(chrome|edge|about|brave|opera|vivaldi|devtools|chrome-extension|moz-extension|view-source):/i;
@@ -51,6 +51,140 @@ chrome.storage.onChanged.addListener((changes, area) => {
   for (const [key, { newValue }] of Object.entries(changes)) {
     if (key in DEFAULTS) settings[key] = newValue;
   }
+  if (changes.t3Url) {
+    syncT3Cookies(settings.t3Url).catch(() => {});
+  }
+});
+
+// ---------------------------------------------------------------------------
+// T3 Code iframe cookie sync (SameSite=None; Secure on trustworthy origins)
+// ---------------------------------------------------------------------------
+
+/**
+ * Chromium treats https:// and loopback origins (127.0.0.1, localhost, ::1)
+ * as potentially trustworthy contexts, where SameSite=None; Secure cookies
+ * are accepted and sent inside cross-origin extension iframes (including WS).
+ */
+function isTrustworthyUrl(rawUrl) {
+  try {
+    const { protocol, hostname } = new URL(rawUrl);
+    if (protocol === "https:") return true;
+    return (
+      hostname === "127.0.0.1" ||
+      hostname === "localhost" ||
+      hostname === "[::1]" ||
+      hostname === "::1" ||
+      hostname.endsWith(".localhost")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function cookieMatchesT3Host(cookie) {
+  const cookieHost = String(cookie?.domain || "").replace(/^\./, "").toLowerCase();
+  if (!cookieHost) return false;
+
+  const hosts = new Set(["127.0.0.1", "localhost", "app.t3.codes"]);
+  try {
+    hosts.add(new URL(settings.t3Url).hostname.toLowerCase());
+  } catch {
+    /* ignore invalid configured URL */
+  }
+  return hosts.has(cookieHost);
+}
+
+function isT3AuthCookie(cookie) {
+  if (!cookie || !cookie.name) return false;
+  if (/^t3_session/i.test(cookie.name)) return true;
+  const cookieHost = String(cookie.domain || "").replace(/^\./, "").toLowerCase();
+  return cookieHost === "app.t3.codes";
+}
+
+function buildCookieUrl(cookie, fallbackOrigin) {
+  const path = cookie.path && cookie.path.startsWith("/") ? cookie.path : "/";
+  if (fallbackOrigin) {
+    try {
+      return new URL(path, fallbackOrigin).href;
+    } catch {
+      /* fall through */
+    }
+  }
+  const host = String(cookie.domain || "").replace(/^\./, "");
+  const protocol = cookie.secure || host === "app.t3.codes" ? "https:" : "http:";
+  return `${protocol}//${host}${path}`;
+}
+
+async function upgradeCookieForIframe(cookie, fallbackOrigin) {
+  if (!chrome.cookies) return false;
+  if (cookie.sameSite === "no_restriction" && cookie.secure) return false;
+
+  const targetUrl = buildCookieUrl(cookie, fallbackOrigin);
+  if (!isTrustworthyUrl(targetUrl)) return false;
+
+  const details = {
+    url: targetUrl,
+    name: cookie.name,
+    value: cookie.value,
+    path: cookie.path || "/",
+    secure: true,
+    httpOnly: Boolean(cookie.httpOnly),
+    sameSite: "no_restriction",
+    storeId: cookie.storeId,
+  };
+  // Preserve host-only cookies: passing `domain` converts them into domain cookies.
+  if (!cookie.hostOnly) details.domain = cookie.domain;
+  if (!cookie.session && typeof cookie.expirationDate === "number") {
+    details.expirationDate = cookie.expirationDate;
+  }
+
+  try {
+    await chrome.cookies.set(details);
+    return true;
+  } catch (error) {
+    console.warn("[Browse Plus Agent] Could not upgrade cookie:", cookie.name, error);
+    return false;
+  }
+}
+
+async function syncT3Cookies(explicitUrl) {
+  if (!chrome.cookies) return { ok: false, upgraded: 0 };
+
+  const urls = Array.from(new Set([explicitUrl || settings.t3Url, ...T3_KNOWN_ORIGINS].filter(Boolean)));
+  let upgraded = 0;
+
+  for (const url of urls) {
+    if (!isTrustworthyUrl(url)) continue;
+    let cookies = [];
+    try {
+      cookies = await chrome.cookies.getAll({ url });
+    } catch {
+      continue;
+    }
+    for (const cookie of cookies) {
+      if (!isT3AuthCookie(cookie)) continue;
+      if (await upgradeCookieForIframe(cookie, url)) upgraded += 1;
+    }
+  }
+
+  return { ok: true, upgraded };
+}
+
+chrome.cookies?.onChanged.addListener(({ removed, cookie }) => {
+  if (removed) return;
+  if (!cookieMatchesT3Host(cookie) || !isT3AuthCookie(cookie)) return;
+  if (cookie.sameSite === "no_restriction" && cookie.secure) return;
+
+  let fallbackOrigin = "";
+  try {
+    const configured = new URL(settings.t3Url);
+    if (configured.hostname.toLowerCase() === String(cookie.domain || "").replace(/^\./, "").toLowerCase()) {
+      fallbackOrigin = configured.origin;
+    }
+  } catch {
+    /* ignore */
+  }
+  upgradeCookieForIframe(cookie, fallbackOrigin).catch(() => {});
 });
 
 // ---------------------------------------------------------------------------
@@ -123,19 +257,33 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  loadSettings().then(() => schedule("installed"));
+  loadSettings().then(() => {
+    syncT3Cookies().catch(() => {});
+    schedule("installed");
+  });
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  loadSettings().then(() => schedule("startup"));
+  loadSettings().then(() => {
+    syncT3Cookies().catch(() => {});
+    schedule("startup");
+  });
 });
 
 /**
  * Messages from the side panel:
  *  - PUBLISH_ACTIVE_TAB: manual "Insert tab now" (bypasses autoSync)
  *  - GET_ACTIVE_TAB:    snapshot for UI/debugging
+ *  - SYNC_T3_COOKIES:   ensure T3 session cookies work inside the side panel iframe
  */
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "SYNC_T3_COOKIES") {
+    syncT3Cookies(message.url)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
   if (message?.type === "PUBLISH_ACTIVE_TAB") {
     publishActiveTab(message.reason || "manual", true)
       .then(sendResponse)
@@ -159,5 +307,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return false;
 });
 
-// Restore settings as soon as the worker wakes up.
-loadSettings();
+// Restore settings and ensure T3 cookies work in the side panel as soon as the worker wakes up.
+loadSettings().then(() => syncT3Cookies().catch(() => {}));

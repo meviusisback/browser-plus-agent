@@ -76,6 +76,11 @@
     chrome.storage.onChanged.addListener(onStorageChanged);
     chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
+    // When running inside the side panel iframe, start on a fresh thread once.
+    if (window.top !== window.self) {
+      maybeStartNewThread();
+    }
+
     // Catch up when T3 Code loads after the tab event already happened.
     try {
       const local = await chrome.storage.local.get(ACTIVE_TAB_KEY);
@@ -98,6 +103,44 @@
   function markUserInput() {
     if (state.selfDispatch) return;
     state.lastUserInput = Date.now();
+  }
+
+  /**
+   * Best-effort: click T3 Code's "New thread" button once when the side panel
+   * iframe finishes mounting, so the panel starts on a fresh thread.
+   */
+  function maybeStartNewThread() {
+    const NEW_THREAD_RE = /\bnew\s+(thread|chat)\b/i;
+    const MAX_ATTEMPTS = 20;
+    let attempts = 0;
+
+    const tryClick = () => {
+      attempts += 1;
+      const candidates = document.querySelectorAll('button, [role="button"], a');
+      for (const el of candidates) {
+        if (!isElementVisible(el)) continue;
+        const label = [
+          el.getAttribute("aria-label"),
+          el.getAttribute("title"),
+          el.textContent,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        if (NEW_THREAD_RE.test(label)) {
+          el.click();
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (tryClick()) return;
+    const timer = setInterval(() => {
+      if (tryClick() || attempts >= MAX_ATTEMPTS) {
+        clearInterval(timer);
+      }
+    }, 250);
   }
 
   function onStorageChanged(changes, area) {
