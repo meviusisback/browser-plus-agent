@@ -19,6 +19,30 @@ import {
   normalizeT3Url,
 } from "./lib/config.js";
 
+const BRIDGE_ONBOARDING_DISMISSED_KEY = "bridgeOnboardingDismissed";
+
+const AGENT_SETUP_PROMPT = `Install and start the Browse Plus Agent local bridge on this machine:
+
+1. Check that Node.js 18+ is installed (\`node -v\`). If missing or older than 18, install or switch to Node.js 18+.
+2. Locate the \`browse-plus-agent\` / \`browser-plus-agent\` repository on disk (or clone \`https://github.com/meviusisback/browser-plus-agent.git\` into a permanent folder if it is not cloned yet). No \`npm install\` is needed — the bridge has zero dependencies.
+3. Start the bridge (\`npm run bridge\` or \`node bridge/server.mjs\`) in the background (or set up a user service such as \`systemd --user\` on Linux / \`launchd\` on macOS if I want it to auto-start on login) so it stays running on \`http://127.0.0.1:4773\`.
+4. Verify it is healthy by checking \`curl -fsS http://127.0.0.1:4773/api/discover\` and confirm \`"ok":true\`.
+5. Tell me the repo path, whether it is running as a background service or foreground process, and which agents were discovered.`;
+
+const SYSTEMD_UNIT_TEMPLATE = `[Unit]
+Description=Browse Plus Agent Local Bridge
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/browser-plus-agent
+ExecStart=/usr/bin/node bridge/server.mjs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target`;
+
 const PROFILE_INPUTS = {
   firstName: "profileFirstName",
   lastName: "profileLastName",
@@ -76,6 +100,19 @@ const ui = {
   saveProfileBtn: document.getElementById("saveProfileBtn"),
   clearProfileBtn: document.getElementById("clearProfileBtn"),
   profileStatus: document.getElementById("profileStatus"),
+  // Onboarding card
+  onboardingCard: document.getElementById("onboardingCard"),
+  onboardingBridgeBadge: document.getElementById("onboardingBridgeBadge"),
+  copyAgentPromptBtn: document.getElementById("copyAgentPromptBtn"),
+  toggleAgentPromptBtn: document.getElementById("toggleAgentPromptBtn"),
+  agentPromptBox: document.getElementById("agentPromptBox"),
+  copySystemdUnitBtn: document.getElementById("copySystemdUnitBtn"),
+  toggleSystemdUnitBtn: document.getElementById("toggleSystemdUnitBtn"),
+  systemdUnitBox: document.getElementById("systemdUnitBox"),
+  dismissOnboardingBtn: document.getElementById("dismissOnboardingBtn"),
+  onboardingScanLink: document.getElementById("onboardingScanLink"),
+  onboardingApiKeysLink: document.getElementById("onboardingApiKeysLink"),
+  showOnboardingBtn: document.getElementById("showOnboardingBtn"),
   // Form
   form: document.getElementById("settingsForm"),
   bridgeUrl: document.getElementById("bridgeUrl"),
@@ -102,14 +139,22 @@ init();
 async function init() {
   try {
     settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
-    const local = await chrome.storage.local.get([API_KEYS_KEY, USER_PROFILE_KEY]);
+    const local = await chrome.storage.local.get([
+      API_KEYS_KEY,
+      USER_PROFILE_KEY,
+      BRIDGE_ONBOARDING_DISMISSED_KEY,
+    ]);
     apiKeys = local[API_KEYS_KEY] || {};
     userProfile = { ...PROFILE_DEFAULTS, ...(local[USER_PROFILE_KEY] || {}) };
+    const isOnboardingParam = new URLSearchParams(location.search).get("onboarding") === "1";
+    const dismissed = Boolean(local[BRIDGE_ONBOARDING_DISMISSED_KEY]);
+    setOnboardingVisible(isOnboardingParam || !dismissed);
   } catch {
     setStatus(ui.status, "Could not read saved settings.", "error");
   }
 
   hydrateForm();
+  hydrateOnboarding();
   bindEvents();
   await scanAndAutoConfigure({ autoSave: false });
 }
@@ -177,6 +222,86 @@ function bindEvents() {
 
   ui.copyMcpSnippet.addEventListener("click", async () => {
     await copyText(ui.mcpSnippet.textContent || "", ui.copyMcpSnippet);
+  });
+
+  bindOnboardingEvents();
+}
+
+function hydrateOnboarding() {
+  if (ui.agentPromptBox) ui.agentPromptBox.textContent = AGENT_SETUP_PROMPT;
+  if (ui.systemdUnitBox) ui.systemdUnitBox.textContent = SYSTEMD_UNIT_TEMPLATE;
+}
+
+function setOnboardingVisible(visible) {
+  if (ui.onboardingCard) ui.onboardingCard.hidden = !visible;
+  if (ui.showOnboardingBtn) ui.showOnboardingBtn.hidden = visible;
+}
+
+function setOnboardingTab(tabId) {
+  document.querySelectorAll("[data-onboarding-tab]").forEach((tab) => {
+    const active = tab.getAttribute("data-onboarding-tab") === tabId;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll("[data-onboarding-panel]").forEach((panel) => {
+    panel.hidden = panel.getAttribute("data-onboarding-panel") !== tabId;
+  });
+}
+
+function bindOnboardingEvents() {
+  document.querySelectorAll("[data-onboarding-tab]").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const tabId = tab.getAttribute("data-onboarding-tab");
+      if (tabId) setOnboardingTab(tabId);
+    });
+  });
+
+  ui.copyAgentPromptBtn?.addEventListener("click", () => {
+    const label = ui.copyAgentPromptBtn.querySelector("span") || ui.copyAgentPromptBtn;
+    copyText(AGENT_SETUP_PROMPT, label);
+  });
+
+  ui.toggleAgentPromptBtn?.addEventListener("click", () => {
+    const nextHidden = !ui.agentPromptBox.hidden;
+    ui.agentPromptBox.hidden = nextHidden;
+    ui.toggleAgentPromptBtn.setAttribute("aria-expanded", String(!nextHidden));
+    ui.toggleAgentPromptBtn.textContent = nextHidden ? "Preview ▾" : "Hide ▴";
+  });
+
+  ui.copySystemdUnitBtn?.addEventListener("click", () => {
+    copyText(SYSTEMD_UNIT_TEMPLATE, ui.copySystemdUnitBtn);
+  });
+
+  ui.toggleSystemdUnitBtn?.addEventListener("click", () => {
+    const nextHidden = !ui.systemdUnitBox.hidden;
+    ui.systemdUnitBox.hidden = nextHidden;
+    ui.toggleSystemdUnitBtn.setAttribute("aria-expanded", String(!nextHidden));
+    ui.toggleSystemdUnitBtn.textContent = nextHidden ? "Preview ▾" : "Hide ▴";
+  });
+
+  document.querySelectorAll("[data-onboarding-scan]").forEach((btn) => {
+    btn.addEventListener("click", () => scanAndAutoConfigure({ autoSave: true }));
+  });
+
+  ui.onboardingScanLink?.addEventListener("click", () => {
+    scanAndAutoConfigure({ autoSave: true });
+  });
+
+  ui.onboardingApiKeysLink?.addEventListener("click", () => {
+    const card = document.getElementById("directApiCard");
+    card?.scrollIntoView({ behavior: "smooth", block: "start" });
+    ui.openaiKey?.focus({ preventScroll: true });
+  });
+
+  ui.dismissOnboardingBtn?.addEventListener("click", async () => {
+    setOnboardingVisible(false);
+    await chrome.storage.local.set({ [BRIDGE_ONBOARDING_DISMISSED_KEY]: true }).catch(() => {});
+  });
+
+  ui.showOnboardingBtn?.addEventListener("click", async () => {
+    setOnboardingVisible(true);
+    await chrome.storage.local.set({ [BRIDGE_ONBOARDING_DISMISSED_KEY]: false }).catch(() => {});
+    ui.onboardingCard?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 }
 
@@ -266,6 +391,10 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
 
   if (bridgeData?.ok) {
     ui.bridgeNotice.hidden = true;
+    if (ui.onboardingBridgeBadge) {
+      ui.onboardingBridgeBadge.textContent = "Bridge connected";
+      ui.onboardingBridgeBadge.className = "badge is-ok";
+    }
     lastScan = bridgeData;
 
     const installedAgents = (bridgeData.agents || []).filter((a) => a.installed);
@@ -322,6 +451,10 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
   } else {
     // Fallback without bridge: probe local HTTP servers directly from the browser.
     ui.bridgeNotice.hidden = false;
+    if (ui.onboardingBridgeBadge) {
+      ui.onboardingBridgeBadge.textContent = "Bridge offline";
+      ui.onboardingBridgeBadge.className = "badge is-warn";
+    }
     const [t3Up, ollamaData, relayUp] = await Promise.all([
       probeReachable(t3Url, 1500),
       fetchJson(`${ollamaUrl}/api/tags`, 1500),

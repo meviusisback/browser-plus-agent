@@ -32,6 +32,189 @@
         <p class="subtitle">Connect local AI backends to your side panel and keep Browse MCP ready across every agent.</p>
       </section>
 
+      <!-- ==================== ONBOARDING: CONNECT LOCAL BRIDGE ==================== -->
+      <section class="card onboarding-card" id="onboardingCard" hidden>
+        <div class="onboarding-head">
+          <div>
+            <h2>Connect Local Bridge</h2>
+            <p class="onboarding-sub">Run the zero-dependency bridge so Browse Plus Agent can discover and stream your local CLI agents.</p>
+          </div>
+          <span class="badge is-warn" id="onboardingBridgeBadge">Bridge offline</span>
+        </div>
+
+        <div class="onboarding-tabs" role="tablist" aria-label="Bridge installation method">
+          <button type="button" class="onboarding-tab is-active" role="tab" aria-selected="true" aria-controls="panelAgent" id="tabAgent" data-onboarding-tab="agent">With your agent</button>
+          <button type="button" class="onboarding-tab" role="tab" aria-selected="false" aria-controls="panelManual" id="tabManual" data-onboarding-tab="manual">Manual setup</button>
+          <button type="button" class="onboarding-tab" role="tab" aria-selected="false" aria-controls="panelAutostart" id="tabAutostart" data-onboarding-tab="autostart">Auto-start (Linux)</button>
+        </div>
+
+        <!-- Tab 1: With your agent -->
+        <div class="onboarding-panel" id="panelAgent" role="tabpanel" aria-labelledby="tabAgent" data-onboarding-panel="agent">
+          <ol class="stepper">
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">1</span>
+                <span class="step-line"></span>
+              </div>
+              <div class="step-body">
+                <strong>Copy the setup prompt</strong>
+                <p>Paste this into Claude Code, OpenCode, Codex, Hermes, or Gemini CLI.</p>
+                <div class="step-actions">
+                  <div class="split-btn">
+                    <button type="button" class="btn btn-tonal btn-sm" id="copyAgentPromptBtn">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                      <span>Copy agent prompt</span>
+                    </button>
+                    <button type="button" class="btn btn-tonal btn-sm split-btn-toggle" id="toggleAgentPromptBtn" aria-expanded="false" aria-controls="agentPromptBox">Preview ▾</button>
+                  </div>
+                </div>
+                <pre class="onboarding-code" id="agentPromptBox" hidden></pre>
+              </div>
+            </li>
+
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">2</span>
+                <span class="step-line"></span>
+              </div>
+              <div class="step-body">
+                <strong>Let your agent install &amp; start it</strong>
+                <p>It will verify Node.js 18+, locate or clone the repository, and start <code>npm run bridge</code> on <code>127.0.0.1:4773</code>.</p>
+              </div>
+            </li>
+
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">3</span>
+              </div>
+              <div class="step-body">
+                <strong>Verify &amp; scan</strong>
+                <p>Once your agent reports <code>http://127.0.0.1:4773/api/discover</code> is healthy, scan to detect your agents.</p>
+                <div class="step-actions">
+                  <button type="button" class="btn btn-tonal btn-sm" data-onboarding-scan>Scan &amp; Verify</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <!-- Tab 2: Manual setup -->
+        <div class="onboarding-panel" id="panelManual" role="tabpanel" aria-labelledby="tabManual" data-onboarding-panel="manual" hidden>
+          <ol class="stepper">
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">1</span>
+                <span class="step-line"></span>
+              </div>
+              <div class="step-body">
+                <strong>Check Node.js 18+</strong>
+                <p>Run <code>node -v</code> in your terminal. No <code>npm install</code> is required — the bridge has zero dependencies.</p>
+              </div>
+            </li>
+
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">2</span>
+                <span class="step-line"></span>
+              </div>
+              <div class="step-body">
+                <strong>Start the bridge</strong>
+                <p>Inside the repository folder, run <code>npm run bridge</code> (or clone it first if needed).</p>
+                <div class="step-actions">
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="npm run bridge">Copy <code>npm run bridge</code></button>
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="git clone https://github.com/meviusisback/browser-plus-agent.git && cd browser-plus-agent && npm run bridge">Copy clone + run</button>
+                </div>
+              </div>
+            </li>
+
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">3</span>
+                <span class="step-line"></span>
+              </div>
+              <div class="step-body">
+                <strong>Verify it responds</strong>
+                <p>Check <code>http://127.0.0.1:4773/api/discover</code> returns <code>{"ok":true,...}</code>.</p>
+                <div class="step-actions">
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="curl -fsS http://127.0.0.1:4773/api/discover">Copy curl check</button>
+                </div>
+              </div>
+            </li>
+
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">4</span>
+              </div>
+              <div class="step-body">
+                <strong>Connect in Settings</strong>
+                <p>Click <strong>Scan &amp; Verify</strong> to detect installed CLI agents and Browse MCP status.</p>
+                <div class="step-actions">
+                  <button type="button" class="btn btn-tonal btn-sm" data-onboarding-scan>Scan &amp; Verify</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <!-- Tab 3: Auto-start (Linux) -->
+        <div class="onboarding-panel" id="panelAutostart" role="tabpanel" aria-labelledby="tabAutostart" data-onboarding-panel="autostart" hidden>
+          <ol class="stepper">
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">1</span>
+                <span class="step-line"></span>
+              </div>
+              <div class="step-body">
+                <strong>Create a user systemd service</strong>
+                <p>Save <code>~/.config/systemd/user/browse-plus-agent-bridge.service</code> and update the repo &amp; <code>node</code> paths.</p>
+                <div class="step-actions">
+                  <div class="split-btn">
+                    <button type="button" class="btn btn-tonal btn-sm" id="copySystemdUnitBtn">Copy service unit</button>
+                    <button type="button" class="btn btn-tonal btn-sm split-btn-toggle" id="toggleSystemdUnitBtn" aria-expanded="false" aria-controls="systemdUnitBox">Preview ▾</button>
+                  </div>
+                </div>
+                <pre class="onboarding-code" id="systemdUnitBox" hidden></pre>
+              </div>
+            </li>
+
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">2</span>
+                <span class="step-line"></span>
+              </div>
+              <div class="step-body">
+                <strong>Enable &amp; start on login</strong>
+                <p>Reload systemd user units and start the bridge in the background.</p>
+                <div class="step-actions">
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="systemctl --user daemon-reload && systemctl --user enable --now browse-plus-agent-bridge.service">Copy systemctl command</button>
+                </div>
+              </div>
+            </li>
+
+            <li class="step">
+              <div class="step-rail" aria-hidden="true">
+                <span class="step-num">3</span>
+              </div>
+              <div class="step-body">
+                <strong>Verify connection</strong>
+                <p>Confirm the background service is reachable on <code>127.0.0.1:4773</code>.</p>
+                <div class="step-actions">
+                  <button type="button" class="btn btn-tonal btn-sm" data-onboarding-scan>Scan &amp; Verify</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <div class="onboarding-footer">
+          <button type="button" class="btn btn-tonal btn-sm" id="dismissOnboardingBtn">Dismiss</button>
+          <span class="onboarding-sep" aria-hidden="true">|</span>
+          <button type="button" class="onboarding-link" id="onboardingScanLink">Scan &amp; Auto-Configure &rsaquo;</button>
+          <span class="onboarding-sep" aria-hidden="true">|</span>
+          <button type="button" class="onboarding-link" id="onboardingApiKeysLink">Direct API keys &rsaquo;</button>
+        </div>
+      </section>
+
       <!-- ==================== TOP 2-COLUMN ROW: MODE + BROWSE HEALTH ==================== -->
       <div class="top-grid">
         <section class="card">
@@ -261,6 +444,7 @@
             <h2>Agents on This Machine</h2>
             <p class="hint">Enable agents in the Side Panel selector, override models, or pick your default backend.</p>
           </div>
+          <button type="button" class="btn btn-tonal btn-sm" id="showOnboardingBtn" hidden>Bridge Setup Guide</button>
         </div>
 
         <div class="callout" id="bridgeNotice" hidden>

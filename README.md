@@ -124,6 +124,120 @@ Icons are committed, but you can regenerate them at any time with
 
 ---
 
+## Install the Local Bridge
+
+The local bridge (`bridge/server.mjs`) is a zero-dependency Node.js server bound
+strictly to `127.0.0.1:4773`. It lets the Side Panel auto-discover your
+installed CLI agents (OpenCode, Hermes, Pi, OMP, Claude Code, Codex, Gemini,
+Ollama, T3 Code, Orca), stream responses, and configure `browse` MCP in one
+click.
+
+> You only need the bridge for **CLI agents** or **Browse MCP auto-setup**.
+> Direct API keys, Ollama (`:11434`), and `opencode serve` work without it.
+
+### Option 1: Give these instructions to your agent
+
+Copy and paste this prompt into your AI coding agent (Claude Code, OpenCode,
+Codex, Hermes, Gemini CLI, etc.):
+
+````text
+Install and start the Browse Plus Agent local bridge on this machine:
+
+1. Check that Node.js 18+ is installed (`node -v`). If missing or older than 18, install or switch to Node.js 18+.
+2. Locate the `browse-plus-agent` / `browser-plus-agent` repository on disk (or clone `https://github.com/meviusisback/browser-plus-agent.git` into a permanent folder if it is not cloned yet). No `npm install` is needed — the bridge has zero dependencies.
+3. Start the bridge (`npm run bridge` or `node bridge/server.mjs`) in the background (or set up a user service such as `systemd --user` on Linux / `launchd` on macOS if I want it to auto-start on login) so it stays running on `http://127.0.0.1:4773`.
+4. Verify it is healthy by checking `curl -fsS http://127.0.0.1:4773/api/discover` and confirm `"ok":true`.
+5. Tell me the repo path, whether it is running as a background service or foreground process, and which agents were discovered.
+````
+
+### Option 2: Manual installation (without an agent)
+
+1. **Check Node.js (18+ required):**
+
+   ```bash
+   node -v
+   ```
+
+   If Node.js is not installed, install Node.js 18 or newer from
+   [nodejs.org](https://nodejs.org/) or your OS package manager.
+
+2. **Get the repository** (skip if you already cloned it for the extension):
+
+   ```bash
+   git clone https://github.com/meviusisback/browser-plus-agent.git
+   cd browser-plus-agent
+   ```
+
+   No `npm install` step is needed — `bridge/server.mjs` uses only built-in
+   Node.js modules.
+
+3. **Start the bridge:**
+
+   ```bash
+   npm run bridge
+   ```
+
+   Or run it directly with a custom port (default is `4773`):
+
+   ```bash
+   PORT=4773 node bridge/server.mjs
+   ```
+
+   You should see:
+
+   ```text
+   Browse Plus Agent Bridge listening on http://127.0.0.1:4773
+   ```
+
+4. **Verify it is running:**
+
+   In another terminal, run:
+
+   ```bash
+   curl -fsS http://127.0.0.1:4773/api/discover
+   ```
+
+   A JSON response starting with `{"ok":true,...}` confirms the bridge is ready.
+
+5. **Connect in the extension:**
+
+   Open the Browse Plus Agent Side Panel → click **⚙** (Settings) → click
+   **Scan & Auto-Configure**. (If you changed the port, update **Local Bridge URL**
+   in Settings first.)
+
+6. **(Optional) Auto-start on login (Linux `systemd --user`):**
+
+   If you don't want to keep a terminal tab open, create
+   `~/.config/systemd/user/browse-plus-agent-bridge.service` (replace
+   `/path/to/browser-plus-agent` and `/usr/bin/node` with your actual paths
+   from `pwd` and `which node`):
+
+   ```ini
+   [Unit]
+   Description=Browse Plus Agent Local Bridge
+   After=network.target
+
+   [Service]
+   Type=simple
+   WorkingDirectory=/path/to/browser-plus-agent
+   ExecStart=/usr/bin/node bridge/server.mjs
+   Restart=on-failure
+   RestartSec=3
+
+   [Install]
+   WantedBy=default.target
+   ```
+
+   Then enable and start it:
+
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now browse-plus-agent-bridge.service
+   systemctl --user status browse-plus-agent-bridge.service
+   ```
+
+---
+
 ## Configure
 
 Open the extension options from the panel gear icon (or

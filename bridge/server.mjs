@@ -66,6 +66,10 @@ const OPENCODE_BRIDGE_PASSWORD = crypto.randomBytes(24).toString("hex");
 let opencodeServerProc = null;
 let opencodeServerReady = false;
 let opencodeServerBoot = null;
+let opencodeServerWanted = false;
+
+/** Track the currently preloaded agent so switching agents closes the previous one. */
+let currentWarmed = { agentId: "", model: "", ollamaUrl: "" };
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -79,7 +83,50 @@ function findFreePort() {
   });
 }
 
+function stopOpenCodeServer() {
+  opencodeServerWanted = false;
+  const proc = opencodeServerProc;
+  opencodeServerProc = null;
+  opencodeServerReady = false;
+  opencodeServerUrl = "";
+  if (proc) {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function unloadOllamaModel(model, ollamaUrl) {
+  if (!model) return;
+  const baseUrl = (ollamaUrl || "http://127.0.0.1:11434").replace(/\/$/, "");
+  await fetch(`${baseUrl}/api/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model, prompt: "", keep_alive: 0 }),
+  }).catch(() => {});
+}
+
+async function cooldownPreviousAgent(nextAgentId, nextModel = "", nextOllamaUrl = "") {
+  const prev = currentWarmed;
+  if (!prev.agentId) return;
+
+  if (prev.agentId === "opencode" && nextAgentId !== "opencode") {
+    stopOpenCodeServer();
+  }
+
+  if (
+    prev.agentId === "ollama" &&
+    prev.model &&
+    (nextAgentId !== "ollama" || prev.model !== nextModel || prev.ollamaUrl !== nextOllamaUrl)
+  ) {
+    await unloadOllamaModel(prev.model, prev.ollamaUrl);
+  }
+}
+
 async function ensureOpenCodeServer() {
+  opencodeServerWanted = true;
   if (opencodeServerReady && opencodeServerProc && opencodeServerUrl) return true;
   if (opencodeServerBoot) return opencodeServerBoot;
 
@@ -89,6 +136,7 @@ async function ensureOpenCodeServer() {
   opencodeServerBoot = (async () => {
     try {
       const port = await findFreePort();
+      if (!opencodeServerWanted) return false;
       const targetUrl = `http://127.0.0.1:${port}`;
       const serverEnv = {
         ...RUNTIME_ENV,
@@ -96,7 +144,7 @@ async function ensureOpenCodeServer() {
         OPENCODE_PASSWORD: OPENCODE_BRIDGE_PASSWORD,
       };
 
-      opencodeServerProc = spawn(
+      const proc = spawn(
         bin,
         ["serve", "--hostname", "127.0.0.1", "--port", port],
         {
@@ -105,16 +153,35 @@ async function ensureOpenCodeServer() {
           stdio: "ignore",
         },
       );
-      opencodeServerProc.on("exit", () => {
-        opencodeServerProc = null;
-        opencodeServerReady = false;
-        opencodeServerUrl = "";
+      opencodeServerProc = proc;
+      proc.on("exit", () => {
+        if (opencodeServerProc === proc) {
+          opencodeServerProc = null;
+          opencodeServerReady = false;
+          opencodeServerUrl = "";
+        }
       });
 
       const deadline = Date.now() + 4500;
       while (Date.now() < deadline) {
+        if (!opencodeServerWanted || opencodeServerProc !== proc) {
+          try {
+            proc.kill("SIGTERM");
+          } catch {
+            /* ignore */
+          }
+          return false;
+        }
         const probe = await probeHttp(`${targetUrl}/global/health`, 400);
         if (probe.reachable) {
+          if (!opencodeServerWanted || opencodeServerProc !== proc) {
+            try {
+              proc.kill("SIGTERM");
+            } catch {
+              /* ignore */
+            }
+            return false;
+          }
           opencodeServerUrl = targetUrl;
           opencodeServerReady = true;
           return true;
@@ -133,6 +200,9 @@ async function ensureOpenCodeServer() {
 }
 
 async function warmupAgent({ agentId, model, ollamaUrl }) {
+  const nextAgentId = String(agentId || "").trim();
+  const baseUrl = (ollamaUrl || "http://127.0.0.1:11434").replace(/\/$/, "");
+
   // Always make sure browse relay is alive if browse is installed.
   const relay = await probeHttp("http://127.0.0.1:19988/status", 500);
   if (!relay.reachable) {
@@ -140,14 +210,21 @@ async function warmupAgent({ agentId, model, ollamaUrl }) {
     if (browseBin) execAsync(browseBin, ["status", "--json"], { timeout: 3000 }).catch(() => {});
   }
 
-  if (agentId === "opencode") {
-    const ready = await ensureOpenCodeServer();
-    return { ok: true, agentId, warm: ready, mode: ready ? "server" : "cold" };
+  if (!nextAgentId) {
+    await cooldownPreviousAgent("");
+    currentWarmed = { agentId: "", model: "", ollamaUrl: "" };
+    return { ok: true, agentId: "", warm: false, mode: "closed" };
   }
 
-  if (agentId === "ollama") {
-    const baseUrl = (ollamaUrl || "http://127.0.0.1:11434").replace(/\/$/, "");
-    let targetModel = model;
+  if (nextAgentId === "opencode") {
+    await cooldownPreviousAgent("opencode");
+    const ready = await ensureOpenCodeServer();
+    currentWarmed = { agentId: "opencode", model: "", ollamaUrl: "" };
+    return { ok: true, agentId: "opencode", warm: ready, mode: ready ? "server" : "cold" };
+  }
+
+  if (nextAgentId === "ollama") {
+    let targetModel = model || "";
     if (!targetModel) {
       const tags = await probeHttp(`${baseUrl}/api/tags`, 1200);
       if (tags.reachable) {
@@ -158,6 +235,7 @@ async function warmupAgent({ agentId, model, ollamaUrl }) {
         }
       }
     }
+    await cooldownPreviousAgent("ollama", targetModel, baseUrl);
     if (targetModel) {
       fetch(`${baseUrl}/api/generate`, {
         method: "POST",
@@ -165,10 +243,13 @@ async function warmupAgent({ agentId, model, ollamaUrl }) {
         body: JSON.stringify({ model: targetModel, prompt: "", keep_alive: "10m" }),
       }).catch(() => {});
     }
-    return { ok: true, agentId, warm: Boolean(targetModel), model: targetModel };
+    currentWarmed = { agentId: "ollama", model: targetModel, ollamaUrl: baseUrl };
+    return { ok: true, agentId: "ollama", warm: Boolean(targetModel), model: targetModel };
   }
 
-  return { ok: true, agentId, warm: true, mode: "relay" };
+  await cooldownPreviousAgent(nextAgentId, model || "", "");
+  currentWarmed = { agentId: nextAgentId, model: model || "", ollamaUrl: "" };
+  return { ok: true, agentId: nextAgentId, warm: true, mode: "relay" };
 }
 
 // ---------------------------------------------------------------------------
@@ -413,6 +494,9 @@ async function discoverBrowse() {
           url: t.url || "",
           title: t.title || "",
           lent: Boolean(t.lent),
+          owner: t.owner || "",
+          lastUsed: t.lastUsed || "",
+          busy: Boolean(t.busy),
         }))
       : [],
     configuredAgents,

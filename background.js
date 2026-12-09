@@ -19,6 +19,14 @@ import { ACTIVE_TAB_KEY, DEFAULTS, T3_KNOWN_ORIGINS, isT3Url } from "./lib/confi
 /** Schemes that are browser internals and never useful as context. */
 const INTERNAL_URL = /^(chrome|edge|about|brave|opera|vivaldi|devtools|chrome-extension|moz-extension|view-source):/i;
 
+/** Blank / new-tab placeholders that browser automation creates before navigating. */
+const BLANK_TAB_URL = /^(about:blank|(chrome|edge|brave|opera|vivaldi):\/\/(newtab|new-tab-page|startpage)\/?)$/i;
+
+/** Session storage key so active agent-run state survives MV3 service-worker restarts. */
+const AGENT_RUN_KEY = "browsePlusAgentRun";
+const sessionStorageArea = chrome.storage.session || chrome.storage.local;
+const SELF_EXT_PREFIX = chrome.runtime.getURL("");
+
 /** Coalesce bursts of tab events (onUpdated fires several times per load). */
 const DEBOUNCE_MS = 150;
 
@@ -243,27 +251,123 @@ function schedule(reason) {
 
 chrome.tabs.onActivated.addListener(() => schedule("tab-activated"));
 
-let agentRunUntil = 0;
+let agentRunState = { active: false, until: 0 };
+let agentRunLoaded = false;
+/** Background tab IDs created during an active agent run (tabId -> createdAt). */
+const pendingAgentTabs = new Map();
 
-// When an agent opens a new background tab during an active prompt run,
+async function setAgentRunState(active) {
+  const now = Date.now();
+  agentRunState = {
+    active: Boolean(active),
+    until: active ? now + 180_000 : now + 5_000,
+  };
+  agentRunLoaded = true;
+  if (!active) {
+    for (const [id, ts] of pendingAgentTabs.entries()) {
+      if (now - ts > 60_000) pendingAgentTabs.delete(id);
+    }
+  }
+  await sessionStorageArea.set({ [AGENT_RUN_KEY]: agentRunState }).catch(() => {});
+}
+
+async function isAgentRunActive() {
+  if (!agentRunLoaded) {
+    try {
+      const stored = await sessionStorageArea.get(AGENT_RUN_KEY);
+      if (stored?.[AGENT_RUN_KEY]) {
+        agentRunState = stored[AGENT_RUN_KEY];
+      }
+    } catch {
+      /* ignore */
+    }
+    agentRunLoaded = true;
+  }
+  return Date.now() <= (agentRunState.until || 0);
+}
+
+function shouldIgnoreAgentTabUrl(targetUrl) {
+  if (!targetUrl) return false;
+  if (targetUrl.startsWith(SELF_EXT_PREFIX)) return true;
+  if (BLANK_TAB_URL.test(targetUrl)) return false;
+  if (INTERNAL_URL.test(targetUrl)) return true;
+  if (isT3Url(targetUrl, settings.t3Url)) return true;
+  return false;
+}
+
+async function focusNewAgentTab(tab, { retry = true } = {}) {
+  if (!tab || typeof tab.id !== "number") return;
+  try {
+    await chrome.tabs.update(tab.id, { active: true });
+    if (typeof tab.windowId === "number") {
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    }
+  } catch {
+    /* tab may still be initializing or closed */
+  }
+  if (retry) {
+    // Some extensions (e.g. Browse MCP) attach debugger / group / navigate right after
+    // tabs.create(), which can race with or revert an immediate activation.
+    setTimeout(async () => {
+      try {
+        const current = await chrome.tabs.get(tab.id);
+        if (!current || current.active) return;
+        const url = current.pendingUrl || current.url || "";
+        if (shouldIgnoreAgentTabUrl(url)) return;
+        await chrome.tabs.update(current.id, { active: true });
+        if (typeof current.windowId === "number") {
+          await chrome.windows.update(current.windowId, { focused: true }).catch(() => {});
+        }
+      } catch {
+        /* tab closed */
+      }
+    }, 250);
+  }
+}
+
+// When an agent opens a new background tab during an active prompt run
+// (e.g. Browse MCP opening an about:blank or web tab while Browse is OFF),
 // bring focus straight to that newly created tab.
-chrome.tabs.onCreated.addListener((tab) => {
-  if (Date.now() > agentRunUntil) return;
-  const targetUrl = tab.pendingUrl || tab.url || "";
-  if (targetUrl && INTERNAL_URL.test(targetUrl)) return;
-  if (targetUrl && isT3Url(targetUrl, settings.t3Url)) return;
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!(await isAgentRunActive())) return;
+  if (typeof tab?.id !== "number") return;
 
-  chrome.tabs.update(tab.id, { active: true }).catch(() => {});
-  if (typeof tab.windowId === "number") {
-    chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  const targetUrl = tab.pendingUrl || tab.url || "";
+  if (targetUrl.startsWith(SELF_EXT_PREFIX) || isT3Url(targetUrl, settings.t3Url)) return;
+
+  // Track every tab created during an active run (even if its initial URL is an extension
+  // placeholder page) so onUpdated can still focus it once it navigates to a web URL.
+  pendingAgentTabs.set(tab.id, Date.now());
+
+  if (!shouldIgnoreAgentTabUrl(targetUrl)) {
+    await focusNewAgentTab(tab);
   }
 });
 
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const trackedAt = pendingAgentTabs.get(tabId);
+  if (trackedAt) {
+    const expired = Date.now() - trackedAt > 20_000;
+    const targetUrl = changeInfo.url || tab.pendingUrl || tab.url || "";
+    if (expired) {
+      pendingAgentTabs.delete(tabId);
+    } else if (!tab.active && targetUrl && !BLANK_TAB_URL.test(targetUrl) && !shouldIgnoreAgentTabUrl(targetUrl)) {
+      isAgentRunActive().then((active) => {
+        if (active) focusNewAgentTab(tab);
+      });
+    } else if (tab.active && targetUrl && !BLANK_TAB_URL.test(targetUrl)) {
+      pendingAgentTabs.delete(tabId);
+    }
+  }
+
   if (!tab.active) return;
   if (changeInfo.url || changeInfo.title || changeInfo.status === "complete") {
     schedule("tab-updated");
   }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  pendingAgentTabs.delete(tabId);
 });
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
@@ -272,11 +376,14 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
   schedule("window-focused");
 });
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
   loadSettings().then(() => {
     syncT3Cookies().catch(() => {});
     schedule("installed");
   });
+  if (details?.reason === "install") {
+    chrome.tabs.create({ url: chrome.runtime.getURL("options.html?onboarding=1") }).catch(() => {});
+  }
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -328,9 +435,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message?.type === "AGENT_RUN_STATE") {
-    agentRunUntil = message.active ? Date.now() + 120_000 : Date.now() + 4_000;
-    sendResponse({ ok: true });
-    return false;
+    setAgentRunState(Boolean(message.active))
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
   }
 
   if (message?.type === "EXECUTE_BROWSER_TOOL") {
@@ -466,8 +574,10 @@ async function resolveTargetTab(requestedTabId) {
 
 async function focusTab(tabId, url) {
   let tab = null;
-  if (typeof tabId === "number") {
-    tab = await chrome.tabs.get(tabId).catch(() => null);
+  const numericId =
+    typeof tabId === "number" ? tabId : typeof tabId === "string" && /^\d+$/.test(tabId) ? Number(tabId) : null;
+  if (numericId !== null) {
+    tab = await chrome.tabs.get(numericId).catch(() => null);
   }
   if (!tab && url) {
     const matches = await chrome.tabs.query({}).catch(() => []);

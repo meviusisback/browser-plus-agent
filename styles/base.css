@@ -19,51 +19,51 @@
 :root {
   color-scheme: light;
 
-  /* Surface (Claude.com Anthropic cream palette) */
-  --canvas: #faf9f5;
-  --surface: #f5f0e8;
-  --surface-card: #efe9de;
-  --surface-subtle: #efe9de;
-  --surface-tonal: #e8e0d2;
-  --toggle-track: #e2dad0;
-  --disabled: #e6dfd8;
+  /* Surface (Warm light-brown / kraft-paper palette) */
+  --canvas: #e6dac6;
+  --surface: #f0e7d8;
+  --surface-card: #ddd0b9;
+  --surface-subtle: #ddd0b9;
+  --surface-tonal: #d4c4aa;
+  --toggle-track: #d2c2a8;
+  --disabled: #c8b89e;
 
   /* Text */
-  --ink: #141413;
-  --ink-muted: #3d3d3a;
-  --ink-subtle: #6c6a64;
-  --ink-deep: #181715;
+  --ink: #1c1b18;
+  --ink-muted: #4f4a41;
+  --ink-subtle: #6f685c;
+  --ink-deep: #141311;
 
-  /* Brand & Accent (Coral reserved for primary CTAs; sage-teal for active status) */
-  --primary: #cc785c;
-  --primary-hover: #a9583e;
-  --on-primary: #ffffff;
-  --accent: #cc785c;
-  --accent-bright: #e8a55a;
-  --accent-teal: #5db8a6;
-  --status: #297a6e;
-  --status-dot: #4ea897;
-  --status-tint: rgba(93, 184, 166, 0.16);
-  --switch-on: #3d3d3a;
-  --accent-tint: rgba(204, 120, 92, 0.12);
-  --accent-ring: rgba(61, 61, 58, 0.28);
-  --sheen: rgba(204, 120, 92, 0.14);
-  --accent-glow: radial-gradient(circle at 100% 0%, rgba(204, 120, 92, 0.08), transparent 72%);
+  /* Brand & Accent (Charcoal ink CTAs; terracotta dot accent) */
+  --primary: #1c1b18;
+  --primary-hover: #32302b;
+  --on-primary: #f3ece0;
+  --accent: #b8543d;
+  --accent-bright: #b8543d;
+  --accent-teal: #2f7a57;
+  --status: #1c1b18;
+  --status-dot: #b8543d;
+  --status-tint: rgba(28, 27, 24, 0.055);
+  --switch-on: #1c1b18;
+  --accent-tint: rgba(184, 84, 61, 0.1);
+  --accent-ring: rgba(28, 27, 24, 0.28);
+  --sheen: rgba(28, 27, 24, 0.06);
+  --accent-glow: none;
 
   /* Semantic */
-  --hairline: #e2dad0;
-  --hairline-soft: #ebe6df;
-  --positive: #3f9959;
-  --positive-tint: rgba(93, 184, 114, 0.15);
-  --warning: #b98312;
-  --warning-tint: rgba(232, 165, 90, 0.18);
-  --negative: #b94242;
-  --negative-tint: rgba(198, 69, 69, 0.1);
+  --hairline: #c4b49b;
+  --hairline-soft: #d6c8b2;
+  --positive: #2f7a57;
+  --positive-tint: rgba(47, 122, 87, 0.12);
+  --warning: #a66d14;
+  --warning-tint: rgba(166, 109, 20, 0.14);
+  --negative: #b84235;
+  --negative-tint: rgba(184, 66, 53, 0.1);
 
-  /* Elevation (color-block first, subtle rare shadow) */
-  --shadow-1: 0 1px 3px rgba(20, 20, 19, 0.06);
-  --shadow-2: 0 0 0 1px rgba(20, 20, 19, 0.06), 0 6px 18px rgba(20, 20, 19, 0.07);
-  --shadow-3: 0 10px 22px -4px rgba(20, 20, 19, 0.12);
+  /* Elevation (crisp architectural rules, minimal shadow) */
+  --shadow-1: 0 1px 0 rgba(28, 27, 24, 0.04);
+  --shadow-2: 0 0 0 1px rgba(28, 27, 24, 0.12), 0 4px 12px rgba(28, 27, 24, 0.06);
+  --shadow-3: 0 8px 18px -4px rgba(28, 27, 24, 0.1);
 
   /* Radii */
   --rounded-sm: 6px;
