@@ -580,6 +580,13 @@ body {
   font-weight: 500;
 }
 
+.agent-option-fav {
+  flex: 0 0 auto;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--accent);
+}
+
 .agent-option-dot {
   width: 6px;
   height: 6px;

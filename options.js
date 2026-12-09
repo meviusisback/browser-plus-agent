@@ -73,6 +73,7 @@ const ui = {
   scanBtn: document.getElementById("scanBtn"),
   bridgeNotice: document.getElementById("bridgeNotice"),
   scanStatus: document.getElementById("scanStatus"),
+  favouriteAgent: document.getElementById("favouriteAgent"),
   agentList: document.getElementById("agentList"),
   // Browse health check
   configureBrowseBtn: document.getElementById("configureBrowseBtn"),
@@ -134,6 +135,7 @@ let settings = { ...DEFAULTS };
 let apiKeys = {};
 let userProfile = { ...PROFILE_DEFAULTS };
 let lastScan = null;
+let renderedAgents = [];
 
 init();
 
@@ -189,6 +191,7 @@ function hydrateForm() {
   ui.autoSync.checked = Boolean(settings.autoSync);
   ui.includePageContext.checked = Boolean(settings.includePageContext);
   ui.conciseMode.checked = Boolean(settings.conciseMode);
+  renderFavouriteSelect(renderedAgents.length > 0 ? renderedAgents : AGENT_CATALOG);
   renderPreview();
 }
 
@@ -199,10 +202,39 @@ function bindEvents() {
   ui.radioEmbed.addEventListener("change", () => setMode("embed"));
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "sync" || !changes.theme) return;
-    settings.theme = changes.theme.newValue;
-    hydrateForm();
+    if (area !== "sync") return;
+    let shouldRefreshAgents = false;
+    if (changes.theme) {
+      settings.theme = changes.theme.newValue;
+      hydrateForm();
+    }
+    if (changes.activeAgent) {
+      settings.activeAgent = changes.activeAgent.newValue || DEFAULTS.activeAgent;
+      shouldRefreshAgents = true;
+    }
+    if (changes.favouriteAgent) {
+      settings.favouriteAgent = changes.favouriteAgent.newValue || "";
+      shouldRefreshAgents = true;
+    }
+    if (shouldRefreshAgents && renderedAgents.length > 0) {
+      renderAgentList(renderedAgents);
+    }
   });
+
+  if (ui.favouriteAgent) {
+    ui.favouriteAgent.addEventListener("change", async () => {
+      const nextFav = ui.favouriteAgent.value;
+      settings.favouriteAgent = nextFav;
+      await chrome.storage.sync.set({ favouriteAgent: nextFav });
+      if (renderedAgents.length > 0) renderAgentList(renderedAgents);
+      const favAgent = (renderedAgents.length > 0 ? renderedAgents : AGENT_CATALOG).find((a) => a.id === nextFav);
+      setStatus(
+        ui.scanStatus,
+        nextFav ? `Favourite agent set to ${favAgent?.name || nextFav}.` : "Favourite agent cleared.",
+        "success",
+      );
+    });
+  }
 
   ui.scanBtn.addEventListener("click", () => scanAndAutoConfigure({ autoSave: true }));
   ui.configureBrowseBtn.addEventListener("click", onConfigureBrowse);
@@ -401,7 +433,6 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
     lastScan = bridgeData;
 
     const installedAgents = (bridgeData.agents || []).filter((a) => a.installed);
-    const nativeReady = installedAgents.filter((a) => a.supportsNativeChat);
 
     // Auto-configure detected agents while preserving user model overrides.
     const nextConfigured = { ...(settings.configuredAgents || {}) };
@@ -419,18 +450,6 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
     }
     settings.configuredAgents = nextConfigured;
 
-    // Pick a sensible active agent if the current one isn't installed.
-    if (!nativeReady.some((a) => a.id === settings.activeAgent) && nativeReady.length > 0) {
-      settings.activeAgent = nativeReady[0].id;
-    }
-
-    if (autoSave || Object.keys(settings.configuredAgents || {}).length > 0) {
-      await chrome.storage.sync.set({
-        configuredAgents: settings.configuredAgents,
-        activeAgent: settings.activeAgent,
-      });
-    }
-
     const directApiAgents = AGENT_CATALOG.filter((a) => a.directApi).map((a) => {
       const configured = Boolean(apiKeys[a.id]);
       return {
@@ -445,7 +464,24 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
       };
     });
 
-    renderAgentList([...directApiAgents, ...(bridgeData.agents || [])]);
+    const allAgents = [...directApiAgents, ...(bridgeData.agents || [])];
+    const readyNativeAgents = allAgents.filter((a) => a.installed && a.supportsNativeChat);
+
+    // Keep the latest used agent if it's still available; otherwise fall back to favourite or first ready.
+    const prevActive = settings.activeAgent;
+    if (!readyNativeAgents.some((a) => a.id === settings.activeAgent) && readyNativeAgents.length > 0) {
+      const favReady = readyNativeAgents.find((a) => a.id === settings.favouriteAgent);
+      settings.activeAgent = favReady ? favReady.id : readyNativeAgents[0].id;
+    }
+
+    if (autoSave || Object.keys(settings.configuredAgents || {}).length > 0 || settings.activeAgent !== prevActive) {
+      await chrome.storage.sync.set({
+        configuredAgents: settings.configuredAgents,
+        activeAgent: settings.activeAgent,
+      });
+    }
+
+    renderAgentList(allAgents);
     renderBrowseHealth(bridgeData.browse, true);
 
     setStatus(
@@ -553,12 +589,36 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
   ui.scanBtn.disabled = false;
 }
 
+function renderFavouriteSelect(agents) {
+  if (!ui.favouriteAgent) return;
+  const nativeAgents = (agents || AGENT_CATALOG).filter((a) => a.supportsNativeChat);
+  const currentFav = settings.favouriteAgent || "";
+
+  ui.favouriteAgent.innerHTML = "";
+  const noneOpt = document.createElement("option");
+  noneOpt.value = "";
+  noneOpt.textContent = "None (use latest used)";
+  ui.favouriteAgent.appendChild(noneOpt);
+
+  for (const agent of nativeAgents) {
+    const opt = document.createElement("option");
+    opt.value = agent.id;
+    opt.textContent = agent.installed ? agent.name : `${agent.name} (not detected)`;
+    ui.favouriteAgent.appendChild(opt);
+  }
+
+  ui.favouriteAgent.value = currentFav;
+}
+
 function renderAgentList(agents) {
+  renderedAgents = agents;
+  renderFavouriteSelect(agents);
   ui.agentList.innerHTML = "";
 
   for (const agent of agents) {
     const saved = settings.configuredAgents?.[agent.id] || {};
-    const isDefault = settings.activeAgent === agent.id;
+    const isLatest = settings.activeAgent === agent.id;
+    const isFavourite = settings.favouriteAgent === agent.id;
 
     const row = document.createElement("div");
     row.className = `agent-row${agent.installed ? "" : " is-missing"}`;
@@ -622,10 +682,17 @@ function renderAgentList(agents) {
     }
     if (browseBadge.textContent) titleLine.appendChild(browseBadge);
 
-    if (isDefault && agent.supportsNativeChat) {
+    if (isFavourite && agent.supportsNativeChat) {
+      const favBadge = document.createElement("span");
+      favBadge.className = "badge badge-fav";
+      favBadge.textContent = "★ Favourite";
+      titleLine.appendChild(favBadge);
+    }
+
+    if (isLatest && agent.supportsNativeChat) {
       const defBadge = document.createElement("span");
       defBadge.className = "badge badge-accent";
-      defBadge.textContent = "Default";
+      defBadge.textContent = "Latest";
       titleLine.appendChild(defBadge);
     }
 
@@ -658,7 +725,28 @@ function renderAgentList(agents) {
       });
       controls.appendChild(modelInput);
 
-      if (agent.installed && !isDefault) {
+      const favBtn = document.createElement("button");
+      favBtn.type = "button";
+      favBtn.className = isFavourite
+        ? "btn btn-tonal btn-sm btn-fav-star is-active"
+        : "btn btn-ghost btn-sm btn-fav-star";
+      favBtn.textContent = isFavourite ? "★" : "☆";
+      favBtn.title = isFavourite ? "Remove favourite" : `Set ${agent.name} as favourite`;
+      favBtn.setAttribute("aria-label", favBtn.title);
+      favBtn.addEventListener("click", async () => {
+        const nextFav = isFavourite ? "" : agent.id;
+        settings.favouriteAgent = nextFav;
+        await chrome.storage.sync.set({ favouriteAgent: nextFav });
+        renderAgentList(agents);
+        setStatus(
+          ui.scanStatus,
+          nextFav ? `Favourite agent set to ${agent.name}.` : "Favourite agent cleared.",
+          "success",
+        );
+      });
+      controls.appendChild(favBtn);
+
+      if (agent.installed && !isLatest) {
         const useBtn = document.createElement("button");
         useBtn.type = "button";
         useBtn.className = "btn btn-tonal btn-sm";
@@ -669,7 +757,7 @@ function renderAgentList(agents) {
           await chrome.storage.sync.set({ activeAgent: agent.id, mode: "native" });
           hydrateForm();
           renderAgentList(agents);
-          setStatus(ui.scanStatus, `Default agent set to ${agent.name} (Native Chat).`);
+          setStatus(ui.scanStatus, `Active agent set to ${agent.name} (Native Chat).`);
         });
         controls.appendChild(useBtn);
       }

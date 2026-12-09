@@ -442,9 +442,17 @@
         <div class="section-head">
           <div>
             <h2>Agents on This Machine</h2>
-            <p class="hint">Enable agents in the Side Panel selector, override models, or pick your default backend.</p>
+            <p class="hint">Enable agents in the Side Panel selector, override models, or set a favourite.</p>
           </div>
           <button type="button" class="btn btn-tonal btn-sm" id="showOnboardingBtn" hidden>Bridge Setup Guide</button>
+        </div>
+
+        <div class="favourite-agent-bar">
+          <div class="favourite-agent-copy">
+            <label for="favouriteAgent">Favourite agent</label>
+            <span class="hint">Pinned to the top of the Side Panel list and used as fallback if your latest agent is unavailable.</span>
+          </div>
+          <select class="input favourite-agent-select" id="favouriteAgent"></select>
         </div>
 
         <div class="callout" id="bridgeNotice" hidden>

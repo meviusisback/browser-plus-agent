@@ -23,6 +23,8 @@ import { runDirectChat } from "./lib/direct-llm.js";
 const PROBE_TIMEOUT_MS = 2500;
 const PROBE_RETRY_MS = 15000;
 const TOAST_MS = 2600;
+const LAST_SESSION_KEY = "lastChatSession";
+const MAX_SAVED_MESSAGES = 100;
 
 /** Active page interactions that agents can execute via `browse` MCP. */
 const BROWSE_ACTIONS = [
@@ -145,6 +147,7 @@ const state = {
   ollamaModels: [],
   llamaCppModels: [],
   discoveredAgents: [],
+  backendsProbed: false,
   browseStatus: null,
   activeTab: null,
   attachTab: true,
@@ -169,9 +172,20 @@ init();
 async function init() {
   try {
     state.settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
-    const local = await chrome.storage.local.get([API_KEYS_KEY, USER_PROFILE_KEY]);
+    const local = await chrome.storage.local.get([API_KEYS_KEY, USER_PROFILE_KEY, LAST_SESSION_KEY]);
     state.apiKeys = local[API_KEYS_KEY] || {};
     state.userProfile = { ...PROFILE_DEFAULTS, ...(local[USER_PROFILE_KEY] || {}) };
+    const savedSession = local[LAST_SESSION_KEY];
+    if (savedSession && Array.isArray(savedSession.messages) && savedSession.messages.length > 0) {
+      state.messages = savedSession.messages.map((m) => ({
+        ...m,
+        streaming: false,
+        status: m.streaming ? (m.text ? "" : "Interrupted.") : m.status || "",
+      }));
+      if (savedSession.sessionId && savedSession.agentId === state.settings.activeAgent) {
+        state.sessionId = savedSession.sessionId;
+      }
+    }
   } catch (error) {
     console.warn("[Browse Plus Agent] Could not read settings:", error);
   }
@@ -300,6 +314,7 @@ function bindEvents() {
     abortActiveStream();
     state.messages = [];
     state.sessionId = "";
+    clearLastSession();
     ui.chatMessages.innerHTML = "";
     renderMessages();
     ui.chatInput.focus();
@@ -471,7 +486,7 @@ function onStorageChanged(changes, area) {
       }
       if (key === "mode") modeChanged = true;
       if (key === "t3Url") embedUrlChanged = true;
-      if (key === "bridgeUrl" || key === "configuredAgents" || key === "activeAgent") {
+      if (key === "bridgeUrl" || key === "configuredAgents" || key === "activeAgent" || key === "favouriteAgent") {
         bridgeChanged = true;
       }
     }
@@ -661,16 +676,30 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
     );
   }
 
+  state.backendsProbed = true;
   renderAgentSelect();
   renderBrowsePill();
   if (state.messages.length === 0) renderMessages();
   if (state.bridgeOnline) warmupActiveAgent();
 }
 
+function getEffectiveActiveAgentId() {
+  const agents = getAvailableChatAgents();
+  const desired = state.settings.activeAgent;
+  if (desired && agents.some((a) => a.id === desired)) return desired;
+  // Before initial backend discovery finishes, keep the saved agent so it isn't clobbered.
+  if (!state.backendsProbed && desired && AGENT_CATALOG.some((a) => a.id === desired)) {
+    return desired;
+  }
+  const fav = state.settings.favouriteAgent;
+  if (fav && agents.some((a) => a.id === fav)) return fav;
+  return agents[0]?.id || "opencode";
+}
+
 function warmupActiveAgent() {
   if (!state.bridgeOnline) return;
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
-  const activeId = state.settings.activeAgent || "opencode";
+  const activeId = getEffectiveActiveAgentId();
   const agent = getAvailableChatAgents().find((a) => a.id === activeId);
   const agentId = state.settings.mode === "native" && agent && !agent.directApi ? activeId : "";
   const model = agentId ? getAgentModel(agentId) : "";
@@ -728,7 +757,7 @@ function flashTriggerPicked(el) {
 }
 
 async function applyModelChoice(rawModel) {
-  const agentId = state.settings.activeAgent || "opencode";
+  const agentId = getEffectiveActiveAgentId();
   const model = String(rawModel || "").trim();
   const prev = state.settings.configuredAgents?.[agentId] || {};
   state.settings.configuredAgents = {
@@ -908,7 +937,7 @@ function getAgentReasoningLevels(agentId) {
 }
 
 function renderModelOptionsList(filter = "") {
-  const agentId = state.settings.activeAgent || "opencode";
+  const agentId = getEffectiveActiveAgentId();
   const currentModel = getAgentModel(agentId);
   const uniqueModels = getAgentModels(agentId);
   const q = String(filter || "").toLowerCase();
@@ -964,7 +993,7 @@ function renderModelOptionsList(filter = "") {
 }
 
 function renderModelMenu({ animateEffort = null } = {}) {
-  const agentId = state.settings.activeAgent || "opencode";
+  const agentId = getEffectiveActiveAgentId();
   const currentModel = getAgentModel(agentId);
   const levels = getAgentReasoningLevels(agentId);
 
@@ -1009,24 +1038,32 @@ function renderModelMenu({ animateEffort = null } = {}) {
 
 function renderAgentSelect() {
   const agents = getAvailableChatAgents();
-  const desired = state.settings.activeAgent;
-  const chosen = agents.some((a) => a.id === desired) ? desired : agents[0]?.id || "opencode";
-  state.settings.activeAgent = chosen;
+  const chosen = getEffectiveActiveAgentId();
+  const favId = state.settings.favouriteAgent || "";
 
-  const activeAgentObj = agents.find((a) => a.id === chosen);
+  const orderedAgents = favId
+    ? [
+        ...agents.filter((a) => a.id === favId),
+        ...agents.filter((a) => a.id !== favId),
+      ]
+    : agents;
+
+  const activeAgentObj =
+    agents.find((a) => a.id === chosen) || AGENT_CATALOG.find((a) => a.id === chosen);
   ui.agentIcon.innerHTML = getAgentLogoSvg(chosen);
   ui.agentLabel.textContent = AGENT_SHORT_NAMES[chosen] || activeAgentObj?.name || chosen;
   ui.agentTrigger.title = activeAgentObj?.name || chosen;
 
   ui.agentMenu.innerHTML = "";
-  for (const agent of agents) {
+  for (const agent of orderedAgents) {
     const item = document.createElement("button");
     item.type = "button";
     item.role = "option";
     const isSelected = agent.id === chosen;
+    const isFav = agent.id === favId;
     item.className = `agent-option${isSelected ? " is-selected" : ""}${agent.browseConfigured ? " is-browse" : ""}`;
     item.setAttribute("aria-selected", String(isSelected));
-    item.title = agent.name;
+    item.title = isFav ? `${agent.name} (Favourite)` : agent.name;
 
     const main = document.createElement("span");
     main.className = "agent-option-main";
@@ -1041,11 +1078,19 @@ function renderAgentSelect() {
     main.appendChild(icon);
     main.appendChild(name);
 
+    item.appendChild(main);
+
+    if (isFav) {
+      const fav = document.createElement("span");
+      fav.className = "agent-option-fav";
+      fav.textContent = "★";
+      fav.title = "Favourite agent";
+      item.appendChild(fav);
+    }
+
     const dot = document.createElement("span");
     dot.className = "agent-option-dot";
     dot.title = agent.browseConfigured ? "Browse MCP ready" : "";
-
-    item.appendChild(main);
     item.appendChild(dot);
 
     item.addEventListener("click", async () => {
@@ -1054,6 +1099,7 @@ function renderAgentSelect() {
       state.settings.activeAgent = agent.id;
       state.sessionId = "";
       await chrome.storage.sync.set({ activeAgent: agent.id });
+      saveLastSession();
       renderAgentSelect();
       renderModelMenu();
       flashTriggerPicked(ui.agentTrigger);
@@ -1129,7 +1175,7 @@ async function refreshBrowseStatus({ finalCheck = false } = {}) {
 }
 
 function renderBrowsePill() {
-  const activeId = state.settings.activeAgent;
+  const activeId = getEffectiveActiveAgentId();
   const agent = state.discoveredAgents.find((a) => a.id === activeId);
   const browse = state.browseStatus;
 
@@ -1328,6 +1374,7 @@ function renderMessageActions(container, msg, index) {
         if (state.streaming) abortActiveStream();
         state.messages = state.messages.slice(0, index);
         state.sessionId = "";
+        saveLastSession();
         ui.chatInput.value = msg.text || "";
         autoSizeInput();
         renderMessages();
@@ -1346,6 +1393,7 @@ function renderMessageActions(container, msg, index) {
         if (!prevPrompt) return;
         state.messages = state.messages.slice(0, userIdx);
         state.sessionId = "";
+        saveLastSession();
         renderMessages();
         ui.chatInput.value = prevPrompt;
         sendMessage();
@@ -1358,6 +1406,7 @@ function renderMessageActions(container, msg, index) {
       if (state.streaming) abortActiveStream();
       state.messages = state.messages.slice(0, index + 1);
       state.sessionId = "";
+      saveLastSession();
       renderMessages();
       ui.chatInput.focus();
       toast("Forked conversation from here.");
@@ -1367,7 +1416,7 @@ function renderMessageActions(container, msg, index) {
 
 function renderMessages() {
   if (state.messages.length === 0) {
-    const agentId = state.settings.activeAgent || "opencode";
+    const agentId = getEffectiveActiveAgentId();
     const key = `${agentId}`;
     const existingEmpty = ui.chatMessages.querySelector(".empty-state");
     if (existingEmpty && existingEmpty.dataset.key === key && ui.chatMessages.querySelectorAll(".empty-state").length === 1) {
@@ -1590,7 +1639,11 @@ async function sendMessage() {
   const rawPrompt = ui.chatInput.value.trim();
   if (!rawPrompt || state.streaming) return;
 
-  const agentId = state.settings.activeAgent || "opencode";
+  const agentId = getEffectiveActiveAgentId();
+  if (state.settings.activeAgent !== agentId) {
+    state.settings.activeAgent = agentId;
+    chrome.storage.sync.set({ activeAgent: agentId }).catch(() => {});
+  }
   const rawAgentName = getAvailableChatAgents().find((a) => a.id === agentId)?.name || agentId;
   const agentName = AGENT_SHORT_NAMES[agentId] || rawAgentName;
   const savedAgent = state.settings.configuredAgents?.[agentId] || {};
@@ -1617,6 +1670,7 @@ async function sendMessage() {
   state.messages.push(assistantMsg);
   setStreaming(true);
   renderMessages();
+  saveLastSession();
 
   const useDirectLlm = Boolean(AGENT_CATALOG.find((a) => a.id === agentId)?.directApi) || agentId === "ollama";
   if (useDirectLlm) {
@@ -1670,6 +1724,7 @@ async function sendMessage() {
       state.abortController = null;
       setStreaming(false);
       renderMessages();
+      saveLastSession();
     }
     return;
   }
@@ -1705,6 +1760,7 @@ async function sendMessage() {
       state.abortController = null;
       setStreaming(false);
       renderMessages();
+      saveLastSession();
     }
     return;
   }
@@ -1822,6 +1878,7 @@ async function sendMessage() {
     state.activeRequestId = "";
     setStreaming(false);
     renderMessages();
+    saveLastSession();
   }
 }
 
@@ -1892,7 +1949,36 @@ async function streamDirectLlamaCpp(finalPrompt, configuredModel, assistantMsg) 
     state.abortController = null;
     setStreaming(false);
     renderMessages();
+    saveLastSession();
   }
+}
+
+function saveLastSession() {
+  if (state.messages.length === 0) {
+    clearLastSession();
+    return;
+  }
+  const payload = {
+    agentId: getEffectiveActiveAgentId(),
+    sessionId: state.sessionId || "",
+    messages: state.messages.slice(-MAX_SAVED_MESSAGES).map((m) => ({
+      role: m.role,
+      agentId: m.agentId || "",
+      label: m.label || "",
+      modelShort: m.modelShort || "",
+      text: m.text || "",
+      status: m.streaming ? "" : m.status || "",
+      streaming: false,
+      isError: Boolean(m.isError),
+      createdAt: m.createdAt || Date.now(),
+    })),
+    updatedAt: Date.now(),
+  };
+  chrome.storage.local.set({ [LAST_SESSION_KEY]: payload }).catch(() => {});
+}
+
+function clearLastSession() {
+  chrome.storage.local.remove(LAST_SESSION_KEY).catch(() => {});
 }
 
 function abortActiveStream() {

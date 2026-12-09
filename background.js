@@ -492,7 +492,7 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
 
       const fields = [];
       const controls = document.querySelectorAll(
-        'input:not([type="hidden"]), textarea, select, button[type="submit"]',
+        'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea, select, [contenteditable="true"], [role="textbox"], button[type="submit"], input[type="checkbox"], input[type="radio"]',
       );
       for (const el of controls) {
         if (fields.length >= MAX_FIELDS) break;
@@ -520,17 +520,31 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
         } else if (tag === "select") {
           value = collapse(el.options?.[el.selectedIndex]?.text || el.value);
         } else if (tag !== "button") {
-          value = collapse(el.value).slice(0, 120);
+          value = collapse(el.isContentEditable ? el.textContent : el.value).slice(0, 120);
         }
 
         fields.push({ type, name: el.name || "", label: label.slice(0, 80), value });
+      }
+
+      const buttons = [];
+      const seenButtons = new Set();
+      for (const btn of document.querySelectorAll('button, [role="button"]')) {
+        if (buttons.length >= 25) break;
+        const rect = btn.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        const lbl = collapse(btn.innerText || btn.getAttribute("aria-label") || btn.getAttribute("data-tooltip"));
+        if (!lbl || lbl.length > 48) continue;
+        const key = lbl.toLowerCase();
+        if (seenButtons.has(key)) continue;
+        seenButtons.add(key);
+        buttons.push(lbl);
       }
 
       const rawText = String(document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
       const text = rawText.slice(0, MAX_TEXT);
       const truncated = rawText.length > MAX_TEXT;
 
-      return { selection, headings, fields, text, truncated };
+      return { selection, headings, fields, buttons, text, truncated };
     },
   });
 
@@ -547,6 +561,9 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
       return `- [${f.type}] ${id}${val}`;
     });
     parts.push(`Visible form controls:\n${lines.join("\n")}`);
+  }
+  if (snap.buttons?.length) {
+    parts.push(`Visible buttons: ${snap.buttons.join(" | ")}`);
   }
   if (snap.text) {
     parts.push(
@@ -592,6 +609,26 @@ async function focusTab(tabId, url) {
   return { ok: true, tabId: tab.id };
 }
 
+async function waitForTabLoad(tabId, timeoutMs = 8000) {
+  const current = await chrome.tabs.get(tabId).catch(() => null);
+  if (!current || current.status === "complete") return;
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info.status === "complete") finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  });
+}
+
 async function executeBrowserTool(toolName, args, requestedTabId) {
   if (toolName === "get_active_page") {
     const snap = await extractTabContext(requestedTabId, { compact: false });
@@ -610,20 +647,28 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
     if (!/^https?:\/\//i.test(rawUrl)) {
       return { ok: false, error: "Only http:// or https:// URLs are allowed." };
     }
+    let targetTab = null;
     if (args.newTab) {
-      const created = await chrome.tabs.create({ url: rawUrl, active: true });
-      if (typeof created.windowId === "number") {
-        await chrome.windows.update(created.windowId, { focused: true }).catch(() => {});
+      targetTab = await chrome.tabs.create({ url: rawUrl, active: true });
+      if (typeof targetTab.windowId === "number") {
+        await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => {});
       }
-      return { ok: true, tabId: created.id, url: rawUrl };
+    } else {
+      const tab = await resolveTargetTab(requestedTabId);
+      if (!tab) {
+        targetTab = await chrome.tabs.create({ url: rawUrl, active: true });
+      } else {
+        targetTab = await chrome.tabs.update(tab.id, { url: rawUrl, active: true });
+      }
     }
-    const tab = await resolveTargetTab(requestedTabId);
-    if (!tab) {
-      const created = await chrome.tabs.create({ url: rawUrl, active: true });
-      return { ok: true, tabId: created.id, url: rawUrl };
-    }
-    await chrome.tabs.update(tab.id, { url: rawUrl, active: true });
-    return { ok: true, tabId: tab.id, url: rawUrl };
+    await waitForTabLoad(targetTab.id, 8000);
+    const updated = await chrome.tabs.get(targetTab.id).catch(() => targetTab);
+    return {
+      ok: true,
+      tabId: targetTab.id,
+      url: updated?.url || rawUrl,
+      title: updated?.title || "",
+    };
   }
 
   const tab = await resolveTargetTab(requestedTabId);
@@ -642,24 +687,45 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         };
-        let target = sel ? document.querySelector(sel) : null;
+        let target = null;
+        if (sel) {
+          const matches = Array.from(document.querySelectorAll(sel));
+          target = matches.find(isVis) || matches[0] || null;
+        }
         if (!target && txt) {
-          const els = document.querySelectorAll(
-            'a, button, [role="button"], input[type="submit"], input[type="button"], summary',
-          );
-          for (const el of els) {
-            if (!isVis(el)) continue;
-            const label = (el.innerText || el.value || el.getAttribute("aria-label") || "").trim().toLowerCase();
-            if (label === txt || label.includes(txt)) {
-              target = el;
-              break;
-            }
-          }
+          const els = Array.from(
+            document.querySelectorAll(
+              'a, button, [role="button"], input[type="submit"], input[type="button"], summary',
+            ),
+          ).filter(isVis);
+          const labelsOf = (el) =>
+            [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("data-tooltip")]
+              .map((s) => String(s || "").trim().toLowerCase())
+              .filter(Boolean);
+          target =
+            els.find((el) => labelsOf(el).some((l) => l === txt)) ||
+            els.find((el) => labelsOf(el).some((l) => l.includes(txt))) ||
+            null;
         }
         if (!target) return { ok: false, error: "Matching visible element not found." };
         target.scrollIntoView({ block: "center", behavior: "instant" });
+        const rect = target.getBoundingClientRect();
+        const evtOpts = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+        };
+        target.dispatchEvent(new PointerEvent("pointerdown", evtOpts));
+        target.dispatchEvent(new MouseEvent("mousedown", evtOpts));
+        target.dispatchEvent(new PointerEvent("pointerup", evtOpts));
+        target.dispatchEvent(new MouseEvent("mouseup", evtOpts));
         target.click();
-        return { ok: true, clicked: (target.innerText || target.tagName).trim().slice(0, 80) };
+        return {
+          ok: true,
+          clicked: (target.innerText || target.getAttribute("aria-label") || target.tagName).trim().slice(0, 80),
+        };
       },
     });
     return res?.[0]?.result || { ok: false, error: "Click script failed." };
@@ -673,10 +739,21 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
       target: { tabId: tab.id },
       args: [selector, labelQuery, value],
       func: (sel, lbl, val) => {
-        let target = sel ? document.querySelector(sel) : null;
+        const isVis = (el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        let target = null;
+        if (sel) {
+          const matches = Array.from(document.querySelectorAll(sel));
+          target = matches.find(isVis) || matches[0] || null;
+        }
         if (!target && lbl) {
-          const inputs = document.querySelectorAll("input, textarea, select");
+          const inputs = document.querySelectorAll(
+            'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="textbox"]',
+          );
           for (const el of inputs) {
+            if (!isVis(el)) continue;
             const name = (el.name || "").toLowerCase();
             const ph = (el.placeholder || "").toLowerCase();
             const aria = (el.getAttribute("aria-label") || "").toLowerCase();
@@ -691,11 +768,29 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
             }
           }
         }
-        if (!target) return { ok: false, error: "Matching form field not found." };
+        if (!target) return { ok: false, error: "Matching visible form field not found." };
         if (target.type === "password") {
           return { ok: false, error: "Refusing to auto-fill password fields without manual entry." };
         }
+        target.scrollIntoView({ block: "center", behavior: "instant" });
         target.focus();
+        if (target.isContentEditable) {
+          const selection = window.getSelection();
+          if (selection) {
+            selection.selectAllChildren(target);
+          }
+          document.execCommand("insertText", false, val);
+          if (val && !String(target.innerText || "").trim()) {
+            target.innerText = val;
+            target.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
+          }
+          target.dispatchEvent(new Event("change", { bubbles: true }));
+          const readBack = String(target.innerText || "").trim();
+          if (val && !readBack) {
+            return { ok: false, error: "Editable field remained empty after filling." };
+          }
+          return { ok: true, filled: target.getAttribute("aria-label") || target.tagName, value: readBack.slice(0, 120) };
+        }
         if (target instanceof HTMLSelectElement) {
           const opt = Array.from(target.options).find(
             (o) => o.value === val || o.text.toLowerCase().includes(val.toLowerCase()),
@@ -703,7 +798,7 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
           if (!opt) return { ok: false, error: `Option "${val}" not found.` };
           target.value = opt.value;
           target.dispatchEvent(new Event("change", { bubbles: true }));
-          return { ok: true, filled: opt.text };
+          return { ok: true, filled: opt.text, value: opt.value };
         }
         const proto =
           target instanceof HTMLTextAreaElement
@@ -714,7 +809,11 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
         else target.value = val;
         target.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
         target.dispatchEvent(new Event("change", { bubbles: true }));
-        return { ok: true, filled: target.name || target.placeholder || target.tagName };
+        const readBack = String(target.value ?? "");
+        if (val && !readBack) {
+          return { ok: false, error: "Input field remained empty after filling." };
+        }
+        return { ok: true, filled: target.name || target.placeholder || target.tagName, value: readBack.slice(0, 120) };
       },
     });
     return res?.[0]?.result || { ok: false, error: "Fill script failed." };

@@ -838,7 +838,8 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
         args.push("--session", sessionId);
       }
       if (model) {
-        const modelArg = effort && !model.includes("#") ? `${model}#${effort}` : model;
+        const isLocalProvider = /^(ollama|llamacpp|llama-cpp|lmstudio)\//i.test(model);
+        const modelArg = effort && !model.includes("#") && !isLocalProvider ? `${model}#${effort}` : model;
         args.push("--model", modelArg);
       }
       args.push(message);
