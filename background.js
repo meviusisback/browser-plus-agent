@@ -333,6 +333,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
 
+  if (message?.type === "EXECUTE_BROWSER_TOOL") {
+    executeBrowserTool(message.tool, message.args || {}, message.tabId)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
   return false;
 });
 
@@ -433,6 +440,167 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
   }
 
   return { ok: true, formatted: parts.join("\n\n") };
+}
+
+// ---------------------------------------------------------------------------
+// Built-in extension browser tools (for zero-bridge Direct API & Ollama mode)
+// ---------------------------------------------------------------------------
+
+async function resolveTargetTab(requestedTabId) {
+  let tab = null;
+  if (typeof requestedTabId === "number") {
+    tab = await chrome.tabs.get(requestedTabId).catch(() => null);
+  }
+  if (!tab) {
+    [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  }
+  return tab;
+}
+
+async function executeBrowserTool(toolName, args, requestedTabId) {
+  if (toolName === "get_active_page") {
+    const snap = await extractTabContext(requestedTabId, { compact: false });
+    if (!snap.ok) return snap;
+    const tab = await resolveTargetTab(requestedTabId);
+    return {
+      ok: true,
+      url: tab?.url || "",
+      title: tab?.title || "",
+      content: snap.formatted,
+    };
+  }
+
+  if (toolName === "navigate_tab") {
+    const rawUrl = String(args.url || "").trim();
+    if (!/^https?:\/\//i.test(rawUrl)) {
+      return { ok: false, error: "Only http:// or https:// URLs are allowed." };
+    }
+    if (args.newTab) {
+      const created = await chrome.tabs.create({ url: rawUrl, active: true });
+      if (typeof created.windowId === "number") {
+        await chrome.windows.update(created.windowId, { focused: true }).catch(() => {});
+      }
+      return { ok: true, tabId: created.id, url: rawUrl };
+    }
+    const tab = await resolveTargetTab(requestedTabId);
+    if (!tab) {
+      const created = await chrome.tabs.create({ url: rawUrl, active: true });
+      return { ok: true, tabId: created.id, url: rawUrl };
+    }
+    await chrome.tabs.update(tab.id, { url: rawUrl, active: true });
+    return { ok: true, tabId: tab.id, url: rawUrl };
+  }
+
+  const tab = await resolveTargetTab(requestedTabId);
+  if (!isInjectable(tab)) {
+    return { ok: false, error: "Active tab cannot be scripted." };
+  }
+
+  if (toolName === "click_element") {
+    const selector = String(args.selector || "").trim();
+    const textMatch = String(args.text || "").trim().toLowerCase();
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      args: [selector, textMatch],
+      func: (sel, txt) => {
+        const isVis = (el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        let target = sel ? document.querySelector(sel) : null;
+        if (!target && txt) {
+          const els = document.querySelectorAll(
+            'a, button, [role="button"], input[type="submit"], input[type="button"], summary',
+          );
+          for (const el of els) {
+            if (!isVis(el)) continue;
+            const label = (el.innerText || el.value || el.getAttribute("aria-label") || "").trim().toLowerCase();
+            if (label === txt || label.includes(txt)) {
+              target = el;
+              break;
+            }
+          }
+        }
+        if (!target) return { ok: false, error: "Matching visible element not found." };
+        target.scrollIntoView({ block: "center", behavior: "instant" });
+        target.click();
+        return { ok: true, clicked: (target.innerText || target.tagName).trim().slice(0, 80) };
+      },
+    });
+    return res?.[0]?.result || { ok: false, error: "Click script failed." };
+  }
+
+  if (toolName === "fill_field") {
+    const selector = String(args.selector || "").trim();
+    const labelQuery = String(args.label || args.name || "").trim().toLowerCase();
+    const value = String(args.value ?? "");
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      args: [selector, labelQuery, value],
+      func: (sel, lbl, val) => {
+        let target = sel ? document.querySelector(sel) : null;
+        if (!target && lbl) {
+          const inputs = document.querySelectorAll("input, textarea, select");
+          for (const el of inputs) {
+            const name = (el.name || "").toLowerCase();
+            const ph = (el.placeholder || "").toLowerCase();
+            const aria = (el.getAttribute("aria-label") || "").toLowerCase();
+            let textLbl = "";
+            if (el.id) {
+              const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+              if (l) textLbl = (l.innerText || "").toLowerCase();
+            }
+            if (name === lbl || textLbl.includes(lbl) || ph.includes(lbl) || aria.includes(lbl)) {
+              target = el;
+              break;
+            }
+          }
+        }
+        if (!target) return { ok: false, error: "Matching form field not found." };
+        if (target.type === "password") {
+          return { ok: false, error: "Refusing to auto-fill password fields without manual entry." };
+        }
+        target.focus();
+        if (target instanceof HTMLSelectElement) {
+          const opt = Array.from(target.options).find(
+            (o) => o.value === val || o.text.toLowerCase().includes(val.toLowerCase()),
+          );
+          if (!opt) return { ok: false, error: `Option "${val}" not found.` };
+          target.value = opt.value;
+          target.dispatchEvent(new Event("change", { bubbles: true }));
+          return { ok: true, filled: opt.text };
+        }
+        const proto =
+          target instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) setter.call(target, val);
+        else target.value = val;
+        target.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
+        target.dispatchEvent(new Event("change", { bubbles: true }));
+        return { ok: true, filled: target.name || target.placeholder || target.tagName };
+      },
+    });
+    return res?.[0]?.result || { ok: false, error: "Fill script failed." };
+  }
+
+  if (toolName === "scroll_page") {
+    const direction = String(args.direction || "down").toLowerCase();
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      args: [direction],
+      func: (dir) => {
+        if (dir === "top") window.scrollTo({ top: 0, behavior: "smooth" });
+        else if (dir === "bottom") window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+        else if (dir === "up") window.scrollBy({ top: -window.innerHeight * 0.8, behavior: "smooth" });
+        else window.scrollBy({ top: window.innerHeight * 0.8, behavior: "smooth" });
+      },
+    });
+    return { ok: true, scrolled: direction };
+  }
+
+  return { ok: false, error: `Unknown browser tool: ${toolName}` };
 }
 
 // Restore settings and ensure T3 cookies work in the side panel as soon as the worker wakes up.

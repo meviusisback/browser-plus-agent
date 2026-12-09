@@ -9,7 +9,7 @@
  *   - Persisting endpoints and tab context template in chrome.storage.sync
  */
 
-import { AGENT_CATALOG, DEFAULTS, formatTag, normalizeT3Url } from "./lib/config.js";
+import { AGENT_CATALOG, API_KEYS_KEY, DEFAULTS, formatTag, normalizeT3Url } from "./lib/config.js";
 
 const PREVIEW_TAB = {
   title: "Example page - Browse Plus Agent",
@@ -41,11 +41,19 @@ const ui = {
   browseGuide: document.getElementById("browseGuide"),
   mcpSnippet: document.getElementById("mcpSnippet"),
   copyMcpSnippet: document.getElementById("copyMcpSnippet"),
+  // Direct API keys (stored locally)
+  openaiKey: document.getElementById("openaiKey"),
+  openaiBaseUrl: document.getElementById("openaiBaseUrl"),
+  anthropicKey: document.getElementById("anthropicKey"),
+  geminiKey: document.getElementById("geminiKey"),
+  saveKeysBtn: document.getElementById("saveKeysBtn"),
+  keysStatus: document.getElementById("keysStatus"),
   // Form
   form: document.getElementById("settingsForm"),
   bridgeUrl: document.getElementById("bridgeUrl"),
   t3Url: document.getElementById("t3Url"),
   ollamaUrl: document.getElementById("ollamaUrl"),
+  opencodeServeUrl: document.getElementById("opencodeServeUrl"),
   tagTemplate: document.getElementById("tagTemplate"),
   autoSync: document.getElementById("autoSync"),
   includePageContext: document.getElementById("includePageContext"),
@@ -57,6 +65,7 @@ const ui = {
 };
 
 let settings = { ...DEFAULTS };
+let apiKeys = {};
 let lastScan = null;
 
 init();
@@ -64,6 +73,8 @@ init();
 async function init() {
   try {
     settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
+    const local = await chrome.storage.local.get(API_KEYS_KEY);
+    apiKeys = local[API_KEYS_KEY] || {};
   } catch {
     setStatus(ui.status, "Could not read saved settings.", "error");
   }
@@ -87,6 +98,11 @@ function hydrateForm() {
   ui.bridgeUrl.value = settings.bridgeUrl || DEFAULTS.bridgeUrl;
   ui.t3Url.value = settings.t3Url || DEFAULTS.t3Url;
   ui.ollamaUrl.value = settings.ollamaUrl || DEFAULTS.ollamaUrl;
+  ui.opencodeServeUrl.value = settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl;
+  ui.openaiBaseUrl.value = settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl;
+  ui.openaiKey.value = apiKeys["openai-api"] || "";
+  ui.anthropicKey.value = apiKeys["anthropic-api"] || "";
+  ui.geminiKey.value = apiKeys["gemini-api"] || "";
   ui.tagTemplate.value = settings.tagTemplate || DEFAULTS.tagTemplate;
   ui.autoSync.checked = Boolean(settings.autoSync);
   ui.includePageContext.checked = Boolean(settings.includePageContext);
@@ -108,6 +124,7 @@ function bindEvents() {
 
   ui.scanBtn.addEventListener("click", () => scanAndAutoConfigure({ autoSave: true }));
   ui.configureBrowseBtn.addEventListener("click", onConfigureBrowse);
+  ui.saveKeysBtn.addEventListener("click", onSaveApiKeys);
 
   ui.tagTemplate.addEventListener("input", renderPreview);
   ui.form.addEventListener("submit", onSave);
@@ -124,6 +141,32 @@ function bindEvents() {
   ui.copyMcpSnippet.addEventListener("click", async () => {
     await copyText(ui.mcpSnippet.textContent || "", ui.copyMcpSnippet);
   });
+}
+
+async function onSaveApiKeys() {
+  let openaiBaseUrl;
+  try {
+    openaiBaseUrl = normalizeT3Url(ui.openaiBaseUrl.value || DEFAULTS.openaiBaseUrl);
+  } catch (error) {
+    setStatus(ui.keysStatus, error.message, "error");
+    return;
+  }
+
+  apiKeys = {
+    "openai-api": ui.openaiKey.value.trim(),
+    "anthropic-api": ui.anthropicKey.value.trim(),
+    "gemini-api": ui.geminiKey.value.trim(),
+  };
+
+  try {
+    await chrome.storage.local.set({ [API_KEYS_KEY]: apiKeys });
+    settings.openaiBaseUrl = openaiBaseUrl;
+    await chrome.storage.sync.set({ openaiBaseUrl });
+    setStatus(ui.keysStatus, "API keys saved locally (never synced).");
+    await scanAndAutoConfigure({ autoSave: false });
+  } catch (error) {
+    setStatus(ui.keysStatus, `Save failed: ${error.message || error}`, "error");
+  }
 }
 
 async function setTheme(theme) {
@@ -189,7 +232,21 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
       });
     }
 
-    renderAgentList(bridgeData.agents || []);
+    const directApiAgents = AGENT_CATALOG.filter((a) => a.directApi).map((a) => {
+      const configured = Boolean(apiKeys[a.id]);
+      return {
+        ...a,
+        installed: configured,
+        running: configured,
+        models: a.suggestedModels || [],
+        statusNote: configured
+          ? "Ready (built-in browser tools, zero bridge)"
+          : "Add API key above to use without bridge",
+        browseConfigured: configured,
+      };
+    });
+
+    renderAgentList([...directApiAgents, ...(bridgeData.agents || [])]);
     renderBrowseHealth(bridgeData.browse, true);
 
     setStatus(
@@ -211,6 +268,19 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
       : [];
 
     const fallbackAgents = AGENT_CATALOG.map((a) => {
+      if (a.directApi) {
+        const configured = Boolean(apiKeys[a.id]);
+        return {
+          ...a,
+          installed: configured,
+          running: configured,
+          models: a.suggestedModels || [],
+          statusNote: configured
+            ? "Ready (built-in browser tools, zero bridge)"
+            : "Add API key above to use without bridge",
+          browseConfigured: configured,
+        };
+      }
       if (a.id === "t3") {
         return {
           ...a,
@@ -506,10 +576,12 @@ async function onSave(event) {
   let bridgeUrl;
   let t3Url;
   let ollamaUrl;
+  let opencodeServeUrl;
   try {
     bridgeUrl = normalizeT3Url(ui.bridgeUrl.value);
     t3Url = normalizeT3Url(ui.t3Url.value);
     ollamaUrl = normalizeT3Url(ui.ollamaUrl.value);
+    opencodeServeUrl = normalizeT3Url(ui.opencodeServeUrl.value);
   } catch (error) {
     setStatus(ui.status, error.message, "error");
     return;
@@ -532,6 +604,7 @@ async function onSave(event) {
       bridgeUrl,
       t3Url,
       ollamaUrl,
+      opencodeServeUrl,
       tagTemplate,
       autoSync,
       includePageContext,
@@ -541,6 +614,7 @@ async function onSave(event) {
       bridgeUrl,
       t3Url,
       ollamaUrl,
+      opencodeServeUrl,
       tagTemplate,
       autoSync,
       includePageContext,

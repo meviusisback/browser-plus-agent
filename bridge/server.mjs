@@ -221,6 +221,16 @@ const AGENT_DEFS = [
     supportsNativeChat: true,
   },
   {
+    id: "agy",
+    name: "Antigravity (agy)",
+    description: "Antigravity CLI with MCP Browse & reasoning effort",
+    binaries: ["agy"],
+    browseKey: "antigravity",
+    browseSupport: "mcp",
+    mcpConfigPaths: [path.join(HOME, ".gemini", "config", "mcp_config.json")],
+    supportsNativeChat: true,
+  },
+  {
     id: "gemini",
     name: "Gemini CLI",
     description: "Google Gemini CLI with MCP Browse support",
@@ -393,6 +403,7 @@ const REASONING_LEVELS = {
   omp: ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
   claude: ["", "low", "medium", "high"],
   codex: ["", "low", "medium", "high", "xhigh"],
+  agy: ["", "low", "medium", "high", "xhigh", "max"],
   gemini: [],
   ollama: [],
   t3: [],
@@ -477,6 +488,19 @@ function discoverCodexModels() {
   return Array.from(new Set([...found, "gpt-5.3-codex", "gpt-5.2", "o3"]));
 }
 
+async function discoverAgyModels() {
+  const bin = findBinary(["agy"]);
+  if (!bin) return [];
+  const res = await execAsync(bin, ["models"], { timeout: 3500 });
+  if (!res.ok) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^error:/i.test(l) && !/^NAME\b/i.test(l) && !/^[-=]+$/.test(l))
+    .map((l) => l.split(/\s+/)[0])
+    .filter(Boolean);
+}
+
 async function discoverAll() {
   const [
     browse,
@@ -486,6 +510,7 @@ async function discoverAll() {
     hermesProbe,
     opencodeModels,
     piModels,
+    agyModels,
   ] = await Promise.all([
     discoverBrowse(),
     probeHttp("http://127.0.0.1:11434/api/tags", 1200),
@@ -494,6 +519,7 @@ async function discoverAll() {
     probeHttp("http://127.0.0.1:9119/", 1200),
     discoverOpenCodeModels(),
     discoverPiModels(),
+    discoverAgyModels(),
   ]);
 
   let ollamaModels = [];
@@ -555,6 +581,8 @@ async function discoverAll() {
       models = ["sonnet", "opus", "haiku"];
     } else if (def.id === "codex") {
       models = codexModels;
+    } else if (def.id === "agy") {
+      models = agyModels;
     } else if (def.id === "gemini") {
       models = ["gemini-2.5-pro", "gemini-2.5-flash"];
     } else if (def.id === "orca" && binaryPath) {
@@ -702,6 +730,15 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       const args = sessionId
         ? ["exec", "resume", "--last", ...reasoningOpt, message]
         : ["exec", "--skip-git-repo-check", ...reasoningOpt, ...(model ? ["-m", model] : []), message];
+      return { bin, args, mode: "text", sessionMode: "boolean" };
+    }
+    case "agy": {
+      const bin = findBinary(["agy"]);
+      if (!bin) throw new Error("Antigravity CLI (`agy`) not found on this machine.");
+      const args = ["-p", message, "--output-format", "text"];
+      if (sessionId) args.push("--conversation", sessionId);
+      if (model) args.push("--model", model);
+      if (effort) args.push("--effort", effort);
       return { bin, args, mode: "text", sessionMode: "boolean" };
     }
     case "gemini": {

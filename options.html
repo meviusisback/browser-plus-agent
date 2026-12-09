@@ -131,6 +131,41 @@
         </section>
       </div>
 
+      <!-- ==================== DIRECT API BACKENDS (ZERO BRIDGE) ==================== -->
+      <section class="card" id="directApiCard">
+        <div class="section-head">
+          <div>
+            <h2>Direct API Backends (Zero Bridge Required)</h2>
+            <p class="hint">Recommended for most users: paste an API key to chat and control browser tabs directly with zero terminal setup. Keys stay local in Chrome storage.</p>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="saveKeysBtn">Save API Keys</button>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="openaiKey">OpenAI / Compatible API Key</label>
+            <input class="input input-mono" type="password" id="openaiKey" placeholder="sk-... (OpenAI, OpenRouter, Groq)" autocomplete="off" />
+          </div>
+
+          <div class="field">
+            <label for="openaiBaseUrl">OpenAI-Compatible Base URL</label>
+            <input class="input input-mono" type="url" id="openaiBaseUrl" placeholder="https://api.openai.com/v1" spellcheck="false" autocomplete="off" />
+          </div>
+
+          <div class="field">
+            <label for="anthropicKey">Anthropic API Key</label>
+            <input class="input input-mono" type="password" id="anthropicKey" placeholder="sk-ant-..." autocomplete="off" />
+          </div>
+
+          <div class="field">
+            <label for="geminiKey">Google Gemini API Key</label>
+            <input class="input input-mono" type="password" id="geminiKey" placeholder="AIza..." autocomplete="off" />
+          </div>
+        </div>
+
+        <p class="status" id="keysStatus" role="status" aria-live="polite"></p>
+      </section>
+
       <!-- ==================== AGENTS ON THIS MACHINE (3-COL GRID) ==================== -->
       <section class="card">
         <div class="section-head">
@@ -181,6 +216,12 @@
             <label for="ollamaUrl">Direct Ollama URL</label>
             <input class="input input-mono" type="url" id="ollamaUrl" name="ollamaUrl" placeholder="http://127.0.0.1:11434" spellcheck="false" autocomplete="off" required />
             <p class="hint">Works directly even without the bridge.</p>
+          </div>
+
+          <div class="field">
+            <label for="opencodeServeUrl">Direct OpenCode Serve URL</label>
+            <input class="input input-mono" type="url" id="opencodeServeUrl" name="opencodeServeUrl" placeholder="http://127.0.0.1:4096" spellcheck="false" autocomplete="off" required />
+            <p class="hint">Optional: run <code>opencode serve --cors "*"</code> for zero-bridge OpenCode.</p>
           </div>
 
           <div class="field">

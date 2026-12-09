@@ -8,7 +8,8 @@
  *   2. Embedded Web UI (T3 Code / any configured web UI in an iframe).
  */
 
-import { ACTIVE_TAB_KEY, AGENT_CATALOG, DEFAULTS, formatTag } from "./lib/config.js";
+import { ACTIVE_TAB_KEY, AGENT_CATALOG, API_KEYS_KEY, DEFAULTS, formatTag } from "./lib/config.js";
+import { runDirectChat } from "./lib/direct-llm.js";
 
 const PROBE_TIMEOUT_MS = 2500;
 const PROBE_RETRY_MS = 15000;
@@ -124,9 +125,11 @@ const ui = {
 
 const state = {
   settings: { ...DEFAULTS },
+  apiKeys: {},
   online: false,
   bridgeOnline: false,
   ollamaDirectOnline: false,
+  opencodeServeOnline: false,
   ollamaModels: [],
   discoveredAgents: [],
   browseStatus: null,
@@ -148,6 +151,8 @@ init();
 async function init() {
   try {
     state.settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
+    const local = await chrome.storage.local.get(API_KEYS_KEY);
+    state.apiKeys = local[API_KEYS_KEY] || {};
   } catch (error) {
     console.warn("[Browse Plus Agent] Could not read settings:", error);
   }
@@ -443,6 +448,14 @@ function onStorageChanged(changes, area) {
     return;
   }
 
+  if (area === "local" && changes[API_KEYS_KEY]) {
+    state.apiKeys = changes[API_KEYS_KEY].newValue || {};
+    if (state.settings.mode === "native") {
+      probeNativeBackends();
+    }
+    return;
+  }
+
   if (area === "local" && changes[ACTIVE_TAB_KEY]) {
     state.activeTab = changes[ACTIVE_TAB_KEY].newValue || null;
     if (state.settings.autoSync) state.attachTab = true;
@@ -547,30 +560,45 @@ function renderTabContext() {
 async function probeNativeBackends() {
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
   const ollamaUrl = (state.settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
+  const opencodeUrl = (state.settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl).replace(/\/$/, "");
 
-  const [bridgeRes, ollamaRes] = await Promise.all([
+  const [bridgeRes, ollamaRes, opencodeHealth] = await Promise.all([
     fetchJson(`${bridgeUrl}/api/discover`, 2200),
     fetchJson(`${ollamaUrl}/api/tags`, 1500),
+    fetchJson(`${opencodeUrl}/global/health`, 1200),
   ]);
 
   state.bridgeOnline = Boolean(bridgeRes?.ok);
   state.ollamaDirectOnline = Boolean(ollamaRes && Array.isArray(ollamaRes.models));
+  state.opencodeServeOnline = Boolean(opencodeHealth);
   state.ollamaModels = state.ollamaDirectOnline
     ? ollamaRes.models.map((m) => m.name).filter(Boolean)
     : [];
 
+  const directApiAgents = AGENT_CATALOG.filter((a) => a.directApi).map((a) => ({
+    ...a,
+    installed: Boolean(state.apiKeys?.[a.id]),
+    running: Boolean(state.apiKeys?.[a.id]),
+    models: a.suggestedModels || [],
+    browseConfigured: Boolean(state.apiKeys?.[a.id]),
+  }));
+
+  const hasZeroBridgeBackend =
+    directApiAgents.some((a) => a.installed) || state.ollamaDirectOnline || state.opencodeServeOnline;
+
   if (state.bridgeOnline) {
-    state.discoveredAgents = bridgeRes.agents || [];
+    state.discoveredAgents = [...directApiAgents, ...(bridgeRes.agents || [])];
     state.browseStatus = bridgeRes.browse || null;
     ui.bridgeBanner.hidden = true;
     setStatusDot("online", `Bridge connected (${bridgeUrl})`);
   } else {
-    state.discoveredAgents = [];
+    state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
-    ui.bridgeBanner.hidden = false;
+    // Standard users using Direct API keys, Ollama, or OpenCode Serve don't need the bridge banner.
+    ui.bridgeBanner.hidden = hasZeroBridgeBackend;
     setStatusDot(
-      state.ollamaDirectOnline ? "warn" : "offline",
-      state.ollamaDirectOnline ? "Bridge offline — Ollama available directly" : "Local bridge offline",
+      hasZeroBridgeBackend ? "online" : "offline",
+      hasZeroBridgeBackend ? "Direct backend ready (no bridge needed)" : "No backend connected",
     );
   }
 
@@ -604,11 +632,16 @@ function getAvailableChatAgents() {
     .filter((a) => a.supportsNativeChat)
     .filter((a) => {
       if (saved[a.id] && saved[a.id].enabled === false) return false;
-      if (state.discoveredAgents.length > 0) return Boolean(a.installed);
-      return true;
+      if (a.directApi) return Boolean(state.apiKeys?.[a.id]);
+      if (state.bridgeOnline) return Boolean(a.installed);
+      if (a.id === "ollama") return state.ollamaDirectOnline;
+      if (a.id === "opencode") return state.opencodeServeOnline;
+      return false;
     });
 
-  return list.length > 0 ? list : AGENT_CATALOG.filter((a) => a.supportsNativeChat);
+  if (list.length > 0) return list;
+  // When nothing is configured yet, offer the zero-bridge Direct API options + OpenCode.
+  return AGENT_CATALOG.filter((a) => a.directApi || a.id === "opencode");
 }
 
 function closePopovers() {
@@ -638,6 +671,7 @@ async function applyModelChoice(rawModel) {
 
 const EFFORT_LABELS = {
   "": "Auto",
+  none: "Off",
   off: "Off",
   minimal: "Min",
   low: "Low",
@@ -797,11 +831,19 @@ function renderBrowsePill() {
   ui.browsePill.classList.remove("is-ok", "is-warn", "is-err");
   ui.browsePill.removeAttribute("title");
 
-  if (!state.bridgeOnline) {
-    ui.browsePill.textContent = "Browse";
-    ui.browsePill.classList.add("is-err");
+  if (agent?.directApi) {
+    ui.browsePill.textContent = "Tools";
+    ui.browsePill.classList.add("is-ok");
     ui.browsePill.dataset.tooltip =
-      "Local bridge offline — cannot check Opencode Browse status.\nStart `npm run bridge` or click to open Settings.";
+      "Built-in Browser Tools are ON:\nThis direct API agent can read, navigate, click, and fill forms directly on your active tab with zero bridge or external extension needed.";
+    return;
+  }
+
+  if (!state.bridgeOnline) {
+    ui.browsePill.textContent = "Direct";
+    ui.browsePill.classList.add("is-warn");
+    ui.browsePill.dataset.tooltip =
+      "Running without the local bridge.\nAdd an API key in Settings for built-in browser tools, or start `npm run bridge` for CLI agents + Opencode Browse.";
     return;
   }
 
@@ -985,6 +1027,85 @@ async function sendMessage() {
   setStreaming(true);
   renderMessages();
 
+  const isDirectApi = Boolean(AGENT_CATALOG.find((a) => a.id === agentId)?.directApi);
+  if (isDirectApi) {
+    state.abortController = new AbortController();
+    try {
+      const result = await runDirectChat({
+        providerId: agentId,
+        apiKey: state.apiKeys?.[agentId] || "",
+        baseUrl: state.settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl,
+        model: savedAgent.model || "",
+        reasoning: state.settings.reasoningEffort || "",
+        history: state.messages.slice(0, -1),
+        finalPrompt,
+        tabId: state.activeTab?.tabId,
+        signal: state.abortController.signal,
+        onDelta: (text) => {
+          assistantMsg.status = "";
+          assistantMsg.text += text;
+          renderMessages();
+        },
+        onStatus: (text) => {
+          assistantMsg.status = text;
+          renderMessages();
+        },
+      });
+      if (result?.sessionId) state.sessionId = result.sessionId;
+      assistantMsg.status = "";
+      if (!assistantMsg.text) assistantMsg.text = "(Done.)";
+    } catch (error) {
+      if (error.name === "AbortError") {
+        assistantMsg.status = "Stopped.";
+      } else {
+        assistantMsg.status = "";
+        assistantMsg.isError = true;
+        assistantMsg.text = error.message || "Direct API request failed.";
+      }
+    } finally {
+      assistantMsg.streaming = false;
+      state.abortController = null;
+      setStreaming(false);
+      renderMessages();
+    }
+    return;
+  }
+
+  if (!state.bridgeOnline && agentId === "opencode" && state.opencodeServeOnline) {
+    state.abortController = new AbortController();
+    try {
+      await runDirectChat({
+        providerId: "opencode-serve",
+        baseUrl: state.settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl,
+        model: savedAgent.model || "",
+        finalPrompt,
+        signal: state.abortController.signal,
+        onDelta: (text) => {
+          assistantMsg.status = "";
+          assistantMsg.text += text;
+          renderMessages();
+        },
+        onStatus: (text) => {
+          assistantMsg.status = text;
+          renderMessages();
+        },
+      });
+      assistantMsg.status = "";
+      if (!assistantMsg.text) assistantMsg.text = "(No text output returned.)";
+    } catch (error) {
+      if (error.name !== "AbortError") {
+        assistantMsg.isError = true;
+        assistantMsg.text = error.message || "OpenCode Serve request failed.";
+      }
+    } finally {
+      assistantMsg.streaming = false;
+      state.abortController = null;
+      setStreaming(false);
+      renderMessages();
+    }
+    return;
+  }
+
   if (!state.bridgeOnline && agentId === "ollama" && state.ollamaDirectOnline) {
     await streamDirectOllama(finalPrompt, savedAgent.model, assistantMsg);
     return;
@@ -995,7 +1116,7 @@ async function sendMessage() {
     assistantMsg.status = "";
     assistantMsg.isError = true;
     assistantMsg.text =
-      "Local bridge is offline. Start it with `npm run bridge` in the extension folder (or switch to Web UI / Ollama).";
+      "No backend connected. Add an API key in Settings (OpenAI, Anthropic, Gemini), start Ollama / `opencode serve`, or run `npm run bridge` for CLI agents.";
     setStreaming(false);
     renderMessages();
     return;
