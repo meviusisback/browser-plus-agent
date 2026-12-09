@@ -1172,24 +1172,129 @@ function buildHeroOrbitalHtml(agentId) {
   `;
 }
 
+const MSG_ICONS = {
+  copy: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"/></svg>`,
+  check: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>`,
+  fork: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="3.5" r="1.5"/><circle cx="11.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><path d="M4.5 5v6M11.5 5v1.2a2.3 2.3 0 0 1-2.3 2.3H4.5"/></svg>`,
+  edit: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m10.8 2.6 2.6 2.6-7.6 7.6H3.2v-2.6l7.6-7.6Z"/></svg>`,
+  retry: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3.2h-3.2"/></svg>`,
+};
+
+function formatMessageTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (sameDay) return time;
+  const date = d.toLocaleDateString([], { month: "short", day: "numeric" });
+  return `${date}, ${time}`;
+}
+
+function formatFullDateTime(ts) {
+  if (!ts) return "";
+  return new Date(ts).toLocaleString([], {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function makeMsgActionButton(iconKey, label, title, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "msg-action-btn";
+  btn.title = title;
+  btn.innerHTML = `${MSG_ICONS[iconKey] || ""}<span>${escapeHtml(label)}</span>`;
+  btn.addEventListener("click", () => onClick(btn));
+  return btn;
+}
+
+function renderMessageActions(container, msg, index) {
+  const text = String(msg.text || "").trim();
+  const hideBar = Boolean(msg.streaming) || (!text && !msg.status);
+  container.hidden = hideBar;
+  if (hideBar) {
+    container.dataset.rendered = "";
+    return;
+  }
+
+  const stateKey = `${index}|${msg.createdAt || 0}|${msg.role}|${text.length}|${Boolean(msg.isError)}`;
+  if (container.dataset.rendered === stateKey) return;
+  container.dataset.rendered = stateKey;
+  container.innerHTML = "";
+
+  if (text) {
+    container.appendChild(
+      makeMsgActionButton("copy", "Copy", "Copy text", async (btn) => {
+        try {
+          await navigator.clipboard.writeText(text);
+          btn.classList.add("is-copied");
+          btn.innerHTML = `${MSG_ICONS.check}<span>Copied</span>`;
+          setTimeout(() => {
+            btn.classList.remove("is-copied");
+            btn.innerHTML = `${MSG_ICONS.copy}<span>Copy</span>`;
+          }, 1300);
+        } catch {
+          toast("Could not copy to clipboard.", true);
+        }
+      }),
+    );
+  }
+
+  if (msg.role === "user") {
+    container.appendChild(
+      makeMsgActionButton("edit", "Edit", "Edit prompt and branch from here", () => {
+        if (state.streaming) abortActiveStream();
+        state.messages = state.messages.slice(0, index);
+        state.sessionId = "";
+        ui.chatInput.value = msg.text || "";
+        autoSizeInput();
+        renderMessages();
+        ui.chatInput.focus();
+      }),
+    );
+  } else {
+    container.appendChild(
+      makeMsgActionButton("retry", "Retry", "Regenerate response", () => {
+        if (state.streaming) abortActiveStream();
+        let userIdx = index - 1;
+        while (userIdx >= 0 && state.messages[userIdx]?.role !== "user") {
+          userIdx -= 1;
+        }
+        const prevPrompt = userIdx >= 0 ? state.messages[userIdx]?.text : "";
+        if (!prevPrompt) return;
+        state.messages = state.messages.slice(0, userIdx);
+        state.sessionId = "";
+        renderMessages();
+        ui.chatInput.value = prevPrompt;
+        sendMessage();
+      }),
+    );
+  }
+
+  container.appendChild(
+    makeMsgActionButton("fork", "Fork", "Fork conversation from this message", () => {
+      if (state.streaming) abortActiveStream();
+      state.messages = state.messages.slice(0, index + 1);
+      state.sessionId = "";
+      renderMessages();
+      ui.chatInput.focus();
+      toast("Forked conversation from here.");
+    }),
+  );
+}
+
 function renderMessages() {
   if (state.messages.length === 0) {
     const agentId = state.settings.activeAgent || "opencode";
-    const agent = getAvailableChatAgents().find((a) => a.id === agentId);
-    const shortAgent = AGENT_SHORT_NAMES[agentId] || agent?.name || agentId;
-    const rawModel = getAgentModel(agentId);
-    const shortModel = rawModel ? formatModelShort(rawModel) : "";
-    const isDirect = Boolean(agent?.directApi);
-    const browseReady = Boolean(
-      isDirect ||
-        (state.browseStatus?.installed && state.browseStatus?.extensionConnected && agent?.browseConfigured),
-    );
-    const statusText = isDirect
-      ? "Built-in tools ready"
-      : browseReady
-        ? "Browse ready"
-        : "Tab ready";
-    const key = `${agentId}|${shortModel}|${statusText}`;
+    const key = `${agentId}`;
     const existingEmpty = ui.chatMessages.querySelector(".empty-state");
     if (existingEmpty && existingEmpty.dataset.key === key && ui.chatMessages.querySelectorAll(".empty-state").length === 1) {
       return;
@@ -1207,12 +1312,6 @@ function renderMessages() {
     header.innerHTML = `
       ${buildHeroOrbitalHtml(agentId)}
       <h2>What should we do?</h2>
-      <p class="empty-subtitle">
-        <span class="empty-status-dot${browseReady ? " is-ready" : ""}"></span>
-        <span>${escapeHtml(shortAgent)}</span>
-        <span class="empty-sep">·</span>
-        <span>${escapeHtml(statusText)}</span>
-      </p>
     `;
 
     const grid = document.createElement("div");
@@ -1221,11 +1320,9 @@ function renderMessages() {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "action-card";
-      const badge = action.id === "checkout" ? '<span class="badge-new">NEW</span>' : "";
       card.innerHTML = `
         <div class="action-card-head">
           <strong>${escapeHtml(action.title)}</strong>
-          ${badge}
         </div>
         <span>${escapeHtml(action.desc)}</span>
       `;
@@ -1263,9 +1360,13 @@ function renderMessages() {
       const status = document.createElement("div");
       status.className = "msg-status-wrap";
 
+      const actions = document.createElement("div");
+      actions.className = "msg-actions";
+
       wrapper.appendChild(meta);
       wrapper.appendChild(bubble);
       wrapper.appendChild(status);
+      wrapper.appendChild(actions);
       ui.chatMessages.appendChild(wrapper);
     }
 
@@ -1273,18 +1374,30 @@ function renderMessages() {
     const meta = wrapper.children[0];
     const bubble = wrapper.children[1];
     const statusWrap = wrapper.children[2];
+    const actionsWrap = wrapper.children[3];
+
+    const timeShort = formatMessageTime(msg.createdAt);
+    const timeFull = formatFullDateTime(msg.createdAt);
+    const timeHtml = timeShort
+      ? `<span class="msg-meta-time" title="${escapeHtml(timeFull)}">· ${escapeHtml(timeShort)}</span>`
+      : "";
 
     if (msg.role === "assistant" && msg.agentId) {
-      const metaKey = `${msg.agentId}|${msg.label || ""}|${msg.modelShort || ""}`;
+      const metaKey = `${msg.agentId}|${msg.label || ""}|${msg.modelShort || ""}|${timeShort}`;
       if (meta.dataset.rendered !== metaKey) {
         const modelHtml = msg.modelShort
           ? `<span class="msg-meta-model">· ${escapeHtml(msg.modelShort)}</span>`
           : "";
-        meta.innerHTML = `<span class="msg-meta-icon" aria-hidden="true">${getAgentLogoSvg(msg.agentId)}</span><span>${escapeHtml(msg.label || "Agent")}</span>${modelHtml}`;
+        meta.innerHTML = `<span class="msg-meta-icon" aria-hidden="true">${getAgentLogoSvg(msg.agentId)}</span><span>${escapeHtml(msg.label || "Agent")}</span>${modelHtml}${timeHtml}`;
         meta.dataset.rendered = metaKey;
       }
     } else {
-      meta.textContent = msg.label || (msg.role === "user" ? "You" : "Agent");
+      const label = msg.label || (msg.role === "user" ? "You" : "Agent");
+      const metaKey = `${label}|${timeShort}`;
+      if (meta.dataset.rendered !== metaKey) {
+        meta.innerHTML = `<span>${escapeHtml(label)}</span>${timeHtml}`;
+        meta.dataset.rendered = metaKey;
+      }
     }
 
     if (msg.streaming && !msg.text) {
@@ -1306,6 +1419,8 @@ function renderMessages() {
           : `<span class="msg-status" style="color:var(--ink-subtle)">${escapeHtml(msg.status)}</span>`
         : "";
     }
+
+    renderMessageActions(actionsWrap, msg, index);
   });
 
   ui.chatMessages.scrollTop = ui.chatMessages.scrollHeight;
@@ -1379,6 +1494,19 @@ async function buildOptimizedPrompt(rawPrompt, agentId) {
     );
   }
 
+  // When continuing from a forked/edited branch without a backend session ID, carry recent prior turns.
+  const isDirectApi = Boolean(agent?.directApi);
+  if (!isDirectApi && !state.sessionId && state.messages.length > 0) {
+    const prior = state.messages
+      .filter((m) => !m.isError && m.text && !m.streaming)
+      .slice(-8)
+      .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${String(m.text).slice(0, 600)}`)
+      .join("\n");
+    if (prior) {
+      hints.push(`[Conversation History (Branched)]\n${prior}\n[/Conversation History]`);
+    }
+  }
+
   const hintBlock = hints.length > 0 ? `${hints.join("\n")}\n` : "";
   return `${header}${hintBlock}${rawPrompt}`;
 }
@@ -1398,7 +1526,8 @@ async function sendMessage() {
   ui.chatInput.value = "";
   autoSizeInput();
 
-  state.messages.push({ role: "user", label: "You", text: rawPrompt });
+  const now = Date.now();
+  state.messages.push({ role: "user", label: "You", text: rawPrompt, createdAt: now });
   const assistantMsg = {
     role: "assistant",
     agentId,
@@ -1408,6 +1537,7 @@ async function sendMessage() {
     status: "Working…",
     streaming: true,
     isError: false,
+    createdAt: now,
   };
   state.messages.push(assistantMsg);
   setStreaming(true);

@@ -16,14 +16,6 @@
   src: url("./fonts/plus-jakarta-var.woff2") format("woff2-variations");
 }
 
-@font-face {
-  font-family: "Cormorant Garamond";
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: url("./fonts/cormorant-500.woff2") format("woff2");
-}
-
 :root {
   color-scheme: light;
 
@@ -33,7 +25,7 @@
   --surface-card: #efe9de;
   --surface-subtle: #efe9de;
   --surface-tonal: #e8e0d2;
-  --toggle-track: #e8e0d2;
+  --toggle-track: #e2dad0;
   --disabled: #e6dfd8;
 
   /* Text */
@@ -42,27 +34,31 @@
   --ink-subtle: #6c6a64;
   --ink-deep: #181715;
 
-  /* Brand & Accent (Anthropic coral + warm amber + status teal) */
+  /* Brand & Accent (Coral reserved for primary CTAs; sage-teal for active status) */
   --primary: #cc785c;
   --primary-hover: #a9583e;
   --on-primary: #ffffff;
   --accent: #cc785c;
   --accent-bright: #e8a55a;
   --accent-teal: #5db8a6;
-  --accent-tint: rgba(204, 120, 92, 0.14);
-  --accent-ring: rgba(204, 120, 92, 0.48);
-  --sheen: rgba(204, 120, 92, 0.18);
-  --accent-glow: radial-gradient(circle at 100% 0%, rgba(204, 120, 92, 0.11), transparent 72%);
+  --status: #297a6e;
+  --status-dot: #4ea897;
+  --status-tint: rgba(93, 184, 166, 0.16);
+  --switch-on: #3d3d3a;
+  --accent-tint: rgba(204, 120, 92, 0.12);
+  --accent-ring: rgba(61, 61, 58, 0.28);
+  --sheen: rgba(204, 120, 92, 0.14);
+  --accent-glow: radial-gradient(circle at 100% 0%, rgba(204, 120, 92, 0.08), transparent 72%);
 
   /* Semantic */
-  --hairline: #e6dfd8;
+  --hairline: #e2dad0;
   --hairline-soft: #ebe6df;
-  --positive: #5db872;
+  --positive: #3f9959;
   --positive-tint: rgba(93, 184, 114, 0.15);
-  --warning: #d4a017;
+  --warning: #b98312;
   --warning-tint: rgba(232, 165, 90, 0.18);
-  --negative: #c64545;
-  --negative-tint: rgba(198, 69, 69, 0.12);
+  --negative: #b94242;
+  --negative-tint: rgba(198, 69, 69, 0.1);
 
   /* Elevation (color-block first, subtle rare shadow) */
   --shadow-1: 0 1px 3px rgba(20, 20, 19, 0.06);
@@ -79,7 +75,7 @@
 
   /* Typography */
   --font: "Inter", "Adwaita Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --display: "Cormorant Garamond", "Tiempos Headline", Georgia, serif;
+  --display: "Plus Jakarta Sans", "Inter", "Adwaita Sans", ui-sans-serif, system-ui, sans-serif;
   --serif: var(--display);
   --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "Adwaita Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -105,6 +101,10 @@ html[data-theme="dark"] {
   --accent: #32b8c6;
   --accent-bright: #32b8c6;
   --accent-teal: #34d399;
+  --status: #32b8c6;
+  --status-dot: #34d399;
+  --status-tint: rgba(50, 184, 198, 0.16);
+  --switch-on: var(--primary);
   --accent-tint: rgba(50, 184, 198, 0.16);
   --accent-ring: rgba(50, 184, 198, 0.42);
   --sheen: rgba(50, 184, 198, 0.16);
@@ -340,7 +340,7 @@ code {
 }
 
 .switch:hover .switch-track {
-  box-shadow: 0 0 0 3px var(--accent-tint);
+  box-shadow: 0 0 0 3px var(--status-tint);
 }
 
 .switch-thumb {
@@ -356,7 +356,7 @@ code {
 }
 
 .switch input:checked + .switch-track {
-  background: var(--primary);
+  background: var(--switch-on);
 }
 
 .switch input:checked + .switch-track .switch-thumb {

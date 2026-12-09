@@ -109,10 +109,10 @@ html[data-theme="dark"] .top-bar {
 .page-hero h1 {
   margin: 0 0 6px;
   font-family: var(--display);
-  font-size: 32px;
-  font-weight: 500;
-  line-height: 38px;
-  letter-spacing: -0.025em;
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 34px;
+  letter-spacing: -0.028em;
   color: var(--ink);
 }
 

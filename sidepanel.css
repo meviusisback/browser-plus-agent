@@ -647,16 +647,16 @@ body {
 
 .browse-pill.is-ok {
   border-color: transparent;
-  background: var(--accent-tint);
-  color: var(--accent);
+  background: var(--status-tint);
+  color: var(--status);
 }
 
 .browse-pill.is-ok::before {
-  background: var(--accent-teal, var(--positive));
+  background: var(--status-dot, var(--positive));
 }
 
 .browse-pill.is-err {
-  border-color: rgba(162, 53, 68, 0.35);
+  border-color: rgba(198, 69, 69, 0.24);
   background: var(--negative-tint);
   color: var(--negative);
 }
@@ -1122,10 +1122,10 @@ html[data-theme="light"] .empty-aurora-c {
 .empty-question h2 {
   margin: 0 0 4px;
   font-family: var(--display);
-  font-size: 27px;
-  font-weight: 500;
-  line-height: 32px;
-  letter-spacing: -0.024em;
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 30px;
+  letter-spacing: -0.028em;
   color: var(--ink);
   animation: heroReveal 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
@@ -1278,14 +1278,97 @@ html[data-theme="light"] .empty-aurora-c {
   object-fit: cover;
 }
 
-.msg-meta-model {
+.msg-meta-model,
+.msg-meta-time {
   font-weight: 400;
   opacity: 0.78;
+}
+
+.msg-meta-time {
+  font-variant-numeric: tabular-nums;
 }
 
 .msg-user .msg-meta {
   justify-content: flex-end;
   text-align: right;
+}
+
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 2px 0;
+  opacity: 0.58;
+  transition: opacity 150ms ease;
+}
+
+.msg:hover .msg-actions,
+.msg:focus-within .msg-actions {
+  opacity: 1;
+}
+
+.msg-user .msg-actions {
+  justify-content: flex-end;
+}
+
+.msg-actions[hidden] {
+  display: none;
+}
+
+.msg-action-btn {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: var(--rounded-full);
+  background: transparent;
+  color: var(--ink-subtle);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 160ms ease;
+}
+
+.msg-action-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(115deg, transparent 28%, var(--sheen) 50%, transparent 72%);
+  transform: translateX(-115%);
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.msg-action-btn:hover::after {
+  transform: translateX(115%);
+}
+
+.msg-action-btn:hover {
+  background: var(--surface-subtle);
+  border-color: var(--hairline);
+  color: var(--ink);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+
+.msg-action-btn:active {
+  transform: translateY(0) scale(0.95);
+}
+
+.msg-action-btn.is-copied {
+  color: var(--status);
+  border-color: var(--status-tint);
+  background: var(--status-tint);
+}
+
+.msg-action-btn svg {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 auto;
 }
 
 .msg-bubble {
@@ -1431,8 +1514,8 @@ html[data-theme="light"] .empty-aurora-c {
 }
 
 .composer-box:focus-within {
-  border-color: var(--accent-ring);
-  box-shadow: 0 0 0 2px var(--accent-tint), var(--shadow-2);
+  border-color: var(--ink-subtle);
+  box-shadow: var(--shadow-2);
 }
 
 .chat-input {
@@ -1492,14 +1575,14 @@ html[data-theme="light"] .empty-aurora-c {
 .tab-context.is-attached {
   flex: 1 1 auto;
   border-color: transparent;
-  background: var(--accent-tint);
+  background: var(--status-tint);
 }
 
 .tab-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--status-dot, var(--status));
   flex: 0 0 auto;
 }
 
@@ -1514,7 +1597,7 @@ html[data-theme="light"] .empty-aurora-c {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--accent);
+  color: var(--status);
   font-weight: 500;
   cursor: pointer;
 }
@@ -1524,6 +1607,8 @@ html[data-theme="light"] .empty-aurora-c {
 }
 
 .tab-page-btn {
+  position: relative;
+  overflow: hidden;
   flex: 0 0 auto;
   height: 20px;
   padding: 0 7px;
@@ -1534,27 +1619,51 @@ html[data-theme="light"] .empty-aurora-c {
   font-size: 10.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background 130ms ease, color 130ms ease, border-color 130ms ease;
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), background 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 170ms ease;
+}
+
+.tab-page-btn::after,
+.tab-context:not(.is-attached) .tab-context-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(115deg, transparent 28%, rgba(255, 255, 255, 0.22) 50%, transparent 72%);
+  transform: translateX(-115%);
+  transition: transform 440ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.tab-page-btn:hover::after,
+.tab-context:not(.is-attached) .tab-context-btn:hover::after {
+  transform: translateX(115%);
 }
 
 .tab-page-btn:hover {
-  transform: translateY(-0.5px);
-  border-color: var(--accent-bright);
+  transform: translateY(-1px);
+  border-color: var(--status);
   color: var(--ink);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+}
+
+.tab-page-btn:active {
+  transform: translateY(0) scale(0.95);
 }
 
 .tab-page-btn.is-on {
   border-color: transparent;
-  background: var(--accent);
+  background: var(--status);
   color: var(--on-primary);
 }
 
 .tab-page-btn.is-on:hover {
   color: var(--on-primary);
   filter: brightness(1.08);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
 }
 
 .tab-context-btn {
+  position: relative;
+  overflow: hidden;
   flex: 0 0 auto;
   border: 0;
   background: transparent;
@@ -1564,7 +1673,7 @@ html[data-theme="light"] .empty-aurora-c {
   line-height: 1;
   cursor: pointer;
   padding: 0 2px;
-  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), background 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 170ms ease;
 }
 
 .tab-context:not(.is-attached) .tab-context-btn {
@@ -1586,6 +1695,10 @@ html[data-theme="light"] .empty-aurora-c {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 
+.tab-context:not(.is-attached) .tab-context-btn:active {
+  transform: translateY(0) scale(0.96);
+}
+
 .menu-option-provider {
   flex: 0 0 auto;
   font-size: 10.5px;
@@ -1597,9 +1710,25 @@ html[data-theme="light"] .empty-aurora-c {
   white-space: nowrap;
 }
 
+.tab-context.is-attached .tab-context-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+}
+
 .tab-context.is-attached .tab-context-btn:hover {
   color: var(--ink);
-  transform: scale(1.14);
+  background: var(--surface);
+  transform: translateY(-0.5px) scale(1.08);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
+}
+
+.tab-context.is-attached .tab-context-btn:active {
+  transform: scale(0.92);
 }
 
 /* Round 32px Graphite primary send button (like button-voice) */
@@ -1684,25 +1813,29 @@ html[data-theme="light"] .empty-aurora-c {
   margin-top: 14px;
 }
 
-/* --- Toast --------------------------------------------------------------- */
+/* --- Toast (pinned neatly below toolbar so composer is never covered) ---- */
 
 .toast {
   position: fixed;
   left: 50%;
-  bottom: 14px;
-  z-index: 20;
+  top: 56px;
+  z-index: 45;
   max-width: calc(100% - 24px);
-  padding: 8px 14px;
+  padding: 6px 14px;
+  border: 1px solid var(--hairline);
   border-radius: var(--rounded-full);
-  background: var(--primary);
-  color: var(--on-primary);
-  font-size: 12.5px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
   font-weight: 500;
-  box-shadow: var(--shadow-3);
-  transform: translate(-50%, 8px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: var(--shadow-2);
+  transform: translate(-50%, -8px);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 150ms ease, transform 150ms ease;
+  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .toast.is-visible {
@@ -1711,7 +1844,9 @@ html[data-theme="light"] .empty-aurora-c {
 }
 
 .toast.is-error {
+  border-color: rgba(198, 69, 69, 0.35);
   background: var(--negative);
+  color: #ffffff;
 }
 
 /* --- Instant custom tooltip (reliable inside Vivaldi side panels) ------- */
