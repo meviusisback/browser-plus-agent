@@ -103,10 +103,12 @@ const ui = {
   nativeView: document.getElementById("nativeView"),
   agentDropdown: document.getElementById("agentDropdown"),
   agentTrigger: document.getElementById("agentTrigger"),
+  agentIcon: document.getElementById("agentIcon"),
   agentLabel: document.getElementById("agentLabel"),
   agentMenu: document.getElementById("agentMenu"),
   modelDropdown: document.getElementById("modelDropdown"),
   modelTrigger: document.getElementById("modelTrigger"),
+  modelIcon: document.getElementById("modelIcon"),
   modelLabel: document.getElementById("modelLabel"),
   modelMenu: document.getElementById("modelMenu"),
   modelCustomInput: document.getElementById("modelCustomInput"),
@@ -291,6 +293,7 @@ function bindEvents() {
     abortActiveStream();
     state.messages = [];
     state.sessionId = "";
+    ui.chatMessages.innerHTML = "";
     renderMessages();
     ui.chatInput.focus();
   });
@@ -411,10 +414,16 @@ function renderToolbar() {
   ui.newChat.hidden = !isNative;
 }
 
+const SUN_ICON_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" /></svg>';
+const MOON_ICON_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></svg>';
+
 function applyTheme(theme) {
   const value = theme === "dark" ? "dark" : "light";
   document.documentElement.dataset.theme = value;
   if (ui.themeToggle) {
+    ui.themeToggle.innerHTML = value === "dark" ? SUN_ICON_SVG : MOON_ICON_SVG;
     ui.themeToggle.title = value === "dark" ? "Switch to light mode" : "Switch to dark mode";
   }
 }
@@ -688,6 +697,15 @@ function getAgentModel(agentId) {
   return state.settings.configuredAgents?.[agentId]?.model || "";
 }
 
+function flashTriggerPicked(el) {
+  if (!el) return;
+  el.classList.remove("is-just-picked");
+  void el.offsetWidth;
+  el.classList.add("is-just-picked");
+  clearTimeout(el._pickTimer);
+  el._pickTimer = setTimeout(() => el.classList.remove("is-just-picked"), 480);
+}
+
 async function applyModelChoice(rawModel) {
   const agentId = state.settings.activeAgent || "opencode";
   const model = String(rawModel || "").trim();
@@ -698,7 +716,9 @@ async function applyModelChoice(rawModel) {
   };
   await chrome.storage.sync.set({ configuredAgents: state.settings.configuredAgents });
   renderModelMenu();
+  flashTriggerPicked(ui.modelTrigger);
   closePopovers();
+  if (state.messages.length === 0) renderMessages();
   warmupActiveAgent();
 }
 
@@ -713,6 +733,136 @@ const EFFORT_LABELS = {
   xhigh: "XHigh",
   max: "Max",
 };
+
+const EFFORT_PILL_SUFFIX = {
+  low: "L",
+  medium: "M",
+  high: "H",
+  xhigh: "XH",
+  max: "Max",
+  minimal: "Min",
+  off: "Off",
+  none: "Off",
+};
+
+const AGENT_SHORT_NAMES = {
+  opencode: "OpenCode",
+  hermes: "Hermes",
+  pi: "Pi",
+  omp: "OMP",
+  claude: "Claude",
+  codex: "Codex",
+  agy: "Antigravity",
+  gemini: "Gemini",
+  ollama: "Ollama",
+  "openai-api": "OpenAI",
+  "anthropic-api": "Anthropic",
+  "gemini-api": "Gemini",
+};
+
+const BRAND_SVGS = {
+  agy: `<svg viewBox="0 0 16 16" fill="none"><path d="M8 1.75 13.6 13.5l-2.3-.95L8 5.65 4.7 12.55 2.4 13.5 8 1.75Z" fill="#0ea5e9"/><circle cx="8" cy="11.2" r="1.55" fill="#22d3ee"/></svg>`,
+  gemini: `<svg viewBox="0 0 16 16" fill="none"><path d="M8 1.5C8.5 5.1 10.9 7.5 14.5 8c-3.6.5-6 2.9-6.5 6.5-.5-3.6-2.9-6-6.5-6.5C5.1 7.5 7.5 5.1 8 1.5Z" fill="#4f8ff7"/></svg>`,
+  claude: `<svg viewBox="0 0 16 16" fill="none" stroke="#d97757" stroke-width="1.6" stroke-linecap="round"><path d="M8 2v12M2.8 5l10.4 6M13.2 5 2.8 11"/></svg>`,
+  openai: `<svg viewBox="0 0 16 16" fill="none" stroke="#10a37f" stroke-width="1.35" stroke-linejoin="round"><path d="M8 2.1 13 5v6l-5 2.9L3 11V5l5-2.9Z"/><circle cx="8" cy="8" r="2.1"/></svg>`,
+  opencode: `<svg viewBox="0 0 256 320" fill="none"><path fill="currentColor" opacity="0.32" d="M192 256H64V128h128z"/><path fill="currentColor" d="M192 64H64v192h128V64ZM256 320H0V0h256v320Z"/></svg>`,
+  hermes: `<img src="icons/hermes.png" alt="" />`,
+  pi: `<svg viewBox="0 0 16 16" fill="none" stroke="#a78bfa" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5v7.8M10.4 4.5v6c0 1.1.7 1.7 1.7 1.7"/></svg>`,
+  omp: `<svg viewBox="0 0 16 16" fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 4.5v7.8M10.4 4.5v6c0 1.1.7 1.7 1.7 1.7"/><circle cx="13" cy="11.5" r="1" fill="#f59e0b" stroke="none"/></svg>`,
+  ollama: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8.8" r="4.8"/><path d="M5.6 4.6 4.8 2.2M10.4 4.6l.8-2.4"/><circle cx="6.4" cy="8.3" r=".7" fill="currentColor" stroke="none"/><circle cx="9.6" cy="8.3" r=".7" fill="currentColor" stroke="none"/></svg>`,
+  model: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 9.4 6.6 13.8 8 9.4 9.4 8 13.8 6.6 9.4 2.2 8l4.4-1.4L8 2.2Z"/></svg>`,
+};
+
+function getAgentLogoSvg(agentId) {
+  if (agentId === "agy") return BRAND_SVGS.agy;
+  if (agentId === "gemini" || agentId === "gemini-api") return BRAND_SVGS.gemini;
+  if (agentId === "claude" || agentId === "anthropic-api") return BRAND_SVGS.claude;
+  if (agentId === "codex" || agentId === "openai-api") return BRAND_SVGS.openai;
+  if (agentId === "opencode") return BRAND_SVGS.opencode;
+  if (agentId === "hermes") return BRAND_SVGS.hermes;
+  if (agentId === "pi") return BRAND_SVGS.pi;
+  if (agentId === "omp") return BRAND_SVGS.omp;
+  if (agentId === "ollama") return BRAND_SVGS.ollama;
+  return BRAND_SVGS.model;
+}
+
+function getModelLogoSvg(modelId, agentId) {
+  const lower = String(modelId || "").toLowerCase();
+  if (!lower) return getAgentLogoSvg(agentId);
+  if (lower.includes("gemini") || /^g\d/.test(lower)) return BRAND_SVGS.gemini;
+  if (lower.includes("claude") || lower.includes("sonnet") || lower.includes("opus") || lower.includes("haiku")) {
+    return BRAND_SVGS.claude;
+  }
+  if (lower.includes("gpt") || lower.includes("codex") || /\bo[134](-|$)/.test(lower)) {
+    return BRAND_SVGS.openai;
+  }
+  if (lower.includes("llama")) {
+    return BRAND_SVGS.ollama;
+  }
+  return BRAND_SVGS.model;
+}
+
+function titleToken(tok) {
+  if (!tok) return "";
+  const map = {
+    gpt: "GPT",
+    pro: "Pro",
+    flash: "Flash",
+    mini: "Mini",
+    nano: "Nano",
+    lite: "Lite",
+    low: "Low",
+    medium: "Med",
+    med: "Med",
+    high: "High",
+    xhigh: "XH",
+    max: "Max",
+    codex: "Codex",
+    sonnet: "Sonnet",
+    opus: "Opus",
+    haiku: "Haiku",
+    thinking: "Think",
+  };
+  const low = tok.toLowerCase();
+  if (map[low]) return map[low];
+  if (/^\d/.test(tok)) return tok;
+  return tok.charAt(0).toUpperCase() + tok.slice(1);
+}
+
+function formatModelShort(rawModel) {
+  if (!rawModel) return "Default";
+  let m = String(rawModel).trim().split("/").pop() || "";
+  m = m.replace(/-20\d{6}\b/g, "").replace(/:latest$/i, "").replace(/:free$/i, "");
+
+  const claudeMatch = /^(?:claude-)?(sonnet|opus|haiku)-(\d+)[-.](\d+)(?:-(.+))?$/i.exec(m);
+  if (claudeMatch) {
+    const [, family, maj, min, extra] = claudeMatch;
+    const base = `${titleToken(family)} ${maj}.${min}`;
+    return extra ? `${base} ${titleToken(extra)}` : base;
+  }
+
+  const claudeRevMatch = /^claude-(\d+)[-.](\d+)-(sonnet|opus|haiku)(?:-(.+))?$/i.exec(m);
+  if (claudeRevMatch) {
+    const [, maj, min, family, extra] = claudeRevMatch;
+    const base = `${titleToken(family)} ${maj}.${min}`;
+    return extra ? `${base} ${titleToken(extra)}` : base;
+  }
+
+  const geminiMatch = /^gemini-(\d+(?:\.\d+)?)-(.+)$/i.exec(m);
+  if (geminiMatch) {
+    const [, ver, rest] = geminiMatch;
+    const formattedRest = rest.split("-").map(titleToken).join(" ");
+    const full = `Gemini ${ver} ${formattedRest}`;
+    return full.length <= 15 ? full : `G${ver} ${formattedRest}`;
+  }
+
+  const parts = m
+    .replace(/-preview$/i, "")
+    .replace(/-instruct$/i, "")
+    .split(/[-_]/)
+    .map(titleToken);
+  return parts.join(" ");
+}
 
 function getAgentModels(agentId) {
   const discovered = state.discoveredAgents.find((a) => a.id === agentId);
@@ -741,12 +891,34 @@ function renderModelOptionsList(filter = "") {
 
   ui.modelOptions.innerHTML = "";
 
-  const makeOption = (value, label) => {
+  const makeOption = (value, label, rawTitle = "", providerTag = "") => {
     const btn = document.createElement("button");
     btn.type = "button";
     const isSelected = currentModel === value;
     btn.className = `agent-option${isSelected ? " is-selected" : ""}`;
-    btn.textContent = label;
+    if (rawTitle) btn.title = rawTitle;
+
+    const main = document.createElement("span");
+    main.className = "agent-option-main";
+
+    const icon = document.createElement("span");
+    icon.className = "trigger-icon";
+    icon.innerHTML = value ? getModelLogoSvg(value, agentId) : BRAND_SVGS.model;
+
+    const text = document.createElement("span");
+    text.textContent = label;
+
+    main.appendChild(icon);
+    main.appendChild(text);
+    btn.appendChild(main);
+
+    if (providerTag) {
+      const tag = document.createElement("span");
+      tag.className = "menu-option-provider";
+      tag.textContent = providerTag;
+      btn.appendChild(tag);
+    }
+
     btn.addEventListener("click", () => applyModelChoice(value));
     return btn;
   };
@@ -755,15 +927,19 @@ function renderModelOptionsList(filter = "") {
     ui.modelOptions.appendChild(makeOption("", "Default (agent preset)"));
   }
   const filtered = q
-    ? uniqueModels.filter((m) => m.toLowerCase().includes(q))
+    ? uniqueModels.filter((m) => m.toLowerCase().includes(q) || formatModelShort(m).toLowerCase().includes(q))
     : uniqueModels;
 
   for (const m of filtered) {
-    ui.modelOptions.appendChild(makeOption(m, m));
+    const slashIdx = m.indexOf("/");
+    const providerTag = slashIdx > 0 ? m.slice(0, slashIdx) : "";
+    const short = formatModelShort(m);
+    const shortDisplay = short !== m ? short : m;
+    ui.modelOptions.appendChild(makeOption(m, shortDisplay, m, providerTag));
   }
 }
 
-function renderModelMenu() {
+function renderModelMenu({ animateEffort = null } = {}) {
   const agentId = state.settings.activeAgent || "opencode";
   const currentModel = getAgentModel(agentId);
   const levels = getAgentReasoningLevels(agentId);
@@ -773,9 +949,13 @@ function renderModelMenu() {
     effort = "";
   }
 
-  const shortModel = currentModel ? currentModel.split("/").pop() : "Default";
-  const effortShort = EFFORT_LABELS[effort] && effort !== "" ? EFFORT_LABELS[effort] : "";
-  ui.modelLabel.textContent = effortShort ? `${shortModel} · ${effortShort}` : shortModel;
+  const shortModel = formatModelShort(currentModel);
+  const effortSuffix = EFFORT_PILL_SUFFIX[effort] || "";
+  ui.modelIcon.innerHTML = getModelLogoSvg(currentModel, agentId);
+  ui.modelLabel.textContent = effortSuffix ? `${shortModel} · ${effortSuffix}` : shortModel;
+  ui.modelTrigger.title = currentModel
+    ? `${currentModel}${effort ? ` (${EFFORT_LABELS[effort] || effort})` : ""}`
+    : "Select model and reasoning effort";
   ui.modelCustomInput.value = currentModel;
 
   renderModelOptionsList("");
@@ -788,13 +968,16 @@ function renderModelMenu() {
   for (const level of levels) {
     const pill = document.createElement("button");
     pill.type = "button";
-    pill.className = `effort-pill${effort === level ? " is-selected" : ""}`;
+    const isSel = effort === level;
+    const justPop = isSel && animateEffort === level;
+    pill.className = `effort-pill${isSel ? " is-selected" : ""}${justPop ? " is-just-selected" : ""}`;
     pill.dataset.effort = level;
     pill.textContent = EFFORT_LABELS[level] || level;
     pill.addEventListener("click", async () => {
       state.settings.reasoningEffort = level;
       await chrome.storage.sync.set({ reasoningEffort: level });
-      renderModelMenu();
+      renderModelMenu({ animateEffort: level });
+      flashTriggerPicked(ui.modelTrigger);
     });
     ui.effortPills.appendChild(pill);
   }
@@ -807,7 +990,9 @@ function renderAgentSelect() {
   state.settings.activeAgent = chosen;
 
   const activeAgentObj = agents.find((a) => a.id === chosen);
-  ui.agentLabel.textContent = activeAgentObj?.name || chosen;
+  ui.agentIcon.innerHTML = getAgentLogoSvg(chosen);
+  ui.agentLabel.textContent = AGENT_SHORT_NAMES[chosen] || activeAgentObj?.name || chosen;
+  ui.agentTrigger.title = activeAgentObj?.name || chosen;
 
   ui.agentMenu.innerHTML = "";
   for (const agent of agents) {
@@ -817,15 +1002,26 @@ function renderAgentSelect() {
     const isSelected = agent.id === chosen;
     item.className = `agent-option${isSelected ? " is-selected" : ""}${agent.browseConfigured ? " is-browse" : ""}`;
     item.setAttribute("aria-selected", String(isSelected));
+    item.title = agent.name;
+
+    const main = document.createElement("span");
+    main.className = "agent-option-main";
+
+    const icon = document.createElement("span");
+    icon.className = "trigger-icon";
+    icon.innerHTML = getAgentLogoSvg(agent.id);
 
     const name = document.createElement("span");
-    name.textContent = agent.name;
+    name.textContent = AGENT_SHORT_NAMES[agent.id] || agent.name;
+
+    main.appendChild(icon);
+    main.appendChild(name);
 
     const dot = document.createElement("span");
     dot.className = "agent-option-dot";
     dot.title = agent.browseConfigured ? "Browse MCP ready" : "";
 
-    item.appendChild(name);
+    item.appendChild(main);
     item.appendChild(dot);
 
     item.addEventListener("click", async () => {
@@ -836,6 +1032,8 @@ function renderAgentSelect() {
       await chrome.storage.sync.set({ activeAgent: agent.id });
       renderAgentSelect();
       renderModelMenu();
+      flashTriggerPicked(ui.agentTrigger);
+      flashTriggerPicked(ui.modelTrigger);
       renderBrowsePill();
       warmupActiveAgent();
       if (state.messages.length === 0) renderMessages();
@@ -931,20 +1129,75 @@ function buildThinkingHtml(label = "Thinking") {
   return `<span class="msg-status"><span class="thinking-orb"></span><span class="thinking-shimmer">${escapeHtml(label)}</span><span class="thinking-dots"><span></span><span></span><span></span></span></span>`;
 }
 
+function buildEmptyBackdropHtml() {
+  return `
+    <div class="empty-backdrop" aria-hidden="true">
+      <div class="empty-grid-bg"></div>
+      <div class="empty-aurora empty-aurora-a"></div>
+      <div class="empty-aurora empty-aurora-b"></div>
+      <div class="empty-aurora empty-aurora-c"></div>
+    </div>
+  `;
+}
+
+function buildHeroOrbitalHtml(agentId) {
+  return `
+    <div class="empty-hero-visual" aria-hidden="true">
+      <span class="empty-sonar"></span>
+      <span class="empty-sonar empty-sonar-2"></span>
+      <svg class="empty-orbital-svg" viewBox="0 0 72 72" fill="none">
+        <defs>
+          <linearGradient id="orbGradOuter" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="var(--accent-bright)" stop-opacity="0.88" />
+            <stop offset="50%" stop-color="var(--accent)" stop-opacity="0.38" />
+            <stop offset="100%" stop-color="var(--accent-bright)" stop-opacity="0.1" />
+          </linearGradient>
+          <linearGradient id="orbGradInner" x1="100%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="var(--accent-bright)" stop-opacity="0.92" />
+            <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.22" />
+          </linearGradient>
+        </defs>
+        <g class="orbital-ring-outer">
+          <circle cx="36" cy="36" r="32" stroke="url(#orbGradOuter)" stroke-width="1.2" stroke-dasharray="5 4" />
+          <circle cx="36" cy="4" r="2.2" fill="var(--accent-bright)" />
+          <circle cx="68" cy="36" r="1.5" fill="var(--accent)" opacity="0.85" />
+        </g>
+        <g class="orbital-ring-inner">
+          <circle cx="36" cy="36" r="23" stroke="url(#orbGradInner)" stroke-width="1.2" stroke-dasharray="14 6 3 6" />
+          <circle cx="13" cy="36" r="1.8" fill="var(--accent-bright)" />
+        </g>
+      </svg>
+      <div class="empty-core-badge">${getAgentLogoSvg(agentId)}</div>
+    </div>
+  `;
+}
+
 function renderMessages() {
   if (state.messages.length === 0) {
-    const agent = getAvailableChatAgents().find((a) => a.id === state.settings.activeAgent);
-    const agentName = agent?.name || state.settings.activeAgent;
+    const agentId = state.settings.activeAgent || "opencode";
+    const agent = getAvailableChatAgents().find((a) => a.id === agentId);
+    const shortAgent = AGENT_SHORT_NAMES[agentId] || agent?.name || agentId;
+    const rawModel = getAgentModel(agentId);
+    const shortModel = rawModel ? formatModelShort(rawModel) : "";
+    const isDirect = Boolean(agent?.directApi);
     const browseReady = Boolean(
-      state.browseStatus?.installed && state.browseStatus?.extensionConnected && agent?.browseConfigured,
+      isDirect ||
+        (state.browseStatus?.installed && state.browseStatus?.extensionConnected && agent?.browseConfigured),
     );
-    const key = `${agentName}|${browseReady}`;
+    const statusText = isDirect
+      ? "Built-in tools ready"
+      : browseReady
+        ? "Browse ready"
+        : "Tab ready";
+    const key = `${agentId}|${shortModel}|${statusText}`;
     const existingEmpty = ui.chatMessages.querySelector(".empty-state");
-    if (existingEmpty && existingEmpty.dataset.key === key && ui.chatMessages.children.length === 1) {
+    if (existingEmpty && existingEmpty.dataset.key === key && ui.chatMessages.querySelectorAll(".empty-state").length === 1) {
       return;
     }
 
-    ui.chatMessages.innerHTML = "";
+    ui.chatMessages.classList.add("is-empty");
+    ui.chatMessages.innerHTML = buildEmptyBackdropHtml();
+
     const empty = document.createElement("div");
     empty.className = "empty-state";
     empty.dataset.key = key;
@@ -952,8 +1205,14 @@ function renderMessages() {
     const header = document.createElement("div");
     header.className = "empty-question";
     header.innerHTML = `
+      ${buildHeroOrbitalHtml(agentId)}
       <h2>What should we do?</h2>
-      <p>${escapeHtml(agentName)} · ${browseReady ? "Browse MCP ready" : "Projectless session"}</p>
+      <p class="empty-subtitle">
+        <span class="empty-status-dot${browseReady ? " is-ready" : ""}"></span>
+        <span>${escapeHtml(shortAgent)}</span>
+        <span class="empty-sep">·</span>
+        <span>${escapeHtml(statusText)}</span>
+      </p>
     `;
 
     const grid = document.createElement("div");
@@ -980,6 +1239,8 @@ function renderMessages() {
     return;
   }
 
+  ui.chatMessages.classList.remove("is-empty");
+  ui.chatMessages.querySelector(".empty-backdrop")?.remove();
   ui.chatMessages.querySelector(".empty-state")?.remove();
 
   // Remove stale DOM nodes if messages were reset/trimmed.
@@ -1013,7 +1274,18 @@ function renderMessages() {
     const bubble = wrapper.children[1];
     const statusWrap = wrapper.children[2];
 
-    meta.textContent = msg.label || (msg.role === "user" ? "You" : "Agent");
+    if (msg.role === "assistant" && msg.agentId) {
+      const metaKey = `${msg.agentId}|${msg.label || ""}|${msg.modelShort || ""}`;
+      if (meta.dataset.rendered !== metaKey) {
+        const modelHtml = msg.modelShort
+          ? `<span class="msg-meta-model">· ${escapeHtml(msg.modelShort)}</span>`
+          : "";
+        meta.innerHTML = `<span class="msg-meta-icon" aria-hidden="true">${getAgentLogoSvg(msg.agentId)}</span><span>${escapeHtml(msg.label || "Agent")}</span>${modelHtml}`;
+        meta.dataset.rendered = metaKey;
+      }
+    } else {
+      meta.textContent = msg.label || (msg.role === "user" ? "You" : "Agent");
+    }
 
     if (msg.streaming && !msg.text) {
       bubble.innerHTML = buildThinkingHtml(msg.status || "Thinking");
@@ -1116,8 +1388,10 @@ async function sendMessage() {
   if (!rawPrompt || state.streaming) return;
 
   const agentId = state.settings.activeAgent || "opencode";
-  const agentName = getAvailableChatAgents().find((a) => a.id === agentId)?.name || agentId;
+  const rawAgentName = getAvailableChatAgents().find((a) => a.id === agentId)?.name || agentId;
+  const agentName = AGENT_SHORT_NAMES[agentId] || rawAgentName;
   const savedAgent = state.settings.configuredAgents?.[agentId] || {};
+  const modelShort = savedAgent.model ? formatModelShort(savedAgent.model) : "";
 
   const finalPrompt = await buildOptimizedPrompt(rawPrompt, agentId);
 
@@ -1127,7 +1401,9 @@ async function sendMessage() {
   state.messages.push({ role: "user", label: "You", text: rawPrompt });
   const assistantMsg = {
     role: "assistant",
+    agentId,
     label: agentName,
+    modelShort,
     text: "",
     status: "Working…",
     streaming: true,
@@ -1549,7 +1825,11 @@ function bindTooltips() {
     const rect = el.getBoundingClientRect();
     const tipRect = tip.getBoundingClientRect();
     const left = Math.max(8, Math.min(rect.left + rect.width / 2 - tipRect.width / 2, window.innerWidth - tipRect.width - 8));
-    const top = Math.max(8, rect.top - tipRect.height - 8);
+    const aboveTop = rect.top - tipRect.height - 8;
+    const belowTop = rect.bottom + 8;
+    // Flip below when the trigger sits near the top bar so tooltips never cover toolbar controls.
+    const rawTop = aboveTop >= 8 ? aboveTop : belowTop;
+    const top = Math.max(8, Math.min(rawTop, window.innerHeight - tipRect.height - 8));
     tip.style.left = `${Math.round(left)}px`;
     tip.style.top = `${Math.round(top)}px`;
   };

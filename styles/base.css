@@ -1,45 +1,73 @@
 /* Shared design tokens and calm application-first primitives. */
 
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/inter-var.woff2") format("woff2-variations");
+}
+
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("./fonts/plus-jakarta-var.woff2") format("woff2-variations");
+}
+
+@font-face {
+  font-family: "Cormorant Garamond";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("./fonts/cormorant-500.woff2") format("woff2");
+}
+
 :root {
   color-scheme: light;
 
-  /* Surface */
-  --canvas: #fbfbfb;
-  --surface: #ffffff;
-  --surface-subtle: #f3f3f3;
-  --surface-tonal: #ebebeb;
-  --toggle-track: #eef1f1;
-  --disabled: #929292;
+  /* Surface (Claude.com Anthropic cream palette) */
+  --canvas: #faf9f5;
+  --surface: #f5f0e8;
+  --surface-card: #efe9de;
+  --surface-subtle: #efe9de;
+  --surface-tonal: #e8e0d2;
+  --toggle-track: #e8e0d2;
+  --disabled: #e6dfd8;
 
-  /* Text (teal-navy ink, never pure black) */
-  --ink: #0b2833;
-  --ink-muted: #475d65;
-  --ink-subtle: #839297;
-  --ink-deep: #15171b;
+  /* Text */
+  --ink: #141413;
+  --ink-muted: #3d3d3a;
+  --ink-subtle: #6c6a64;
+  --ink-deep: #181715;
 
-  /* Brand & Accent */
-  --primary: #252525;
-  --primary-hover: #3b4046;
-  --on-primary: #fbfbfb;
-  --accent: #016a71;
-  --accent-bright: #32b8c6;
-  --accent-tint: #dbeaea;
-  --accent-glow: radial-gradient(circle at 100% 0%, rgba(61, 149, 149, 0.1), transparent 72%);
+  /* Brand & Accent (Anthropic coral + warm amber + status teal) */
+  --primary: #cc785c;
+  --primary-hover: #a9583e;
+  --on-primary: #ffffff;
+  --accent: #cc785c;
+  --accent-bright: #e8a55a;
+  --accent-teal: #5db8a6;
+  --accent-tint: rgba(204, 120, 92, 0.14);
+  --accent-ring: rgba(204, 120, 92, 0.48);
+  --sheen: rgba(204, 120, 92, 0.18);
+  --accent-glow: radial-gradient(circle at 100% 0%, rgba(204, 120, 92, 0.11), transparent 72%);
 
   /* Semantic */
-  --hairline: #d7dbdd;
-  --hairline-soft: #eaeced;
-  --positive: #016b1d;
-  --positive-tint: #e4f3e8;
-  --warning: #b45309;
-  --warning-tint: #fef3c7;
-  --negative: #a23544;
-  --negative-tint: #f8eaec;
+  --hairline: #e6dfd8;
+  --hairline-soft: #ebe6df;
+  --positive: #5db872;
+  --positive-tint: rgba(93, 184, 114, 0.15);
+  --warning: #d4a017;
+  --warning-tint: rgba(232, 165, 90, 0.18);
+  --negative: #c64545;
+  --negative-tint: rgba(198, 69, 69, 0.12);
 
-  /* Elevation */
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.05);
-  --shadow-2: 0 0 0 1px rgba(11, 40, 51, 0.08), 0 6px 18px rgba(0, 0, 0, 0.06);
-  --shadow-3: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
+  /* Elevation (color-block first, subtle rare shadow) */
+  --shadow-1: 0 1px 3px rgba(20, 20, 19, 0.06);
+  --shadow-2: 0 0 0 1px rgba(20, 20, 19, 0.06), 0 6px 18px rgba(20, 20, 19, 0.07);
+  --shadow-3: 0 10px 22px -4px rgba(20, 20, 19, 0.12);
 
   /* Radii */
   --rounded-sm: 6px;
@@ -50,9 +78,10 @@
   --rounded-full: 9999px;
 
   /* Typography */
-  --font: "Inter", "Hanken Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --serif: "Newsreader", Georgia, "Times New Roman", serif;
-  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font: "Inter", "Adwaita Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --display: "Cormorant Garamond", "Tiempos Headline", Georgia, serif;
+  --serif: var(--display);
+  --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "Adwaita Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 html[data-theme="dark"] {
@@ -75,8 +104,13 @@ html[data-theme="dark"] {
   --on-primary: #15171b;
   --accent: #32b8c6;
   --accent-bright: #32b8c6;
+  --accent-teal: #34d399;
   --accent-tint: rgba(50, 184, 198, 0.16);
+  --accent-ring: rgba(50, 184, 198, 0.42);
+  --sheen: rgba(50, 184, 198, 0.16);
   --accent-glow: radial-gradient(circle at 100% 0%, rgba(50, 184, 198, 0.14), transparent 72%);
+  --display: "Plus Jakarta Sans", "Inter", "Adwaita Sans", ui-sans-serif, system-ui, sans-serif;
+  --serif: var(--display);
 
   --hairline: #313740;
   --hairline-soft: #272c33;
@@ -105,7 +139,8 @@ body {
   background: var(--canvas);
   color: var(--ink);
   font-family: var(--font);
-  font-size: 14px;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  font-size: 13.5px;
   font-weight: 400;
   line-height: 20px;
   -webkit-font-smoothing: antialiased;
@@ -136,6 +171,8 @@ code {
 /* --- Buttons ------------------------------------------------------------- */
 
 .btn {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -151,11 +188,32 @@ code {
   line-height: 20px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), background 160ms ease, border-color 160ms ease, box-shadow 170ms ease, opacity 140ms ease;
 }
 
-.btn:hover {
+.btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(115deg, transparent 28%, var(--sheen) 50%, transparent 72%);
+  transform: translateX(-115%);
+  transition: transform 480ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.btn:hover:not(:disabled)::after {
+  transform: translateX(115%);
+}
+
+.btn:hover:not(:disabled) {
   background: var(--surface-subtle);
+  border-color: var(--accent-ring);
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.97);
 }
 
 .btn:focus-visible,
@@ -170,10 +228,15 @@ code {
   color: var(--on-primary);
 }
 
-.btn-primary:hover {
+.btn-primary::after {
+  background: linear-gradient(115deg, transparent 28%, rgba(255, 255, 255, 0.22) 50%, transparent 72%);
+}
+
+.btn-primary:hover:not(:disabled) {
   background: var(--primary-hover);
   border-color: var(--primary-hover);
   color: var(--on-primary);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
 }
 
 .btn-tonal {
@@ -182,8 +245,9 @@ code {
   color: var(--ink);
 }
 
-.btn-tonal:hover {
+.btn-tonal:hover:not(:disabled) {
   background: var(--hairline-soft);
+  border-color: var(--accent-ring);
 }
 
 .btn-ghost {
@@ -192,8 +256,9 @@ code {
   color: var(--ink-muted);
 }
 
-.btn-ghost:hover {
+.btn-ghost:hover:not(:disabled) {
   background: var(--surface-subtle);
+  border-color: var(--hairline-soft);
   color: var(--ink);
 }
 
@@ -212,6 +277,8 @@ code {
 }
 
 .icon-btn {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -223,12 +290,19 @@ code {
   background: transparent;
   color: var(--ink-muted);
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), background 160ms ease, color 160ms ease, border-color 160ms ease, box-shadow 170ms ease;
 }
 
 .icon-btn:hover {
   background: var(--surface-subtle);
+  border-color: var(--accent-ring);
   color: var(--ink);
+  transform: translateY(-1px) scale(1.04);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.icon-btn:active {
+  transform: translateY(0) scale(0.93);
 }
 
 .icon-btn svg {
@@ -262,7 +336,11 @@ code {
   height: 18px;
   border-radius: var(--rounded-full);
   background: var(--hairline);
-  transition: background 150ms ease;
+  transition: background 160ms ease, box-shadow 160ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.switch:hover .switch-track {
+  box-shadow: 0 0 0 3px var(--accent-tint);
 }
 
 .switch-thumb {
@@ -274,7 +352,7 @@ code {
   border-radius: 50%;
   background: var(--surface);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
-  transition: transform 150ms ease;
+  transition: transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 .switch input:checked + .switch-track {
@@ -320,14 +398,18 @@ code {
   border-radius: var(--rounded-md);
   background: var(--surface);
   color: var(--ink);
-  font-size: 14px;
+  font-size: 13.5px;
   outline: none;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease, background 150ms ease;
+}
+
+.input:hover:not(:focus) {
+  border-color: var(--ink-subtle);
 }
 
 .input:focus {
-  border-color: var(--ink-muted);
-  box-shadow: 0 0 0 2px rgba(11, 40, 51, 0.06);
+  border-color: var(--accent-bright);
+  box-shadow: 0 0 0 3px var(--accent-tint);
 }
 
 .input::placeholder {
