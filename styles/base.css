@@ -19,6 +19,7 @@
 
   /* Brand & Accent */
   --primary: #252525;
+  --primary-hover: #3b4046;
   --on-primary: #fbfbfb;
   --accent: #016a71;
   --accent-bright: #32b8c6;
@@ -30,6 +31,8 @@
   --hairline-soft: #eaeced;
   --positive: #016b1d;
   --positive-tint: #e4f3e8;
+  --warning: #b45309;
+  --warning-tint: #fef3c7;
   --negative: #a23544;
   --negative-tint: #f8eaec;
 
@@ -68,6 +71,7 @@ html[data-theme="dark"] {
   --ink-deep: #15171b;
 
   --primary: #edf2f4;
+  --primary-hover: #d8e4e8;
   --on-primary: #15171b;
   --accent: #32b8c6;
   --accent-bright: #32b8c6;
@@ -78,6 +82,8 @@ html[data-theme="dark"] {
   --hairline-soft: #272c33;
   --positive: #34d399;
   --positive-tint: rgba(52, 211, 153, 0.14);
+  --warning: #fbbf24;
+  --warning-tint: rgba(251, 191, 36, 0.16);
   --negative: #f87171;
   --negative-tint: rgba(248, 113, 113, 0.14);
 
@@ -165,7 +171,9 @@ code {
 }
 
 .btn-primary:hover {
-  opacity: 0.9;
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+  color: var(--on-primary);
 }
 
 .btn-tonal {

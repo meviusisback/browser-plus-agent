@@ -27,6 +27,18 @@
           </svg>
           <span>New</span>
         </button>
+        <button
+          type="button"
+          class="icon-btn"
+          id="refreshPanel"
+          data-tooltip="Reconnect bridge, refresh models & Browse status&#10;(Shift+Click to reload extension)"
+          aria-label="Refresh bridge and agents"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <path d="M21 3v6h-6" />
+          </svg>
+        </button>
         <button type="button" class="icon-btn" id="themeToggle" title="Toggle light / dark mode" aria-label="Toggle light / dark mode">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
@@ -69,9 +81,6 @@
         <div class="chat-messages" id="chatMessages" role="log" aria-live="polite"></div>
 
         <div class="composer-wrap">
-          <!-- Collapsible quick Browse actions drawer above the composer -->
-          <div class="actions-drawer" id="actionsDrawer" hidden></div>
-
           <form class="composer-box" id="chatForm">
             <!-- Compact curved agent, model & reasoning bar docked at top of composer -->
             <div class="composer-top">
@@ -135,9 +144,6 @@
               <div class="composer-top-pills">
                 <button type="button" class="browse-pill" id="browsePill" title="Open Browse setup in settings">
                   Browse
-                </button>
-                <button type="button" class="actions-toggle" id="actionsToggle" title="Quick Browse page actions" aria-expanded="false">
-                  Actions
                 </button>
               </div>
             </div>

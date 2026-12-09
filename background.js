@@ -340,6 +340,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === "FOCUS_TAB") {
+    focusTab(message.tabId, message.url)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
   return false;
 });
 
@@ -455,6 +462,24 @@ async function resolveTargetTab(requestedTabId) {
     [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   }
   return tab;
+}
+
+async function focusTab(tabId, url) {
+  let tab = null;
+  if (typeof tabId === "number") {
+    tab = await chrome.tabs.get(tabId).catch(() => null);
+  }
+  if (!tab && url) {
+    const matches = await chrome.tabs.query({}).catch(() => []);
+    tab = matches.find((t) => t.url === url) || null;
+  }
+  if (!tab) return { ok: false, error: "Lent tab is no longer open." };
+
+  await chrome.tabs.update(tab.id, { active: true });
+  if (typeof tab.windowId === "number") {
+    await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  }
+  return { ok: true, tabId: tab.id };
 }
 
 async function executeBrowserTool(toolName, args, requestedTabId) {

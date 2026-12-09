@@ -8,7 +8,16 @@
  *   2. Embedded Web UI (T3 Code / any configured web UI in an iframe).
  */
 
-import { ACTIVE_TAB_KEY, AGENT_CATALOG, API_KEYS_KEY, DEFAULTS, formatTag } from "./lib/config.js";
+import {
+  ACTIVE_TAB_KEY,
+  AGENT_CATALOG,
+  API_KEYS_KEY,
+  DEFAULTS,
+  PROFILE_DEFAULTS,
+  USER_PROFILE_KEY,
+  formatTag,
+  formatUserProfile,
+} from "./lib/config.js";
 import { runDirectChat } from "./lib/direct-llm.js";
 
 const PROBE_TIMEOUT_MS = 2500;
@@ -78,6 +87,7 @@ const ui = {
   collapse: document.getElementById("collapse"),
   autoSync: document.getElementById("autoSync"),
   insertNow: document.getElementById("insertNow"),
+  refreshPanel: document.getElementById("refreshPanel"),
   themeToggle: document.getElementById("themeToggle"),
   openOptions: document.getElementById("openOptions"),
   offlineOptions: document.getElementById("offlineOptions"),
@@ -106,8 +116,6 @@ const ui = {
   effortSection: document.getElementById("effortSection"),
   effortPills: document.getElementById("effortPills"),
   browsePill: document.getElementById("browsePill"),
-  actionsToggle: document.getElementById("actionsToggle"),
-  actionsDrawer: document.getElementById("actionsDrawer"),
   newChat: document.getElementById("newChat"),
   bridgeBanner: document.getElementById("bridgeBanner"),
   copyBridgeCmd: document.getElementById("copyBridgeCmd"),
@@ -126,6 +134,7 @@ const ui = {
 const state = {
   settings: { ...DEFAULTS },
   apiKeys: {},
+  userProfile: { ...PROFILE_DEFAULTS },
   online: false,
   bridgeOnline: false,
   ollamaDirectOnline: false,
@@ -151,8 +160,9 @@ init();
 async function init() {
   try {
     state.settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
-    const local = await chrome.storage.local.get(API_KEYS_KEY);
+    const local = await chrome.storage.local.get([API_KEYS_KEY, USER_PROFILE_KEY]);
     state.apiKeys = local[API_KEYS_KEY] || {};
+    state.userProfile = { ...PROFILE_DEFAULTS, ...(local[USER_PROFILE_KEY] || {}) };
   } catch (error) {
     console.warn("[Browse Plus Agent] Could not read settings:", error);
   }
@@ -162,7 +172,6 @@ async function init() {
 
   bindEvents();
   bindTooltips();
-  renderActionsDrawer();
   renderToolbar();
   await refreshActiveTab();
 
@@ -189,6 +198,31 @@ function bindEvents() {
     toast(autoSync ? "Auto-attach enabled." : "Auto-attach paused.");
   });
 
+  ui.refreshPanel.addEventListener("click", async (event) => {
+    if (event.shiftKey) {
+      chrome.runtime.reload();
+      return;
+    }
+    ui.refreshPanel.disabled = true;
+    try {
+      if (state.settings.mode === "native") {
+        await probeNativeBackends({ forceRefresh: true });
+        await refreshActiveTab();
+        toast(
+          state.bridgeOnline
+            ? "Bridge connected & models refreshed."
+            : "Bridge offline — checked direct backends.",
+          !state.bridgeOnline && !state.ollamaDirectOnline && !state.opencodeServeOnline,
+        );
+      } else {
+        await probeEmbedServer({ loadFrame: true });
+        toast("Web UI refreshed.");
+      }
+    } finally {
+      ui.refreshPanel.disabled = false;
+    }
+  });
+
   ui.themeToggle.addEventListener("click", async () => {
     const next = state.settings.theme === "dark" ? "light" : "dark";
     state.settings.theme = next;
@@ -199,17 +233,25 @@ function bindEvents() {
   ui.insertNow.addEventListener("click", publishManualTab);
   ui.openOptions.addEventListener("click", openOptions);
   ui.offlineOptions.addEventListener("click", openOptions);
-  ui.browsePill.addEventListener("click", openOptions);
+  ui.browsePill.addEventListener("click", async () => {
+    const lentElsewhere = (state.browseStatus?.tabs || []).filter((t) => t.lent);
+    if (ui.browsePill.classList.contains("is-warn") && lentElsewhere.length > 0) {
+      const target = lentElsewhere[0];
+      const res = await chrome.runtime
+        .sendMessage({ type: "FOCUS_TAB", tabId: target.id, url: target.url })
+        .catch(() => null);
+      if (res?.ok) {
+        await refreshActiveTab();
+        renderBrowsePill();
+        return;
+      }
+    }
+    openOptions();
+  });
   ui.retry.addEventListener("click", () => probeEmbedServer({ loadFrame: true }));
 
   ui.collapse.addEventListener("click", () => setToolbarCollapsed(true));
   ui.expand.addEventListener("click", () => setToolbarCollapsed(false));
-
-  ui.actionsToggle.addEventListener("click", () => {
-    const nextOpen = ui.actionsDrawer.hidden;
-    ui.actionsDrawer.hidden = !nextOpen;
-    ui.actionsToggle.setAttribute("aria-expanded", String(nextOpen));
-  });
 
   ui.agentTrigger.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -262,7 +304,7 @@ function bindEvents() {
     }
   });
 
-  ui.retryBridge.addEventListener("click", () => probeNativeBackends());
+  ui.retryBridge.addEventListener("click", () => probeNativeBackends({ forceRefresh: true }));
 
   ui.pageContextToggle.addEventListener("click", async () => {
     const next = !state.settings.includePageContext;
@@ -322,22 +364,7 @@ function bindEvents() {
   ui.chatInput.addEventListener("input", autoSizeInput);
 }
 
-function renderActionsDrawer() {
-  ui.actionsDrawer.innerHTML = "";
-  for (const action of BROWSE_ACTIONS) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "action-chip";
-    chip.textContent = action.title;
-    chip.title = action.desc;
-    chip.addEventListener("click", () => triggerBrowseAction(action));
-    ui.actionsDrawer.appendChild(chip);
-  }
-}
-
 function triggerBrowseAction(action) {
-  ui.actionsDrawer.hidden = true;
-  ui.actionsToggle.setAttribute("aria-expanded", "false");
   if (!state.attachTab && state.activeTab) {
     state.attachTab = true;
     renderTabContext();
@@ -445,6 +472,11 @@ function onStorageChanged(changes, area) {
       renderAgentSelect();
       probeNativeBackends();
     }
+    return;
+  }
+
+  if (area === "local" && changes[USER_PROFILE_KEY]) {
+    state.userProfile = { ...PROFILE_DEFAULTS, ...(changes[USER_PROFILE_KEY].newValue || {}) };
     return;
   }
 
@@ -557,13 +589,14 @@ function renderTabContext() {
 // Native multi-agent backend mode
 // ---------------------------------------------------------------------------
 
-async function probeNativeBackends() {
+async function probeNativeBackends({ forceRefresh = false } = {}) {
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
   const ollamaUrl = (state.settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
   const opencodeUrl = (state.settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl).replace(/\/$/, "");
+  const discoverUrl = `${bridgeUrl}/api/discover${forceRefresh ? "?refresh=1" : ""}`;
 
   const [bridgeRes, ollamaRes, opencodeHealth] = await Promise.all([
-    fetchJson(`${bridgeUrl}/api/discover`, 2200),
+    fetchJson(discoverUrl, 3000),
     fetchJson(`${ollamaUrl}/api/tags`, 1500),
     fetchJson(`${opencodeUrl}/global/health`, 1200),
   ]);
@@ -863,34 +896,58 @@ function renderBrowsePill() {
 
   const tabs = Array.isArray(browse.tabs) ? browse.tabs : [];
   const activeUrl = state.activeTab?.url || "";
-  const hasLentTab = tabs.some(
-    (t) => t.lent || (activeUrl && t.url && t.url === activeUrl),
-  );
+  const activeTabId = state.activeTab?.tabId;
 
-  if (hasLentTab) {
+  const isCurrentTabOn = tabs.some(
+    (t) =>
+      (typeof activeTabId === "number" && t.id === activeTabId && t.lent) ||
+      (activeUrl && t.url && t.url === activeUrl && (t.lent || tabs.some((x) => x.url === activeUrl))),
+  );
+  const lentElsewhere = tabs.filter((t) => t.lent);
+
+  if (isCurrentTabOn) {
     ui.browsePill.textContent = "Browse";
     ui.browsePill.classList.add("is-ok");
-    ui.browsePill.dataset.tooltip = `Opencode Browse is ON (${tabs.length} active/lent tab${tabs.length === 1 ? "" : "s"}) for ${agent.name}.`;
+    ui.browsePill.dataset.tooltip = `Opencode Browse is ON for this tab (${agent.name}).`;
+  } else if (lentElsewhere.length > 0) {
+    const sample = lentElsewhere
+      .slice(0, 2)
+      .map((t) => t.title || t.url)
+      .filter(Boolean)
+      .join(", ");
+    ui.browsePill.textContent = "Browse";
+    ui.browsePill.classList.add("is-warn");
+    ui.browsePill.dataset.tooltip =
+      `Opencode Browse is ON in another tab${sample ? ` (${sample})` : ""}, not this tab.\nClick to jump to that tab.`;
   } else {
     ui.browsePill.textContent = "Browse";
     ui.browsePill.classList.add("is-err");
     ui.browsePill.dataset.tooltip =
-      "Opencode Browse extension is NOT clicked ON for this tab (0 lent tabs).\nClick the Opencode Browse icon on the page if the agent needs to control this exact open tab.";
+      "Opencode Browse extension is NOT clicked ON in any tab.\nClick the Opencode Browse icon on the page if the agent needs to control an open tab.";
   }
 }
 
-function renderMessages() {
-  ui.chatMessages.innerHTML = "";
+function buildThinkingHtml(label = "Thinking") {
+  return `<span class="msg-status"><span class="thinking-orb"></span><span class="thinking-shimmer">${escapeHtml(label)}</span><span class="thinking-dots"><span></span><span></span><span></span></span></span>`;
+}
 
+function renderMessages() {
   if (state.messages.length === 0) {
     const agent = getAvailableChatAgents().find((a) => a.id === state.settings.activeAgent);
     const agentName = agent?.name || state.settings.activeAgent;
     const browseReady = Boolean(
       state.browseStatus?.installed && state.browseStatus?.extensionConnected && agent?.browseConfigured,
     );
+    const key = `${agentName}|${browseReady}`;
+    const existingEmpty = ui.chatMessages.querySelector(".empty-state");
+    if (existingEmpty && existingEmpty.dataset.key === key && ui.chatMessages.children.length === 1) {
+      return;
+    }
 
+    ui.chatMessages.innerHTML = "";
     const empty = document.createElement("div");
     empty.className = "empty-state";
+    empty.dataset.key = key;
 
     const header = document.createElement("div");
     header.className = "empty-question";
@@ -923,30 +980,61 @@ function renderMessages() {
     return;
   }
 
-  for (const msg of state.messages) {
-    const wrapper = document.createElement("article");
-    wrapper.className = `msg msg-${msg.role}${msg.isError ? " is-error" : ""}`;
+  ui.chatMessages.querySelector(".empty-state")?.remove();
 
-    const meta = document.createElement("div");
-    meta.className = "msg-meta";
-    meta.textContent = msg.label || (msg.role === "user" ? "You" : "Agent");
+  // Remove stale DOM nodes if messages were reset/trimmed.
+  while (ui.chatMessages.children.length > state.messages.length) {
+    ui.chatMessages.lastElementChild?.remove();
+  }
 
-    const bubble = document.createElement("div");
-    bubble.className = "msg-bubble";
-    bubble.innerHTML = renderMarkdownLite(msg.text || (msg.streaming ? "…" : ""));
+  state.messages.forEach((msg, index) => {
+    let wrapper = ui.chatMessages.children[index];
+    if (!wrapper) {
+      wrapper = document.createElement("article");
+      wrapper.className = `msg msg-${msg.role} is-entering`;
 
-    wrapper.appendChild(meta);
-    wrapper.appendChild(bubble);
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
 
-    if (msg.status) {
+      const bubble = document.createElement("div");
+      bubble.className = "msg-bubble";
+
       const status = document.createElement("div");
-      status.className = "msg-status";
-      status.textContent = msg.status;
+      status.className = "msg-status-wrap";
+
+      wrapper.appendChild(meta);
+      wrapper.appendChild(bubble);
       wrapper.appendChild(status);
+      ui.chatMessages.appendChild(wrapper);
     }
 
-    ui.chatMessages.appendChild(wrapper);
-  }
+    wrapper.classList.toggle("is-error", Boolean(msg.isError));
+    const meta = wrapper.children[0];
+    const bubble = wrapper.children[1];
+    const statusWrap = wrapper.children[2];
+
+    meta.textContent = msg.label || (msg.role === "user" ? "You" : "Agent");
+
+    if (msg.streaming && !msg.text) {
+      bubble.innerHTML = buildThinkingHtml(msg.status || "Thinking");
+      statusWrap.innerHTML = "";
+    } else if (!msg.streaming && !msg.text && msg.status) {
+      bubble.innerHTML = `<span style="color:var(--ink-subtle)">${escapeHtml(msg.status)}</span>`;
+      bubble.dataset.rendered = "";
+      statusWrap.innerHTML = "";
+    } else {
+      const nextHtml = renderMarkdownLite(msg.text || "");
+      if (bubble.dataset.rendered !== nextHtml) {
+        bubble.innerHTML = nextHtml;
+        bubble.dataset.rendered = nextHtml;
+      }
+      statusWrap.innerHTML = msg.status
+        ? msg.streaming
+          ? buildThinkingHtml(msg.status)
+          : `<span class="msg-status" style="color:var(--ink-subtle)">${escapeHtml(msg.status)}</span>`
+        : "";
+    }
+  });
 
   ui.chatMessages.scrollTop = ui.chatMessages.scrollHeight;
 }
@@ -955,6 +1043,19 @@ function isQuickNavPrompt(text) {
   const isNav = /\b(open|go\s+to|move\s+to|navigate|show\s+me|switch\s+to|visit|click|scroll)\b/i.test(text);
   const wantsRead = /\b(summar|read|extract|list|explain|analyz|review|tell me about|what is|find)\b/i.test(text);
   return isNav && !wantsRead;
+}
+
+function isFormFillPrompt(text) {
+  return /\b(fill|form|checkout|address|shipping|billing|contact|detail|details|personal|profile|info|register|sign\s*up|signup|apply|order|book|reserve|subscribe|phone|email|zip|postal|city|country|state|company|vat|compila|dati|indirizzo|modulo|ordine|spedizione)\b/i.test(
+    text,
+  );
+}
+
+function hasMultiFieldForm(extractedFormatted) {
+  const match = /Visible form controls:\n([\s\S]*?)(?:\n\n|$)/.exec(String(extractedFormatted || ""));
+  if (!match) return false;
+  const lines = match[1].split("\n").filter((line) => line.trim() && !/\[search\]/i.test(line));
+  return lines.length >= 2;
 }
 
 async function buildOptimizedPrompt(rawPrompt, agentId) {
@@ -972,11 +1073,12 @@ async function buildOptimizedPrompt(rawPrompt, agentId) {
   }
   if (usesBrowseMcp) {
     hints.push(
-      '[Browser: Always use the "browse" MCP tools (the user\'s real browser with active logins), never a separate headless browser. Reuse the user\'s lent tab when available.]',
+      '[Browser: Use the "browse" MCP tools on the user\'s lent tab (`execute({ tab, code })`), never a separate headless browser. IMPORTANT: While the browser Side Panel is open, `fill`/`type`/`locator.fill` moves field focus without inserting characters. Always fill text/select/checkbox fields in one `execute({ tab, code })` call via `page.evaluate(...)` using native `HTMLInputElement`/`HTMLTextAreaElement`/`HTMLSelectElement` value setters + `input`/`change`/`blur` events (matching `<select>` options by value or text), and return every field\'s read-back `.value` to verify before replying.]',
     );
   }
 
   let header = "";
+  let extractedText = "";
   if (state.attachTab && state.activeTab?.url) {
     const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, state.activeTab);
     let pageBlock = "";
@@ -991,10 +1093,18 @@ async function buildOptimizedPrompt(rawPrompt, agentId) {
         })
         .catch(() => null);
       if (extracted?.ok && extracted.formatted) {
-        pageBlock = `\n[Page Snapshot]\n${extracted.formatted}\n[/Page Snapshot]`;
+        extractedText = extracted.formatted;
+        pageBlock = `\n[Page Snapshot]\n${extractedText}\n[/Page Snapshot]`;
       }
     }
     header = `${tag}${pageBlock}\n`;
+  }
+
+  const profileBlock = formatUserProfile(state.userProfile);
+  if (profileBlock && (isFormFillPrompt(rawPrompt) || (hasMultiFieldForm(extractedText) && !quickNav))) {
+    hints.push(
+      `[Saved User Details (use for form filling unless the user requests test/different values; do not invent missing fields)]\n${profileBlock}\n[/Saved User Details]`,
+    );
   }
 
   const hintBlock = hints.length > 0 ? `${hints.join("\n")}\n` : "";
@@ -1306,6 +1416,9 @@ function setStreaming(streaming) {
   state.streaming = streaming;
   ui.sendBtn.textContent = streaming ? "Stop" : "Send";
   ui.sendBtn.classList.toggle("is-stop", streaming);
+  // Keep focus and stray keystrokes out of the side panel composer while an agent drives the page.
+  ui.chatInput.readOnly = Boolean(streaming);
+  if (streaming) ui.chatInput.blur();
   chrome.runtime
     .sendMessage({ type: "AGENT_RUN_STATE", active: Boolean(streaming) })
     .catch(() => {});

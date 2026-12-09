@@ -16,6 +16,7 @@
  */
 
 import http from "node:http";
+import net from "node:net";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
@@ -59,18 +60,27 @@ const activeRuns = new Map();
 let discoverCache = { at: 0, promise: null, data: null };
 const DISCOVER_TTL_MS = 8000;
 
-/** Managed background OpenCode server for warm, zero-cold-start runs. */
-const OPENCODE_SERVER_URL = "http://127.0.0.1:4096";
+/** Managed background OpenCode server for warm, zero-cold-start runs (ephemeral port + ephemeral auth). */
+let opencodeServerUrl = "";
+const OPENCODE_BRIDGE_PASSWORD = crypto.randomBytes(24).toString("hex");
 let opencodeServerProc = null;
 let opencodeServerReady = false;
 let opencodeServerBoot = null;
 
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, HOST, () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(String(port)));
+    });
+  });
+}
+
 async function ensureOpenCodeServer() {
-  const health = await probeHttp(`${OPENCODE_SERVER_URL}/global/health`, 600);
-  if (health.reachable) {
-    opencodeServerReady = true;
-    return true;
-  }
+  if (opencodeServerReady && opencodeServerProc && opencodeServerUrl) return true;
   if (opencodeServerBoot) return opencodeServerBoot;
 
   const bin = findBinary(["opencode"]);
@@ -78,27 +88,41 @@ async function ensureOpenCodeServer() {
 
   opencodeServerBoot = (async () => {
     try {
-      opencodeServerProc = spawn(bin, ["serve", "--hostname", "127.0.0.1", "--port", "4096"], {
-        cwd: HOME,
-        env: RUNTIME_ENV,
-        stdio: "ignore",
-      });
+      const port = await findFreePort();
+      const targetUrl = `http://127.0.0.1:${port}`;
+      const serverEnv = {
+        ...RUNTIME_ENV,
+        OPENCODE_SERVER_PASSWORD: OPENCODE_BRIDGE_PASSWORD,
+        OPENCODE_PASSWORD: OPENCODE_BRIDGE_PASSWORD,
+      };
+
+      opencodeServerProc = spawn(
+        bin,
+        ["serve", "--hostname", "127.0.0.1", "--port", port],
+        {
+          cwd: HOME,
+          env: serverEnv,
+          stdio: "ignore",
+        },
+      );
       opencodeServerProc.on("exit", () => {
         opencodeServerProc = null;
         opencodeServerReady = false;
+        opencodeServerUrl = "";
       });
 
-      const deadline = Date.now() + 4000;
+      const deadline = Date.now() + 4500;
       while (Date.now() < deadline) {
-        const probe = await probeHttp(`${OPENCODE_SERVER_URL}/global/health`, 400);
+        const probe = await probeHttp(`${targetUrl}/global/health`, 400);
         if (probe.reachable) {
+          opencodeServerUrl = targetUrl;
           opencodeServerReady = true;
           return true;
         }
         await new Promise((r) => setTimeout(r, 200));
       }
     } catch {
-      /* ignore warmup failure; cold run still works */
+      /* ignore warmup failure; standalone cold run still works */
     } finally {
       opencodeServerBoot = null;
     }
@@ -668,8 +692,10 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       const bin = findBinary(["opencode"]);
       if (!bin) throw new Error("OpenCode CLI not found on this machine.");
       const args = ["run"];
-      if (useOpenCodeServer) {
-        args.push("--server", OPENCODE_SERVER_URL);
+      if (useOpenCodeServer && opencodeServerUrl) {
+        args.push("--server", opencodeServerUrl);
+      } else {
+        args.push("--standalone");
       }
       args.push("--format", "json");
       if (sessionId && sessionId.startsWith("ses")) {
@@ -735,8 +761,8 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
     case "agy": {
       const bin = findBinary(["agy"]);
       if (!bin) throw new Error("Antigravity CLI (`agy`) not found on this machine.");
-      const args = ["-p", message, "--output-format", "text"];
-      if (sessionId) args.push("--conversation", sessionId);
+      const args = ["-p", message, "--output-format", "text", "--mode", "auto"];
+      if (sessionId) args.push("--continue");
       if (model) args.push("--model", model);
       if (effort) args.push("--effort", effort);
       return { bin, args, mode: "text", sessionMode: "boolean" };
@@ -856,8 +882,7 @@ async function handleChat(req, res, body) {
 
   const requestId = body.requestId || crypto.randomUUID();
   const useOpenCodeServer =
-    agentId === "opencode" &&
-    (opencodeServerReady || (await probeHttp(`${OPENCODE_SERVER_URL}/global/health`, 300)).reachable);
+    agentId === "opencode" && Boolean(opencodeServerReady && opencodeServerProc && opencodeServerUrl);
   let spec;
   try {
     spec = buildAgentCommand(agentId, {
@@ -874,30 +899,59 @@ async function handleChat(req, res, body) {
   }
 
   const cwd = body.cwd && existsSync(body.cwd) ? body.cwd : HOME;
+  const childEnv = useOpenCodeServer
+    ? { ...RUNTIME_ENV, OPENCODE_PASSWORD: OPENCODE_BRIDGE_PASSWORD }
+    : RUNTIME_ENV;
   const child = spawn(spec.bin, spec.args, {
     cwd,
-    env: RUNTIME_ENV,
+    env: childEnv,
+    detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  activeRuns.set(requestId, {
-    abort: () => {
+  const killProcessTree = () => {
+    if (!child.pid || child.exitCode !== null) return;
+    if (process.platform !== "win32") {
       try {
-        child.kill("SIGTERM");
+        process.kill(-child.pid, "SIGTERM");
       } catch {
-        /* ignore */
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          /* ignore */
+        }
       }
-    },
-  });
-
-  req.on("close", () => {
-    if (!child.killed && child.exitCode === null) {
+      setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      }, 350);
+    } else {
       try {
         child.kill("SIGTERM");
       } catch {
         /* ignore */
       }
     }
+  };
+
+  activeRuns.set(requestId, {
+    abort: () => {
+      killProcessTree();
+      if (!res.writableEnded) res.end();
+    },
+  });
+
+  req.on("close", () => {
+    if (!res.writableEnded) killProcessTree();
     activeRuns.delete(requestId);
   });
 

@@ -9,7 +9,30 @@
  *   - Persisting endpoints and tab context template in chrome.storage.sync
  */
 
-import { AGENT_CATALOG, API_KEYS_KEY, DEFAULTS, formatTag, normalizeT3Url } from "./lib/config.js";
+import {
+  AGENT_CATALOG,
+  API_KEYS_KEY,
+  DEFAULTS,
+  PROFILE_DEFAULTS,
+  USER_PROFILE_KEY,
+  formatTag,
+  normalizeT3Url,
+} from "./lib/config.js";
+
+const PROFILE_INPUTS = {
+  firstName: "profileFirstName",
+  lastName: "profileLastName",
+  email: "profileEmail",
+  phone: "profilePhone",
+  company: "profileCompany",
+  address1: "profileAddress1",
+  address2: "profileAddress2",
+  city: "profileCity",
+  state: "profileState",
+  postalCode: "profilePostalCode",
+  country: "profileCountry",
+  notes: "profileNotes",
+};
 
 const PREVIEW_TAB = {
   title: "Example page - Browse Plus Agent",
@@ -48,6 +71,11 @@ const ui = {
   geminiKey: document.getElementById("geminiKey"),
   saveKeysBtn: document.getElementById("saveKeysBtn"),
   keysStatus: document.getElementById("keysStatus"),
+  // Personal details for form autofill (stored locally)
+  profileEnabled: document.getElementById("profileEnabled"),
+  saveProfileBtn: document.getElementById("saveProfileBtn"),
+  clearProfileBtn: document.getElementById("clearProfileBtn"),
+  profileStatus: document.getElementById("profileStatus"),
   // Form
   form: document.getElementById("settingsForm"),
   bridgeUrl: document.getElementById("bridgeUrl"),
@@ -66,6 +94,7 @@ const ui = {
 
 let settings = { ...DEFAULTS };
 let apiKeys = {};
+let userProfile = { ...PROFILE_DEFAULTS };
 let lastScan = null;
 
 init();
@@ -73,8 +102,9 @@ init();
 async function init() {
   try {
     settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
-    const local = await chrome.storage.local.get(API_KEYS_KEY);
+    const local = await chrome.storage.local.get([API_KEYS_KEY, USER_PROFILE_KEY]);
     apiKeys = local[API_KEYS_KEY] || {};
+    userProfile = { ...PROFILE_DEFAULTS, ...(local[USER_PROFILE_KEY] || {}) };
   } catch {
     setStatus(ui.status, "Could not read saved settings.", "error");
   }
@@ -103,6 +133,11 @@ function hydrateForm() {
   ui.openaiKey.value = apiKeys["openai-api"] || "";
   ui.anthropicKey.value = apiKeys["anthropic-api"] || "";
   ui.geminiKey.value = apiKeys["gemini-api"] || "";
+  ui.profileEnabled.checked = userProfile.enabled !== false;
+  for (const [key, id] of Object.entries(PROFILE_INPUTS)) {
+    const el = document.getElementById(id);
+    if (el) el.value = userProfile[key] || "";
+  }
   ui.tagTemplate.value = settings.tagTemplate || DEFAULTS.tagTemplate;
   ui.autoSync.checked = Boolean(settings.autoSync);
   ui.includePageContext.checked = Boolean(settings.includePageContext);
@@ -125,6 +160,8 @@ function bindEvents() {
   ui.scanBtn.addEventListener("click", () => scanAndAutoConfigure({ autoSave: true }));
   ui.configureBrowseBtn.addEventListener("click", onConfigureBrowse);
   ui.saveKeysBtn.addEventListener("click", onSaveApiKeys);
+  ui.saveProfileBtn.addEventListener("click", onSaveProfile);
+  ui.clearProfileBtn.addEventListener("click", onClearProfile);
 
   ui.tagTemplate.addEventListener("input", renderPreview);
   ui.form.addEventListener("submit", onSave);
@@ -166,6 +203,34 @@ async function onSaveApiKeys() {
     await scanAndAutoConfigure({ autoSave: false });
   } catch (error) {
     setStatus(ui.keysStatus, `Save failed: ${error.message || error}`, "error");
+  }
+}
+
+async function onSaveProfile() {
+  const next = {
+    enabled: Boolean(ui.profileEnabled.checked),
+  };
+  for (const [key, id] of Object.entries(PROFILE_INPUTS)) {
+    const el = document.getElementById(id);
+    next[key] = el ? el.value.trim() : "";
+  }
+  userProfile = { ...PROFILE_DEFAULTS, ...next };
+  try {
+    await chrome.storage.local.set({ [USER_PROFILE_KEY]: userProfile });
+    setStatus(ui.profileStatus, "Personal details saved locally (never synced).");
+  } catch (error) {
+    setStatus(ui.profileStatus, `Save failed: ${error.message || error}`, "error");
+  }
+}
+
+async function onClearProfile() {
+  userProfile = { ...PROFILE_DEFAULTS };
+  hydrateForm();
+  try {
+    await chrome.storage.local.set({ [USER_PROFILE_KEY]: userProfile });
+    setStatus(ui.profileStatus, "Personal details cleared.", "info");
+  } catch (error) {
+    setStatus(ui.profileStatus, `Clear failed: ${error.message || error}`, "error");
   }
 }
 
