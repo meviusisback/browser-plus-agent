@@ -20,6 +20,8 @@ body {
 .actions-drawer[hidden],
 .agent-menu[hidden],
 .model-menu[hidden],
+#effortDivider[hidden],
+#effortSection[hidden],
 #insertNow[hidden],
 #newChat[hidden] {
   display: none;
@@ -295,17 +297,19 @@ body {
 }
 
 .effort-pills {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  display: flex;
+  flex-wrap: wrap;
   gap: 3px;
-  padding: 2px;
-  border-radius: var(--rounded-full);
+  padding: 3px;
+  border-radius: var(--rounded-lg);
   background: var(--toggle-track);
 }
 
 .effort-pill {
+  flex: 1 0 auto;
+  min-width: 42px;
   height: 24px;
-  padding: 0;
+  padding: 0 7px;
   border: 1px solid transparent;
   border-radius: var(--rounded-full);
   background: transparent;

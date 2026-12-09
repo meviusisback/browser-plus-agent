@@ -321,7 +321,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message?.type === "EXTRACT_TAB_CONTEXT") {
-    extractTabContext(message.tabId)
+    extractTabContext(message.tabId, { compact: Boolean(message.compact) })
       .then(sendResponse)
       .catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
@@ -340,7 +340,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 // Live page snapshot extractor (runs in active tab on send)
 // ---------------------------------------------------------------------------
 
-async function extractTabContext(requestedTabId) {
+async function extractTabContext(requestedTabId, { compact = false } = {}) {
   let tab = null;
   if (typeof requestedTabId === "number") {
     tab = await chrome.tabs.get(requestedTabId).catch(() => null);
@@ -352,11 +352,13 @@ async function extractTabContext(requestedTabId) {
     return { ok: false, error: "Active tab cannot be inspected." };
   }
 
+  const maxText = compact ? 1500 : 3500;
+  const maxFields = compact ? 15 : 30;
+
   const results = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    func: () => {
-      const MAX_TEXT = 6000;
-      const MAX_FIELDS = 40;
+    args: [maxText, maxFields],
+    func: (MAX_TEXT, MAX_FIELDS) => {
       const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
 
       const selection = collapse(window.getSelection?.()?.toString()).slice(0, 1000);

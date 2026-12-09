@@ -55,6 +55,98 @@ const RUNTIME_ENV = buildEnv();
 /** Track in-flight chat processes so the UI can abort them cleanly. */
 const activeRuns = new Map();
 
+/** Short-lived discovery cache so opening the panel responds immediately. */
+let discoverCache = { at: 0, promise: null, data: null };
+const DISCOVER_TTL_MS = 8000;
+
+/** Managed background OpenCode server for warm, zero-cold-start runs. */
+const OPENCODE_SERVER_URL = "http://127.0.0.1:4096";
+let opencodeServerProc = null;
+let opencodeServerReady = false;
+let opencodeServerBoot = null;
+
+async function ensureOpenCodeServer() {
+  const health = await probeHttp(`${OPENCODE_SERVER_URL}/global/health`, 600);
+  if (health.reachable) {
+    opencodeServerReady = true;
+    return true;
+  }
+  if (opencodeServerBoot) return opencodeServerBoot;
+
+  const bin = findBinary(["opencode"]);
+  if (!bin) return false;
+
+  opencodeServerBoot = (async () => {
+    try {
+      opencodeServerProc = spawn(bin, ["serve", "--hostname", "127.0.0.1", "--port", "4096"], {
+        cwd: HOME,
+        env: RUNTIME_ENV,
+        stdio: "ignore",
+      });
+      opencodeServerProc.on("exit", () => {
+        opencodeServerProc = null;
+        opencodeServerReady = false;
+      });
+
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const probe = await probeHttp(`${OPENCODE_SERVER_URL}/global/health`, 400);
+        if (probe.reachable) {
+          opencodeServerReady = true;
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    } catch {
+      /* ignore warmup failure; cold run still works */
+    } finally {
+      opencodeServerBoot = null;
+    }
+    return false;
+  })();
+
+  return opencodeServerBoot;
+}
+
+async function warmupAgent({ agentId, model, ollamaUrl }) {
+  // Always make sure browse relay is alive if browse is installed.
+  const relay = await probeHttp("http://127.0.0.1:19988/status", 500);
+  if (!relay.reachable) {
+    const browseBin = findBinary(["browse", "opencode-browse"]);
+    if (browseBin) execAsync(browseBin, ["status", "--json"], { timeout: 3000 }).catch(() => {});
+  }
+
+  if (agentId === "opencode") {
+    const ready = await ensureOpenCodeServer();
+    return { ok: true, agentId, warm: ready, mode: ready ? "server" : "cold" };
+  }
+
+  if (agentId === "ollama") {
+    const baseUrl = (ollamaUrl || "http://127.0.0.1:11434").replace(/\/$/, "");
+    let targetModel = model;
+    if (!targetModel) {
+      const tags = await probeHttp(`${baseUrl}/api/tags`, 1200);
+      if (tags.reachable) {
+        try {
+          targetModel = JSON.parse(tags.text)?.models?.[0]?.name || "";
+        } catch {
+          targetModel = "";
+        }
+      }
+    }
+    if (targetModel) {
+      fetch(`${baseUrl}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: targetModel, prompt: "", keep_alive: "10m" }),
+      }).catch(() => {});
+    }
+    return { ok: true, agentId, warm: Boolean(targetModel), model: targetModel };
+  }
+
+  return { ok: true, agentId, warm: true, mode: "relay" };
+}
+
 // ---------------------------------------------------------------------------
 // Agent catalog
 // ---------------------------------------------------------------------------
@@ -283,7 +375,7 @@ async function discoverBrowse() {
       : [],
     tabs: Array.isArray(parsed?.tabs)
       ? parsed.tabs.map((t) => ({
-          id: t.id ?? t.tabId ?? null,
+          id: t.tab ?? t.id ?? t.tabId ?? null,
           url: t.url || "",
           title: t.title || "",
           lent: Boolean(t.lent),
@@ -294,13 +386,114 @@ async function discoverBrowse() {
   };
 }
 
+const REASONING_LEVELS = {
+  opencode: ["", "low", "medium", "high", "max"],
+  hermes: ["", "low", "medium", "high"],
+  pi: ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
+  omp: ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
+  claude: ["", "low", "medium", "high"],
+  codex: ["", "low", "medium", "high", "xhigh"],
+  gemini: [],
+  ollama: [],
+  t3: [],
+  orca: [],
+};
+
+async function discoverOpenCodeModels() {
+  const bin = findBinary(["opencode"]);
+  if (!bin) return [];
+  const res = await execAsync(bin, ["models"], { timeout: 5000 });
+  if (!res.ok) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("=") && l.includes("/"));
+}
+
+async function discoverPiModels() {
+  const bin = findBinary(["pi"]);
+  if (!bin) return [];
+  const res = await execAsync(bin, ["--list-models"], { timeout: 5000 });
+  if (!res.ok) return [];
+  const out = [];
+  for (const raw of res.stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("provider ")) continue;
+    const cols = line.split(/\s+/);
+    if (cols.length >= 2) {
+      out.push(`${cols[0]}/${cols[1]}`);
+    }
+  }
+  return out;
+}
+
+function discoverHermesModels() {
+  const cfgPath = path.join(HOME, ".hermes", "config.yaml");
+  if (!existsSync(cfgPath)) return [];
+  try {
+    const text = readFileSync(cfgPath, "utf8");
+    const found = [];
+    for (const match of text.matchAll(/^\s*(?:default|model):\s*["']?([^\s"'#]+)["']?/gm)) {
+      if (match[1] && match[1] !== "{}" && !match[1].endsWith(":")) {
+        found.push(match[1]);
+      }
+    }
+    return Array.from(new Set(found));
+  } catch {
+    return [];
+  }
+}
+
+function discoverOmpModels() {
+  const cfgPath = path.join(HOME, ".omp", "agent", "config.yml");
+  const found = [];
+  if (existsSync(cfgPath)) {
+    try {
+      const text = readFileSync(cfgPath, "utf8");
+      for (const match of text.matchAll(/^\s*(?:default|smol|slow|plan):\s*["']?([^\s"'#]+)["']?/gm)) {
+        const clean = match[1].replace(/:(off|minimal|low|medium|high|xhigh|max|auto)$/i, "");
+        if (clean) found.push(clean);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return Array.from(new Set(found));
+}
+
+function discoverCodexModels() {
+  const cfgPath = path.join(HOME, ".codex", "config.toml");
+  const found = [];
+  if (existsSync(cfgPath)) {
+    try {
+      const text = readFileSync(cfgPath, "utf8");
+      for (const match of text.matchAll(/^\s*model\s*=\s*["']([^"']+)["']/gm)) {
+        if (match[1]) found.push(match[1]);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return Array.from(new Set([...found, "gpt-5.3-codex", "gpt-5.2", "o3"]));
+}
+
 async function discoverAll() {
-  const [browse, ollamaProbe, t3Probe, opencodeProbe, hermesProbe] = await Promise.all([
+  const [
+    browse,
+    ollamaProbe,
+    t3Probe,
+    opencodeProbe,
+    hermesProbe,
+    opencodeModels,
+    piModels,
+  ] = await Promise.all([
     discoverBrowse(),
     probeHttp("http://127.0.0.1:11434/api/tags", 1200),
     probeHttp("http://127.0.0.1:3773/api/auth/session", 1200),
     probeHttp("http://127.0.0.1:4096/global/health", 1200),
     probeHttp("http://127.0.0.1:9119/", 1200),
+    discoverOpenCodeModels(),
+    discoverPiModels(),
   ]);
 
   let ollamaModels = [];
@@ -312,6 +505,10 @@ async function discoverAll() {
       /* ignore */
     }
   }
+
+  const hermesModels = discoverHermesModels();
+  const ompModels = discoverOmpModels();
+  const codexModels = discoverCodexModels();
 
   const browseAgentSet = new Set(
     (browse.configuredAgents || []).map((a) => String(a.name || "").toLowerCase()),
@@ -344,10 +541,22 @@ async function discoverAll() {
           : "Not installed";
     } else if (def.id === "opencode") {
       running = opencodeProbe.reachable;
+      models = opencodeModels;
       if (running) statusNote = "CLI + HTTP server running (:4096)";
+    } else if (def.id === "pi") {
+      models = piModels;
+    } else if (def.id === "omp") {
+      models = Array.from(new Set([...ompModels, ...piModels]));
     } else if (def.id === "hermes") {
       running = hermesProbe.reachable;
+      models = hermesModels;
       if (running) statusNote = "CLI + Dashboard running (:9119)";
+    } else if (def.id === "claude") {
+      models = ["sonnet", "opus", "haiku"];
+    } else if (def.id === "codex") {
+      models = codexModels;
+    } else if (def.id === "gemini") {
+      models = ["gemini-2.5-pro", "gemini-2.5-flash"];
     } else if (def.id === "orca" && binaryPath) {
       statusNote = "Orca IDE detected (MCP / CLI available)";
     }
@@ -371,6 +580,7 @@ async function discoverAll() {
       supportsEmbed: Boolean(def.supportsEmbed),
       defaultHttpUrl: def.defaultHttpUrl || null,
       models,
+      reasoningLevels: REASONING_LEVELS[def.id] || [],
     });
   }
 
@@ -403,13 +613,37 @@ function sendSse(res, event, data) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function buildAgentCommand(agentId, { message, sessionId, model, reasoning }) {
+async function getDiscovery({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && discoverCache.data && now - discoverCache.at < DISCOVER_TTL_MS) {
+    return discoverCache.data;
+  }
+  if (!force && discoverCache.promise) return discoverCache.promise;
+
+  discoverCache.promise = discoverAll()
+    .then((data) => {
+      discoverCache = { at: Date.now(), promise: null, data };
+      return data;
+    })
+    .catch((err) => {
+      discoverCache.promise = null;
+      throw err;
+    });
+
+  return discoverCache.promise;
+}
+
+function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useOpenCodeServer = false }) {
   const effort = String(reasoning || "").trim().toLowerCase();
   switch (agentId) {
     case "opencode": {
       const bin = findBinary(["opencode"]);
       if (!bin) throw new Error("OpenCode CLI not found on this machine.");
-      const args = ["run", "--format", "json"];
+      const args = ["run"];
+      if (useOpenCodeServer) {
+        args.push("--server", OPENCODE_SERVER_URL);
+      }
+      args.push("--format", "json");
       if (sessionId && sessionId.startsWith("ses")) {
         args.push("--session", sessionId);
       }
@@ -584,6 +818,9 @@ async function handleChat(req, res, body) {
   }
 
   const requestId = body.requestId || crypto.randomUUID();
+  const useOpenCodeServer =
+    agentId === "opencode" &&
+    (opencodeServerReady || (await probeHttp(`${OPENCODE_SERVER_URL}/global/health`, 300)).reachable);
   let spec;
   try {
     spec = buildAgentCommand(agentId, {
@@ -591,6 +828,7 @@ async function handleChat(req, res, body) {
       sessionId: body.sessionId || "",
       model: body.model || "",
       reasoning: body.reasoning || "",
+      useOpenCodeServer,
     });
   } catch (error) {
     sendSse(res, "error", { message: error.message });
@@ -792,8 +1030,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/discover") {
-      const data = await discoverAll();
+      const force = url.searchParams.get("refresh") === "1";
+      const data = await getDiscovery({ force });
       sendJson(req, res, 200, data);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/warmup") {
+      const body = await readJsonBody(req);
+      const status = await warmupAgent(body);
+      sendJson(req, res, 200, status);
       return;
     }
 
@@ -852,5 +1098,18 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Browse Plus Agent Bridge listening on http://${HOST}:${PORT}`);
-  console.log(`Endpoints: GET /api/discover, POST /api/chat, POST /api/browse/configure`);
+  console.log(`Endpoints: GET /api/discover, POST /api/warmup, POST /api/chat, POST /api/browse/configure`);
+  // Background warm discovery cache on bridge startup.
+  getDiscovery().catch(() => {});
 });
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    try {
+      opencodeServerProc?.kill("SIGTERM");
+    } catch {
+      /* ignore */
+    }
+    process.exit(0);
+  });
+}

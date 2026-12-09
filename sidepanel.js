@@ -101,6 +101,8 @@ const ui = {
   modelCustomInput: document.getElementById("modelCustomInput"),
   modelApplyBtn: document.getElementById("modelApplyBtn"),
   modelOptions: document.getElementById("modelOptions"),
+  effortDivider: document.getElementById("effortDivider"),
+  effortSection: document.getElementById("effortSection"),
   effortPills: document.getElementById("effortPills"),
   browsePill: document.getElementById("browsePill"),
   actionsToggle: document.getElementById("actionsToggle"),
@@ -222,19 +224,14 @@ function bindEvents() {
   });
 
   ui.modelApplyBtn.addEventListener("click", () => applyModelChoice(ui.modelCustomInput.value));
+  ui.modelCustomInput.addEventListener("input", () => {
+    renderModelOptionsList(ui.modelCustomInput.value.trim());
+  });
   ui.modelCustomInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();
       applyModelChoice(ui.modelCustomInput.value);
     }
-  });
-
-  ui.effortPills.querySelectorAll(".effort-pill").forEach((pill) => {
-    pill.addEventListener("click", async () => {
-      state.settings.reasoningEffort = pill.dataset.effort ?? "";
-      await chrome.storage.sync.set({ reasoningEffort: state.settings.reasoningEffort });
-      renderModelMenu();
-    });
   });
 
   document.addEventListener("click", (event) => {
@@ -580,6 +577,23 @@ async function probeNativeBackends() {
   renderAgentSelect();
   renderBrowsePill();
   if (state.messages.length === 0) renderMessages();
+  if (state.bridgeOnline) warmupActiveAgent();
+}
+
+function warmupActiveAgent() {
+  if (!state.bridgeOnline || state.settings.mode !== "native") return;
+  const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const agentId = state.settings.activeAgent || "opencode";
+  const model = getAgentModel(agentId);
+  fetch(`${bridgeUrl}/api/warmup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      agentId,
+      model,
+      ollamaUrl: state.settings.ollamaUrl || DEFAULTS.ollamaUrl,
+    }),
+  }).catch(() => {});
 }
 
 function getAvailableChatAgents() {
@@ -619,25 +633,44 @@ async function applyModelChoice(rawModel) {
   await chrome.storage.sync.set({ configuredAgents: state.settings.configuredAgents });
   renderModelMenu();
   closePopovers();
+  warmupActiveAgent();
 }
 
-function renderModelMenu() {
-  const agentId = state.settings.activeAgent || "opencode";
-  const currentModel = getAgentModel(agentId);
-  const effort = state.settings.reasoningEffort || "";
+const EFFORT_LABELS = {
+  "": "Auto",
+  off: "Off",
+  minimal: "Min",
+  low: "Low",
+  medium: "Med",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
 
-  const shortModel = currentModel ? currentModel.split("/").pop() : "Default";
-  const effortShort = { low: "Low", medium: "Med", high: "High", max: "Max" }[effort] || "";
-  ui.modelLabel.textContent = effortShort ? `${shortModel} · ${effortShort}` : shortModel;
-  ui.modelCustomInput.value = currentModel;
-
+function getAgentModels(agentId) {
   const discovered = state.discoveredAgents.find((a) => a.id === agentId);
   const catalog = AGENT_CATALOG.find((a) => a.id === agentId);
-  const rawModels = [
-    ...(discovered?.models || []),
-    ...(catalog?.suggestedModels || []),
-  ];
-  const uniqueModels = Array.from(new Set(rawModels.filter(Boolean)));
+  const models =
+    discovered && Array.isArray(discovered.models) && discovered.models.length > 0
+      ? discovered.models
+      : catalog?.suggestedModels || [];
+  return Array.from(new Set(models.filter(Boolean)));
+}
+
+function getAgentReasoningLevels(agentId) {
+  const discovered = state.discoveredAgents.find((a) => a.id === agentId);
+  const catalog = AGENT_CATALOG.find((a) => a.id === agentId);
+  if (discovered && Array.isArray(discovered.reasoningLevels)) {
+    return discovered.reasoningLevels;
+  }
+  return catalog?.reasoningLevels || [];
+}
+
+function renderModelOptionsList(filter = "") {
+  const agentId = state.settings.activeAgent || "opencode";
+  const currentModel = getAgentModel(agentId);
+  const uniqueModels = getAgentModels(agentId);
+  const q = String(filter || "").toLowerCase();
 
   ui.modelOptions.innerHTML = "";
 
@@ -651,14 +684,53 @@ function renderModelMenu() {
     return btn;
   };
 
-  ui.modelOptions.appendChild(makeOption("", "Default (agent preset)"));
-  for (const m of uniqueModels) {
+  if (!q) {
+    ui.modelOptions.appendChild(makeOption("", "Default (agent preset)"));
+  }
+  const filtered = q
+    ? uniqueModels.filter((m) => m.toLowerCase().includes(q))
+    : uniqueModels;
+
+  for (const m of filtered) {
     ui.modelOptions.appendChild(makeOption(m, m));
   }
+}
 
-  ui.effortPills.querySelectorAll(".effort-pill").forEach((pill) => {
-    pill.classList.toggle("is-selected", (pill.dataset.effort ?? "") === effort);
-  });
+function renderModelMenu() {
+  const agentId = state.settings.activeAgent || "opencode";
+  const currentModel = getAgentModel(agentId);
+  const levels = getAgentReasoningLevels(agentId);
+
+  let effort = state.settings.reasoningEffort || "";
+  if (!levels.includes(effort)) {
+    effort = "";
+  }
+
+  const shortModel = currentModel ? currentModel.split("/").pop() : "Default";
+  const effortShort = EFFORT_LABELS[effort] && effort !== "" ? EFFORT_LABELS[effort] : "";
+  ui.modelLabel.textContent = effortShort ? `${shortModel} · ${effortShort}` : shortModel;
+  ui.modelCustomInput.value = currentModel;
+
+  renderModelOptionsList("");
+
+  const hasEffort = levels.length > 0;
+  ui.effortDivider.hidden = !hasEffort;
+  ui.effortSection.hidden = !hasEffort;
+  ui.effortPills.innerHTML = "";
+
+  for (const level of levels) {
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = `effort-pill${effort === level ? " is-selected" : ""}`;
+    pill.dataset.effort = level;
+    pill.textContent = EFFORT_LABELS[level] || level;
+    pill.addEventListener("click", async () => {
+      state.settings.reasoningEffort = level;
+      await chrome.storage.sync.set({ reasoningEffort: level });
+      renderModelMenu();
+    });
+    ui.effortPills.appendChild(pill);
+  }
 }
 
 function renderAgentSelect() {
@@ -698,6 +770,7 @@ function renderAgentSelect() {
       renderAgentSelect();
       renderModelMenu();
       renderBrowsePill();
+      warmupActiveAgent();
       if (state.messages.length === 0) renderMessages();
     });
 
@@ -836,6 +909,56 @@ function renderMessages() {
   ui.chatMessages.scrollTop = ui.chatMessages.scrollHeight;
 }
 
+function isQuickNavPrompt(text) {
+  const isNav = /\b(open|go\s+to|move\s+to|navigate|show\s+me|switch\s+to|visit|click|scroll)\b/i.test(text);
+  const wantsRead = /\b(summar|read|extract|list|explain|analyz|review|tell me about|what is|find)\b/i.test(text);
+  return isNav && !wantsRead;
+}
+
+async function buildOptimizedPrompt(rawPrompt, agentId) {
+  const agent = getAvailableChatAgents().find((a) => a.id === agentId);
+  const usesBrowseMcp = agent && agent.browseSupport !== "context-only" && Boolean(agent.browseConfigured);
+  const quickNav = isQuickNavPrompt(rawPrompt);
+
+  const hints = [];
+  if (state.settings.conciseMode) {
+    hints.push(
+      quickNav
+        ? "[Style: Reply in the user's language in 1-2 short sentences (confirm the action + final URL only). No extra notes or page dumps.]"
+        : "[Style: Reply in the user's language. Be concise and direct for a narrow side panel.]",
+    );
+  }
+  if (usesBrowseMcp) {
+    hints.push(
+      '[Browser: Always use the "browse" MCP tools (the user\'s real browser with active logins), never a separate headless browser. Reuse the user\'s lent tab when available.]',
+    );
+  }
+
+  let header = "";
+  if (state.attachTab && state.activeTab?.url) {
+    const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, state.activeTab);
+    let pageBlock = "";
+    // Skip heavy body text on pure navigation prompts when browse MCP handles the navigation directly.
+    const shouldExtract = state.settings.includePageContext && !(quickNav && usesBrowseMcp);
+    if (shouldExtract) {
+      const extracted = await chrome.runtime
+        .sendMessage({
+          type: "EXTRACT_TAB_CONTEXT",
+          tabId: state.activeTab.tabId,
+          compact: quickNav,
+        })
+        .catch(() => null);
+      if (extracted?.ok && extracted.formatted) {
+        pageBlock = `\n[Page Snapshot]\n${extracted.formatted}\n[/Page Snapshot]`;
+      }
+    }
+    header = `${tag}${pageBlock}\n`;
+  }
+
+  const hintBlock = hints.length > 0 ? `${hints.join("\n")}\n` : "";
+  return `${header}${hintBlock}${rawPrompt}`;
+}
+
 async function sendMessage() {
   const rawPrompt = ui.chatInput.value.trim();
   if (!rawPrompt || state.streaming) return;
@@ -844,20 +967,7 @@ async function sendMessage() {
   const agentName = getAvailableChatAgents().find((a) => a.id === agentId)?.name || agentId;
   const savedAgent = state.settings.configuredAgents?.[agentId] || {};
 
-  let finalPrompt = rawPrompt;
-  if (state.attachTab && state.activeTab?.url) {
-    const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, state.activeTab);
-    let pageBlock = "";
-    if (state.settings.includePageContext) {
-      const extracted = await chrome.runtime
-        .sendMessage({ type: "EXTRACT_TAB_CONTEXT", tabId: state.activeTab.tabId })
-        .catch(() => null);
-      if (extracted?.ok && extracted.formatted) {
-        pageBlock = `\n[Page Snapshot]\n${extracted.formatted}\n[/Page Snapshot]`;
-      }
-    }
-    finalPrompt = `${tag}${pageBlock}\n${rawPrompt}`;
-  }
+  const finalPrompt = await buildOptimizedPrompt(rawPrompt, agentId);
 
   ui.chatInput.value = "";
   autoSizeInput();
@@ -906,7 +1016,9 @@ async function sendMessage() {
         message: finalPrompt,
         sessionId: state.sessionId,
         model: savedAgent.model || "",
-        reasoning: state.settings.reasoningEffort || "",
+        reasoning: getAgentReasoningLevels(agentId).includes(state.settings.reasoningEffort || "")
+          ? state.settings.reasoningEffort || ""
+          : "",
         ollamaUrl: state.settings.ollamaUrl || DEFAULTS.ollamaUrl,
         history:
           agentId === "ollama"
@@ -1181,7 +1293,11 @@ function renderMarkdownLite(text) {
   const escaped = escapeHtml(text);
   const withBlocks = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code) => `<pre><code>${code}</code></pre>`);
   const withInline = withBlocks.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  return withInline.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  const withLinks = withInline.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+  );
+  return withLinks.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
 }
 
 function bindTooltips() {

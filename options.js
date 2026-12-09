@@ -49,6 +49,7 @@ const ui = {
   tagTemplate: document.getElementById("tagTemplate"),
   autoSync: document.getElementById("autoSync"),
   includePageContext: document.getElementById("includePageContext"),
+  conciseMode: document.getElementById("conciseMode"),
   previewTag: document.getElementById("previewTag"),
   status: document.getElementById("status"),
   testConnection: document.getElementById("testConnection"),
@@ -89,6 +90,7 @@ function hydrateForm() {
   ui.tagTemplate.value = settings.tagTemplate || DEFAULTS.tagTemplate;
   ui.autoSync.checked = Boolean(settings.autoSync);
   ui.includePageContext.checked = Boolean(settings.includePageContext);
+  ui.conciseMode.checked = Boolean(settings.conciseMode);
   renderPreview();
 }
 
@@ -522,6 +524,7 @@ async function onSave(event) {
 
   const autoSync = ui.autoSync.checked;
   const includePageContext = ui.includePageContext.checked;
+  const conciseMode = ui.conciseMode.checked;
 
   try {
     settings = {
@@ -532,6 +535,7 @@ async function onSave(event) {
       tagTemplate,
       autoSync,
       includePageContext,
+      conciseMode,
     };
     await chrome.storage.sync.set({
       bridgeUrl,
@@ -540,6 +544,7 @@ async function onSave(event) {
       tagTemplate,
       autoSync,
       includePageContext,
+      conciseMode,
     });
     hydrateForm();
     setStatus(ui.status, "Settings saved.");
