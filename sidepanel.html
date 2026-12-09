@@ -9,26 +9,42 @@
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
-    <!-- Compact toolbar: auto-sync toggle, manual insert, settings, collapse. -->
+    <!-- Ultra-lean top toolbar: no duplicated tab controls -->
     <header class="toolbar" id="toolbar">
       <div class="brand" title="Browse Plus Agent">
         <img src="icons/icon16.png" width="16" height="16" alt="" />
-        <span class="brand-name">Browse Plus</span>
-        <span class="sync-dot" id="syncDot" title="T3 Code status"></span>
+        <span class="sync-dot" id="syncDot" title="Connection status"></span>
       </div>
 
-      <label class="switch" title="Automatically sync the active tab into the prompt">
+      <div class="mode-switch" role="tablist" aria-label="Frontend mode">
+        <button type="button" class="mode-tab" id="modeNative" data-mode="native" role="tab" aria-selected="true">
+          Chat
+        </button>
+        <button type="button" class="mode-tab" id="modeEmbed" data-mode="embed" role="tab" aria-selected="false">
+          Web UI
+        </button>
+      </div>
+
+      <label class="switch" title="Automatically attach the active tab as context">
         <input type="checkbox" id="autoSync" />
         <span class="switch-track"><span class="switch-thumb"></span></span>
-        <span class="switch-label">Auto-sync</span>
+        <span class="switch-label">Auto</span>
       </label>
 
       <div class="toolbar-actions">
-        <button type="button" class="btn btn-primary btn-sm" id="insertNow">
-          Insert tab now
+        <button type="button" class="btn btn-sm" id="insertNow" title="Insert active tab into prompt" hidden>
+          + Tab
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" id="newChat" title="Start a fresh projectless chat">
+          + New
+        </button>
+        <button type="button" class="icon-btn" id="themeToggle" title="Toggle light / dark mode" aria-label="Toggle light / dark mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
         </button>
         <button type="button" class="icon-btn" id="openOptions" title="Open settings" aria-label="Open settings">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.94 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.94a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.56 1.03Z" />
           </svg>
@@ -48,7 +64,59 @@
     </button>
 
     <main class="stage">
-      <!-- T3 Code web UI. Clipboard permissions are granted via the allow list. -->
+      <!-- ==================== MODE 1: NATIVE MULTI-AGENT CHAT ==================== -->
+      <section class="native-view" id="nativeView" hidden>
+        <div class="agent-bar">
+          <select id="agentSelect" class="agent-select" aria-label="Select agent"></select>
+          <button type="button" class="browse-pill" id="browsePill" title="Open Browse setup in settings">
+            Browse
+          </button>
+          <button type="button" class="actions-toggle" id="actionsToggle" title="Quick Browse page actions" aria-expanded="false">
+            Actions
+          </button>
+        </div>
+
+        <!-- Collapsible quick Browse actions drawer (for active page interactions anytime) -->
+        <div class="actions-drawer" id="actionsDrawer" hidden></div>
+
+        <div class="bridge-banner" id="bridgeBanner" hidden>
+          <div class="bridge-banner-text">
+            <strong>Bridge offline</strong>
+            <span>Run <code>npm run bridge</code> in the extension folder.</span>
+          </div>
+          <div class="bridge-banner-actions">
+            <button type="button" class="btn btn-sm" id="copyBridgeCmd">Copy</button>
+            <button type="button" class="btn btn-primary btn-sm" id="retryBridge">Retry</button>
+          </div>
+        </div>
+
+        <div class="chat-messages" id="chatMessages" role="log" aria-live="polite"></div>
+
+        <div class="composer-wrap">
+          <form class="composer-box" id="chatForm">
+            <textarea
+              id="chatInput"
+              class="chat-input"
+              rows="1"
+              placeholder="Ask anything or tell Browse what to do..."
+            ></textarea>
+            <div class="composer-footer">
+              <div class="tab-context" id="tabContext">
+                <span class="tab-dot" id="tabDot"></span>
+                <span class="tab-context-label" id="tabContextText">No active tab</span>
+                <button type="button" class="tab-context-btn" id="tabContextToggle" title="Attach or detach the active browser tab">
+                  Attach
+                </button>
+              </div>
+              <button type="submit" class="btn btn-primary send-btn" id="sendBtn" aria-label="Send message">
+                Send
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- ==================== MODE 2: EMBEDDED WEB UI (T3 CODE) ==================== -->
       <iframe
         id="t3Frame"
         class="t3-frame"
@@ -57,27 +125,17 @@
         hidden
       ></iframe>
 
-      <!-- Shown when the local T3 Code server does not answer. -->
       <section class="offline" id="offline" hidden>
         <div class="offline-card">
-          <div class="offline-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="4" width="18" height="16" rx="2" />
-              <path d="M3 9h18" />
-              <path d="m9 14 6 3-6 3z" />
-            </svg>
-          </div>
-          <h1>T3 Code is unreachable</h1>
-          <p>The local server appears to be stopped. Start it from your terminal:</p>
+          <h1>Web UI is unreachable</h1>
+          <p>Start T3 Code in your terminal or switch to Native Chat:</p>
           <code class="offline-cmd">t3</code>
           <p class="offline-url" id="offlineUrl"></p>
           <div class="offline-actions">
-            <button type="button" class="btn btn-primary" id="retry">Retry</button>
-            <button type="button" class="btn btn-ghost" id="offlineOptions">Open settings</button>
+            <button type="button" class="btn btn-primary btn-sm" id="retry">Retry</button>
+            <button type="button" class="btn btn-tonal btn-sm" id="switchToNative">Native Chat</button>
+            <button type="button" class="btn btn-sm" id="offlineOptions">Settings</button>
           </div>
-          <p class="offline-hint">
-            If T3 Code is running on another host, update the URL in settings.
-          </p>
         </div>
       </section>
     </main>

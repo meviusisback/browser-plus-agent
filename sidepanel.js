@@ -1,35 +1,128 @@
 /**
- * Browse Plus Agent - side panel controller.
+ * Browse Plus Agent - dual-mode side panel controller.
  *
- * Loads T3 Code in an iframe, probes the configured server, and keeps the
- * toolbar in sync with chrome.storage.
+ * Modes:
+ *   1. Native Multi-Agent Chat (backend-only via local bridge or direct Ollama)
+ *      with active Browse page interaction presets (fill forms, complete flows,
+ *      checkout/purchase with human approval before payment, extract, summarize).
+ *   2. Embedded Web UI (T3 Code / any configured web UI in an iframe).
  */
 
-import { DEFAULTS, ACTIVE_TAB_KEY } from "./lib/config.js";
+import { ACTIVE_TAB_KEY, AGENT_CATALOG, DEFAULTS, formatTag } from "./lib/config.js";
 
 const PROBE_TIMEOUT_MS = 2500;
 const PROBE_RETRY_MS = 15000;
 const TOAST_MS = 2600;
 
+/** Active page interactions that agents can execute via `browse` MCP. */
+const BROWSE_ACTIONS = [
+  {
+    id: "fill-form",
+    eyebrow: "FORM",
+    title: "Fill form",
+    desc: "Inspect fields and fill inputs",
+    autoSend: false,
+    prompt:
+      "Use browse to inspect the form on the active page, ask me for any details you need, and fill out the fields: ",
+  },
+  {
+    id: "complete-flow",
+    eyebrow: "WORKFLOW",
+    title: "Complete flow",
+    desc: "Step through multi-step UI",
+    autoSend: false,
+    prompt:
+      "Use browse to walk through and complete the current flow on the active page, pausing before any final irreversible submit. Goal: ",
+  },
+  {
+    id: "checkout",
+    eyebrow: "SHOP",
+    title: "Checkout / Buy",
+    desc: "Prepares cart, pauses to pay",
+    autoSend: false,
+    prompt:
+      "Use browse to review the product or cart on this page, fill in checkout steps, and STOP right before final payment confirmation so I can review and approve. Details: ",
+  },
+  {
+    id: "extract",
+    eyebrow: "DATA",
+    title: "Extract data",
+    desc: "Pull table, prices or links",
+    autoSend: true,
+    prompt:
+      "Use browse to inspect the active page and extract its main structured data, prices, or links into a clean table.",
+  },
+  {
+    id: "summarize",
+    eyebrow: "READ",
+    title: "Summarize",
+    desc: "Concise key takeaways",
+    autoSend: true,
+    prompt:
+      "Use browse to read the active page and give me a concise summary with the key takeaways.",
+  },
+  {
+    id: "act",
+    eyebrow: "CONTROL",
+    title: "Click & navigate",
+    desc: "Tell Browse what to do",
+    autoSend: false,
+    prompt: "Use browse on the active page to: ",
+  },
+];
+
 const ui = {
   toolbar: document.getElementById("toolbar"),
   expand: document.getElementById("expand"),
   collapse: document.getElementById("collapse"),
+  modeNative: document.getElementById("modeNative"),
+  modeEmbed: document.getElementById("modeEmbed"),
   autoSync: document.getElementById("autoSync"),
   insertNow: document.getElementById("insertNow"),
+  themeToggle: document.getElementById("themeToggle"),
   openOptions: document.getElementById("openOptions"),
   offlineOptions: document.getElementById("offlineOptions"),
+  switchToNative: document.getElementById("switchToNative"),
   retry: document.getElementById("retry"),
   frame: document.getElementById("t3Frame"),
   offline: document.getElementById("offline"),
   offlineUrl: document.getElementById("offlineUrl"),
   syncDot: document.getElementById("syncDot"),
   toast: document.getElementById("toast"),
+  // Native chat UI
+  nativeView: document.getElementById("nativeView"),
+  agentSelect: document.getElementById("agentSelect"),
+  browsePill: document.getElementById("browsePill"),
+  actionsToggle: document.getElementById("actionsToggle"),
+  actionsDrawer: document.getElementById("actionsDrawer"),
+  newChat: document.getElementById("newChat"),
+  bridgeBanner: document.getElementById("bridgeBanner"),
+  copyBridgeCmd: document.getElementById("copyBridgeCmd"),
+  retryBridge: document.getElementById("retryBridge"),
+  chatMessages: document.getElementById("chatMessages"),
+  tabContext: document.getElementById("tabContext"),
+  tabContextText: document.getElementById("tabContextText"),
+  tabContextToggle: document.getElementById("tabContextToggle"),
+  chatForm: document.getElementById("chatForm"),
+  chatInput: document.getElementById("chatInput"),
+  sendBtn: document.getElementById("sendBtn"),
 };
 
 const state = {
   settings: { ...DEFAULTS },
   online: false,
+  bridgeOnline: false,
+  ollamaDirectOnline: false,
+  ollamaModels: [],
+  discoveredAgents: [],
+  browseStatus: null,
+  activeTab: null,
+  attachTab: true,
+  messages: [],
+  sessionId: "",
+  streaming: false,
+  abortController: null,
+  activeRequestId: "",
   probeTimer: 0,
   toastTimer: 0,
   toolbarCollapsed: false,
@@ -44,38 +137,155 @@ async function init() {
     console.warn("[Browse Plus Agent] Could not read settings:", error);
   }
 
-  renderSettings();
+  state.attachTab = Boolean(state.settings.autoSync);
+  applyTheme(state.settings.theme);
+
   bindEvents();
+  renderActionsDrawer();
+  renderToolbar();
+  await refreshActiveTab();
 
   chrome.storage.onChanged.addListener(onStorageChanged);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
-  await probeServer({ loadFrame: true });
+  await applyMode();
 }
 
 // ---------------------------------------------------------------------------
-// Settings / toolbar
+// Events & toolbar
 // ---------------------------------------------------------------------------
-
-function renderSettings() {
-  ui.autoSync.checked = Boolean(state.settings.autoSync);
-}
 
 function bindEvents() {
+  ui.modeNative.addEventListener("click", () => setMode("native"));
+  ui.modeEmbed.addEventListener("click", () => setMode("embed"));
+  ui.switchToNative.addEventListener("click", () => setMode("native"));
+
   ui.autoSync.addEventListener("change", async () => {
     const autoSync = ui.autoSync.checked;
     state.settings.autoSync = autoSync;
+    state.attachTab = autoSync;
     await chrome.storage.sync.set({ autoSync });
-    toast(autoSync ? "Auto-sync enabled." : "Auto-sync paused.");
+    if (autoSync) await refreshActiveTab();
+    renderTabContext();
+    toast(autoSync ? "Auto-attach enabled." : "Auto-attach paused.");
+  });
+
+  ui.themeToggle.addEventListener("click", async () => {
+    const next = state.settings.theme === "dark" ? "light" : "dark";
+    state.settings.theme = next;
+    applyTheme(next);
+    await chrome.storage.sync.set({ theme: next });
   });
 
   ui.insertNow.addEventListener("click", publishManualTab);
   ui.openOptions.addEventListener("click", openOptions);
   ui.offlineOptions.addEventListener("click", openOptions);
-  ui.retry.addEventListener("click", () => probeServer({ loadFrame: true }));
+  ui.browsePill.addEventListener("click", openOptions);
+  ui.retry.addEventListener("click", () => probeEmbedServer({ loadFrame: true }));
 
   ui.collapse.addEventListener("click", () => setToolbarCollapsed(true));
   ui.expand.addEventListener("click", () => setToolbarCollapsed(false));
+
+  ui.actionsToggle.addEventListener("click", () => {
+    const nextOpen = ui.actionsDrawer.hidden;
+    ui.actionsDrawer.hidden = !nextOpen;
+    ui.actionsToggle.setAttribute("aria-expanded", String(nextOpen));
+  });
+
+  ui.agentSelect.addEventListener("change", async () => {
+    state.settings.activeAgent = ui.agentSelect.value;
+    state.sessionId = "";
+    await chrome.storage.sync.set({ activeAgent: state.settings.activeAgent });
+    renderBrowsePill();
+    if (state.messages.length === 0) renderMessages();
+  });
+
+  ui.newChat.addEventListener("click", () => {
+    abortActiveStream();
+    state.messages = [];
+    state.sessionId = "";
+    renderMessages();
+    ui.chatInput.focus();
+  });
+
+  ui.copyBridgeCmd.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText("npm run bridge");
+      toast("Copied `npm run bridge`.");
+    } catch {
+      toast("Run `npm run bridge` in the extension folder.");
+    }
+  });
+
+  ui.retryBridge.addEventListener("click", () => probeNativeBackends());
+
+  ui.tabContextToggle.addEventListener("click", async () => {
+    if (state.attachTab && state.activeTab) {
+      state.attachTab = false;
+      renderTabContext();
+      return;
+    }
+    await refreshActiveTab();
+    if (state.activeTab) {
+      state.attachTab = true;
+      renderTabContext();
+    } else {
+      toast("Current tab cannot be attached (internal browser page).", true);
+    }
+  });
+
+  ui.chatForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (state.streaming) {
+      abortActiveStream();
+      return;
+    }
+    sendMessage();
+  });
+
+  ui.chatInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (!state.streaming) sendMessage();
+    }
+  });
+
+  ui.chatInput.addEventListener("input", autoSizeInput);
+}
+
+function renderActionsDrawer() {
+  ui.actionsDrawer.innerHTML = "";
+  for (const action of BROWSE_ACTIONS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "action-chip";
+    chip.textContent = action.title;
+    chip.title = action.desc;
+    chip.addEventListener("click", () => triggerBrowseAction(action));
+    ui.actionsDrawer.appendChild(chip);
+  }
+}
+
+function triggerBrowseAction(action) {
+  ui.actionsDrawer.hidden = true;
+  ui.actionsToggle.setAttribute("aria-expanded", "false");
+  if (!state.attachTab && state.activeTab) {
+    state.attachTab = true;
+    renderTabContext();
+  }
+  ui.chatInput.value = action.prompt;
+  autoSizeInput();
+  if (action.autoSend) {
+    sendMessage();
+  } else {
+    ui.chatInput.focus();
+    ui.chatInput.setSelectionRange(ui.chatInput.value.length, ui.chatInput.value.length);
+  }
+}
+
+function autoSizeInput() {
+  ui.chatInput.style.height = "auto";
+  ui.chatInput.style.height = `${Math.min(ui.chatInput.scrollHeight, 120)}px`;
 }
 
 function setToolbarCollapsed(collapsed) {
@@ -88,61 +298,575 @@ function openOptions() {
   chrome.runtime.openOptionsPage();
 }
 
+async function setMode(mode) {
+  if (state.settings.mode === mode) return;
+  state.settings.mode = mode;
+  await chrome.storage.sync.set({ mode });
+  renderToolbar();
+  await applyMode();
+}
+
+function renderToolbar() {
+  const isNative = state.settings.mode === "native";
+  ui.autoSync.checked = Boolean(state.settings.autoSync);
+  ui.modeNative.classList.toggle("is-active", isNative);
+  ui.modeEmbed.classList.toggle("is-active", !isNative);
+  ui.modeNative.setAttribute("aria-selected", String(isNative));
+  ui.modeEmbed.setAttribute("aria-selected", String(!isNative));
+
+  // Keep toolbar lean: + Tab is only needed in Embedded Web UI mode; Auto stays visible in both.
+  ui.insertNow.hidden = isNative;
+  ui.newChat.hidden = !isNative;
+}
+
+function applyTheme(theme) {
+  const value = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = value;
+  if (ui.themeToggle) {
+    ui.themeToggle.title = value === "dark" ? "Switch to light mode" : "Switch to dark mode";
+  }
+}
+
+async function applyMode() {
+  clearTimeout(state.probeTimer);
+  const isNative = state.settings.mode === "native";
+
+  ui.nativeView.hidden = !isNative;
+  if (isNative) {
+    ui.frame.hidden = true;
+    ui.offline.hidden = true;
+    renderAgentSelect();
+    renderTabContext();
+    renderMessages();
+    await probeNativeBackends();
+  } else {
+    await probeEmbedServer({ loadFrame: true });
+  }
+}
+
 function onStorageChanged(changes, area) {
   if (area === "sync") {
+    let modeChanged = false;
+    let embedUrlChanged = false;
+    let bridgeChanged = false;
+
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in DEFAULTS) state.settings[key] = newValue;
+      if (key === "theme") applyTheme(newValue);
+      if (key === "autoSync") {
+        state.attachTab = Boolean(newValue);
+        renderTabContext();
+      }
+      if (key === "mode") modeChanged = true;
+      if (key === "t3Url") embedUrlChanged = true;
+      if (key === "bridgeUrl" || key === "configuredAgents" || key === "activeAgent") {
+        bridgeChanged = true;
+      }
     }
-    renderSettings();
 
-    if (changes.t3Url) {
-      // Point the iframe at the new server.
+    renderToolbar();
+    if (modeChanged) {
+      applyMode();
+      return;
+    }
+    if (embedUrlChanged && state.settings.mode === "embed") {
       ui.frame.dataset.url = "";
-      probeServer({ loadFrame: true });
+      probeEmbedServer({ loadFrame: true });
+    }
+    if (bridgeChanged && state.settings.mode === "native") {
+      renderAgentSelect();
+      probeNativeBackends();
     }
     return;
   }
 
   if (area === "local" && changes[ACTIVE_TAB_KEY]) {
+    state.activeTab = changes[ACTIVE_TAB_KEY].newValue || null;
+    if (state.settings.autoSync) state.attachTab = true;
+    renderTabContext();
     flashDot();
   }
 }
 
 function onRuntimeMessage(message) {
   if (message?.type === "ACTIVE_TAB_CHANGED") {
+    state.activeTab = message.tab || null;
+    if (state.settings.autoSync) state.attachTab = true;
+    renderTabContext();
     flashDot();
     return;
   }
 
-  if (message?.type === "CONTENT_INJECT_STATUS") {
+  if (message?.type === "CONTENT_INJECT_STATUS" && state.settings.mode === "embed") {
     if (!message.ok) {
-      toast("Prompt not found in T3 Code: open a chat and try again.", true);
+      toast("Prompt not found in Web UI: open a chat and try again.", true);
     } else if (message.reason === "manual") {
       toast("Active tab inserted into prompt.");
     }
-    return;
   }
 }
 
 function flashDot() {
   ui.syncDot.classList.remove("is-flash");
-  // Force a reflow so the animation restarts on rapid updates.
   void ui.syncDot.offsetWidth;
   ui.syncDot.classList.add("is-flash");
 }
 
+function setStatusDot(kind, title) {
+  ui.syncDot.classList.remove("is-offline", "is-warn");
+  if (kind === "offline") ui.syncDot.classList.add("is-offline");
+  if (kind === "warn") ui.syncDot.classList.add("is-warn");
+  ui.syncDot.title = title;
+}
+
 // ---------------------------------------------------------------------------
-// Server probing
+// Active tab context (single unified control in Native Chat)
 // ---------------------------------------------------------------------------
 
-/**
- * Check whether T3 Code answers. Any HTTP response means the server is up;
- * only network errors (server not started) count as offline.
- */
-async function probeServer({ loadFrame = false } = {}) {
+async function refreshActiveTab() {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: "GET_ACTIVE_TAB" });
+    if (res?.injectable && res.tab) {
+      state.activeTab = res.tab;
+    } else {
+      const local = await chrome.storage.local.get(ACTIVE_TAB_KEY);
+      state.activeTab = local[ACTIVE_TAB_KEY] || null;
+    }
+  } catch {
+    state.activeTab = null;
+  }
+  renderTabContext();
+}
+
+function renderTabContext() {
+  const attached = Boolean(state.attachTab && state.activeTab?.url);
+  ui.tabContext.classList.toggle("is-attached", attached);
+
+  if (attached) {
+    let host = "";
+    try {
+      host = new URL(state.activeTab.url).hostname;
+    } catch {
+      host = state.activeTab.url;
+    }
+    const label = state.activeTab.title ? `${state.activeTab.title} · ${host}` : host;
+    ui.tabContextText.textContent = label;
+    ui.tabContextText.title = state.activeTab.url;
+    ui.tabContextToggle.textContent = "Detach";
+  } else {
+    ui.tabContextText.textContent = "Tab not attached";
+    ui.tabContextText.title = "";
+    ui.tabContextToggle.textContent = "Attach";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Native multi-agent backend mode
+// ---------------------------------------------------------------------------
+
+async function probeNativeBackends() {
+  const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const ollamaUrl = (state.settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
+
+  const [bridgeRes, ollamaRes] = await Promise.all([
+    fetchJson(`${bridgeUrl}/api/discover`, 2200),
+    fetchJson(`${ollamaUrl}/api/tags`, 1500),
+  ]);
+
+  state.bridgeOnline = Boolean(bridgeRes?.ok);
+  state.ollamaDirectOnline = Boolean(ollamaRes && Array.isArray(ollamaRes.models));
+  state.ollamaModels = state.ollamaDirectOnline
+    ? ollamaRes.models.map((m) => m.name).filter(Boolean)
+    : [];
+
+  if (state.bridgeOnline) {
+    state.discoveredAgents = bridgeRes.agents || [];
+    state.browseStatus = bridgeRes.browse || null;
+    ui.bridgeBanner.hidden = true;
+    setStatusDot("online", `Bridge connected (${bridgeUrl})`);
+  } else {
+    state.discoveredAgents = [];
+    state.browseStatus = null;
+    ui.bridgeBanner.hidden = false;
+    setStatusDot(
+      state.ollamaDirectOnline ? "warn" : "offline",
+      state.ollamaDirectOnline ? "Bridge offline — Ollama available directly" : "Local bridge offline",
+    );
+  }
+
+  renderAgentSelect();
+  renderBrowsePill();
+  if (state.messages.length === 0) renderMessages();
+}
+
+function getAvailableChatAgents() {
+  const saved = state.settings.configuredAgents || {};
+  const source = state.discoveredAgents.length > 0 ? state.discoveredAgents : AGENT_CATALOG;
+
+  const list = source
+    .filter((a) => a.supportsNativeChat)
+    .filter((a) => {
+      if (saved[a.id] && saved[a.id].enabled === false) return false;
+      if (state.discoveredAgents.length > 0) return Boolean(a.installed);
+      return true;
+    });
+
+  return list.length > 0 ? list : AGENT_CATALOG.filter((a) => a.supportsNativeChat);
+}
+
+function renderAgentSelect() {
+  const agents = getAvailableChatAgents();
+  ui.agentSelect.innerHTML = "";
+
+  for (const agent of agents) {
+    const opt = document.createElement("option");
+    opt.value = agent.id;
+    opt.textContent = agent.name;
+    ui.agentSelect.appendChild(opt);
+  }
+
+  const desired = state.settings.activeAgent;
+  const chosen = agents.some((a) => a.id === desired) ? desired : agents[0]?.id || "opencode";
+  ui.agentSelect.value = chosen;
+  state.settings.activeAgent = chosen;
+}
+
+function renderBrowsePill() {
+  const activeId = state.settings.activeAgent;
+  const agent = state.discoveredAgents.find((a) => a.id === activeId);
+  const browse = state.browseStatus;
+
+  ui.browsePill.classList.remove("is-ok", "is-warn");
+
+  if (!state.bridgeOnline) {
+    ui.browsePill.textContent = "Browse ?";
+    ui.browsePill.title = "Start the local bridge or open Settings to check Browse status";
+    return;
+  }
+
+  if (browse?.installed && browse?.extensionConnected && agent?.browseConfigured) {
+    ui.browsePill.textContent = "Browse ON";
+    ui.browsePill.classList.add("is-ok");
+    ui.browsePill.title = `Browse v${browse.version || ""} ready for ${agent.name}`;
+  } else if (agent?.browseSupport === "context-only") {
+    ui.browsePill.textContent = "Tab only";
+    ui.browsePill.title = `${agent.name} receives active tab context (no MCP Browse)`;
+  } else {
+    ui.browsePill.textContent = "Setup Browse";
+    ui.browsePill.classList.add("is-warn");
+    ui.browsePill.title = "Click to configure Browse in Settings";
+  }
+}
+
+function renderMessages() {
+  ui.chatMessages.innerHTML = "";
+
+  if (state.messages.length === 0) {
+    const agent = getAvailableChatAgents().find((a) => a.id === state.settings.activeAgent);
+    const agentName = agent?.name || state.settings.activeAgent;
+    const browseReady = Boolean(
+      state.browseStatus?.installed && state.browseStatus?.extensionConnected && agent?.browseConfigured,
+    );
+
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+
+    const header = document.createElement("div");
+    header.className = "empty-question";
+    header.innerHTML = `
+      <h2>What should we do?</h2>
+      <p>${escapeHtml(agentName)} · ${browseReady ? "Browse MCP ready" : "Projectless session"}</p>
+    `;
+
+    const grid = document.createElement("div");
+    grid.className = "actions-grid";
+    for (const action of BROWSE_ACTIONS) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "action-card";
+      const badge = action.id === "checkout" ? '<span class="badge-new">NEW</span>' : "";
+      card.innerHTML = `
+        <div class="action-card-head">
+          <strong>${escapeHtml(action.title)}</strong>
+          ${badge}
+        </div>
+        <span>${escapeHtml(action.desc)}</span>
+      `;
+      card.addEventListener("click", () => triggerBrowseAction(action));
+      grid.appendChild(card);
+    }
+
+    empty.appendChild(header);
+    empty.appendChild(grid);
+    ui.chatMessages.appendChild(empty);
+    return;
+  }
+
+  for (const msg of state.messages) {
+    const wrapper = document.createElement("article");
+    wrapper.className = `msg msg-${msg.role}${msg.isError ? " is-error" : ""}`;
+
+    const meta = document.createElement("div");
+    meta.className = "msg-meta";
+    meta.textContent = msg.label || (msg.role === "user" ? "You" : "Agent");
+
+    const bubble = document.createElement("div");
+    bubble.className = "msg-bubble";
+    bubble.innerHTML = renderMarkdownLite(msg.text || (msg.streaming ? "…" : ""));
+
+    wrapper.appendChild(meta);
+    wrapper.appendChild(bubble);
+
+    if (msg.status) {
+      const status = document.createElement("div");
+      status.className = "msg-status";
+      status.textContent = msg.status;
+      wrapper.appendChild(status);
+    }
+
+    ui.chatMessages.appendChild(wrapper);
+  }
+
+  ui.chatMessages.scrollTop = ui.chatMessages.scrollHeight;
+}
+
+async function sendMessage() {
+  const rawPrompt = ui.chatInput.value.trim();
+  if (!rawPrompt || state.streaming) return;
+
+  const agentId = state.settings.activeAgent || "opencode";
+  const agentName = getAvailableChatAgents().find((a) => a.id === agentId)?.name || agentId;
+  const savedAgent = state.settings.configuredAgents?.[agentId] || {};
+
+  let finalPrompt = rawPrompt;
+  if (state.attachTab && state.activeTab?.url) {
+    const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, state.activeTab);
+    finalPrompt = `${tag}\n${rawPrompt}`;
+  }
+
+  ui.chatInput.value = "";
+  autoSizeInput();
+
+  state.messages.push({ role: "user", label: "You", text: rawPrompt });
+  const assistantMsg = {
+    role: "assistant",
+    label: agentName,
+    text: "",
+    status: "Working…",
+    streaming: true,
+    isError: false,
+  };
+  state.messages.push(assistantMsg);
+  setStreaming(true);
+  renderMessages();
+
+  if (!state.bridgeOnline && agentId === "ollama" && state.ollamaDirectOnline) {
+    await streamDirectOllama(finalPrompt, savedAgent.model, assistantMsg);
+    return;
+  }
+
+  if (!state.bridgeOnline) {
+    assistantMsg.streaming = false;
+    assistantMsg.status = "";
+    assistantMsg.isError = true;
+    assistantMsg.text =
+      "Local bridge is offline. Start it with `npm run bridge` in the extension folder (or switch to Web UI / Ollama).";
+    setStreaming(false);
+    renderMessages();
+    return;
+  }
+
+  const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const requestId = crypto.randomUUID();
+  state.activeRequestId = requestId;
+  state.abortController = new AbortController();
+
+  try {
+    const res = await fetch(`${bridgeUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        requestId,
+        agentId,
+        message: finalPrompt,
+        sessionId: state.sessionId,
+        model: savedAgent.model || "",
+        ollamaUrl: state.settings.ollamaUrl || DEFAULTS.ollamaUrl,
+        history:
+          agentId === "ollama"
+            ? state.messages.slice(0, -1).map((m, idx, arr) => ({
+                role: m.role,
+                content: idx === arr.length - 1 ? finalPrompt : m.text,
+              }))
+            : undefined,
+      }),
+      signal: state.abortController.signal,
+    });
+
+    if (!res.ok || !res.body) throw new Error(`Bridge returned HTTP ${res.status}`);
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || "";
+
+      for (const frame of frames) {
+        let eventName = "message";
+        let dataLine = "";
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event:")) eventName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+        }
+        if (!dataLine) continue;
+
+        let payload = {};
+        try {
+          payload = JSON.parse(dataLine);
+        } catch {
+          continue;
+        }
+
+        if (eventName === "delta" && payload.text) {
+          assistantMsg.status = "";
+          assistantMsg.text += payload.text;
+          renderMessages();
+        } else if (eventName === "status" && payload.text) {
+          assistantMsg.status = payload.text;
+          renderMessages();
+        } else if (eventName === "done") {
+          if (payload.sessionId) state.sessionId = payload.sessionId;
+          assistantMsg.status = "";
+          assistantMsg.streaming = false;
+          if (!assistantMsg.text) assistantMsg.text = "(No text output returned.)";
+          renderMessages();
+        } else if (eventName === "error") {
+          assistantMsg.status = "";
+          assistantMsg.streaming = false;
+          assistantMsg.isError = true;
+          assistantMsg.text = payload.message || "Agent returned an error.";
+          renderMessages();
+        }
+      }
+    }
+  } catch (error) {
+    if (error.name === "AbortError") {
+      assistantMsg.status = "Stopped.";
+    } else {
+      assistantMsg.status = "";
+      assistantMsg.isError = true;
+      assistantMsg.text = error.message || "Failed to reach local bridge.";
+    }
+  } finally {
+    assistantMsg.streaming = false;
+    state.abortController = null;
+    state.activeRequestId = "";
+    setStreaming(false);
+    renderMessages();
+  }
+}
+
+async function streamDirectOllama(finalPrompt, configuredModel, assistantMsg) {
+  const ollamaUrl = (state.settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
+  const model = configuredModel || state.ollamaModels[0];
+  if (!model) {
+    assistantMsg.streaming = false;
+    assistantMsg.status = "";
+    assistantMsg.isError = true;
+    assistantMsg.text = "No Ollama model installed.";
+    setStreaming(false);
+    renderMessages();
+    return;
+  }
+
+  state.abortController = new AbortController();
+  try {
+    const history = state.messages.slice(0, -1).map((m, i, arr) => ({
+      role: m.role,
+      content: i === arr.length - 1 ? finalPrompt : m.text,
+    }));
+
+    const res = await fetch(`${ollamaUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, messages: history, stream: true }),
+      signal: state.abortController.signal,
+    });
+
+    if (!res.ok || !res.body) throw new Error(`Ollama returned HTTP ${res.status}`);
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const chunk = JSON.parse(line);
+          if (chunk.message?.content) {
+            assistantMsg.status = "";
+            assistantMsg.text += chunk.message.content;
+            renderMessages();
+          }
+        } catch {
+          /* skip */
+        }
+      }
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") {
+      assistantMsg.isError = true;
+      assistantMsg.text = error.message || String(error);
+    }
+  } finally {
+    assistantMsg.streaming = false;
+    assistantMsg.status = "";
+    state.abortController = null;
+    setStreaming(false);
+    renderMessages();
+  }
+}
+
+function abortActiveStream() {
+  if (!state.streaming) return;
+  const reqId = state.activeRequestId;
+  state.abortController?.abort();
+  if (reqId && state.bridgeOnline) {
+    const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+    fetch(`${bridgeUrl}/api/chat/abort`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId: reqId }),
+    }).catch(() => {});
+  }
+}
+
+function setStreaming(streaming) {
+  state.streaming = streaming;
+  ui.sendBtn.textContent = streaming ? "Stop" : "Send";
+  ui.sendBtn.classList.toggle("is-stop", streaming);
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Web UI mode (T3 Code iframe)
+// ---------------------------------------------------------------------------
+
+async function probeEmbedServer({ loadFrame = false } = {}) {
   clearTimeout(state.probeTimer);
 
-  const url = state.settings.t3Url;
+  const url = state.settings.t3Url || DEFAULTS.t3Url;
   ui.offlineUrl.textContent = url;
 
   const controller = new AbortController();
@@ -157,46 +881,37 @@ async function probeServer({ loadFrame = false } = {}) {
       signal: controller.signal,
     });
     reachable = true;
-  } catch (error) {
-    // TypeError / AbortError => connection refused or timed out.
+  } catch {
     reachable = false;
   } finally {
     clearTimeout(timeout);
   }
 
   if (reachable && loadFrame) {
-    // Ensure T3 session cookies are marked SameSite=None; Secure before the iframe loads
-    // so both HTTP API calls and the /ws WebSocket authenticate inside the side panel.
     await chrome.runtime.sendMessage({ type: "SYNC_T3_COOKIES", url }).catch(() => {});
   }
 
-  setOnline(reachable, { loadFrame });
+  setEmbedOnline(reachable, { loadFrame });
 
-  if (!reachable) {
-    // Gentle auto-retry while the panel stays open; the Riprova button is immediate.
-    state.probeTimer = setTimeout(() => probeServer({ loadFrame: true }), PROBE_RETRY_MS);
+  if (!reachable && state.settings.mode === "embed") {
+    state.probeTimer = setTimeout(() => probeEmbedServer({ loadFrame: true }), PROBE_RETRY_MS);
   }
 }
 
-function setOnline(online, { loadFrame = false } = {}) {
+function setEmbedOnline(online, { loadFrame = false } = {}) {
   state.online = online;
   ui.offline.hidden = online;
   ui.frame.hidden = !online;
-  ui.syncDot.classList.toggle("is-offline", !online);
-  ui.syncDot.title = online ? "T3 Code connected" : "T3 Code offline";
+  setStatusDot(online ? "online" : "offline", online ? "Web UI connected" : "Web UI offline");
 
   if (online && loadFrame) {
-    const url = state.settings.t3Url;
+    const url = state.settings.t3Url || DEFAULTS.t3Url;
     if (ui.frame.dataset.url !== url) {
       ui.frame.dataset.url = url;
       ui.frame.src = url;
     }
   }
 }
-
-// ---------------------------------------------------------------------------
-// Manual insert
-// ---------------------------------------------------------------------------
 
 async function publishManualTab() {
   ui.insertNow.disabled = true;
@@ -205,13 +920,12 @@ async function publishManualTab() {
       type: "PUBLISH_ACTIVE_TAB",
       reason: "manual",
     });
-
     if (response?.ok) {
       toast("Active tab sent to prompt.");
     } else {
       toast(response?.error || "No valid tab to insert.", true);
     }
-  } catch (error) {
+  } catch {
     toast("Service worker unreachable. Reopen the side panel.", true);
   } finally {
     ui.insertNow.disabled = false;
@@ -219,8 +933,37 @@ async function publishManualTab() {
 }
 
 // ---------------------------------------------------------------------------
-// Toast
+// Helpers
 // ---------------------------------------------------------------------------
+
+async function fetchJson(url, timeoutMs = 2000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function escapeHtml(text) {
+  return String(text)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function renderMarkdownLite(text) {
+  const escaped = escapeHtml(text);
+  const withBlocks = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code) => `<pre><code>${code}</code></pre>`);
+  const withInline = withBlocks.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  return withInline.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+}
 
 function toast(message, isError = false) {
   clearTimeout(state.toastTimer);

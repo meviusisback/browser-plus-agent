@@ -4,80 +4,90 @@
 
 Your active browser tab, already in the prompt.
 
-Browse Plus Agent is a Manifest V3 Chrome extension that opens **T3 Code** in the
-Side Panel and keeps the active tab's `title` and `url` at the top of the T3 Code
-prompt. OpenCode can then read that context and browse the page with the
-`opencode-browse` MCP tools.
+Browse Plus Agent is a Manifest V3 Chrome/Vivaldi extension that brings local AI
+coding agents into your browser Side Panel with automatic active-tab context and
+**Browse MCP** integration.
+
+It supports **two modes**, switchable anytime from Settings or the Side Panel toolbar:
+
+1. **Native Multi-Agent Chat (Backend mode)** — A clean built-in chat UI that talks
+   directly to local agents via a zero-dependency Node bridge (`npm run bridge`):
+   **OpenCode**, **Hermes Agent**, **Pi**, **OMP (Oh My Pi)**, **Claude Code**,
+   **Codex CLI**, **Gemini CLI**, and **Ollama** (which also works directly without
+   the bridge).
+2. **Embedded Web UI (iframe mode)** — Embeds **T3 Code** (`http://127.0.0.1:3773`,
+   or any other web UI) full-screen in the Side Panel, automatically upgrading T3
+   session cookies for iframe WebSockets, starting projectless threads, and syncing
+   the active tab tag into the prompt.
 
 No frameworks, no bundler, no dependencies: plain HTML, CSS and modern JavaScript.
-Load it unpacked in Chrome exactly as it is in this repo.
+Load it unpacked in Chrome/Vivaldi directly from this repository.
+
+---
+
+## Quick Start (Native Multi-Agent Mode + Auto-Discovery)
+
+```bash
+# 1. Start the local discovery & streaming bridge (bound strictly to 127.0.0.1:4773)
+npm run bridge
+```
+
+2. Open **Settings** (gear icon in the Side Panel) and click **Scan & Auto-Configure**:
+   - Automatically detects installed agents on your machine (**OpenCode, Hermes, Pi, OMP, Claude Code, Codex, Gemini, Ollama, T3 Code, Orca**).
+   - Checks whether **`browse`** CLI, its local relay (`127.0.0.1:19988`), browser extension pairing, and MCP agent configs are installed and ready.
+   - Provides a simple **3-step Browse setup guide** and a 1-click **Auto-Configure Agents** button (`browse install -y`).
 
 ---
 
 ## How it works
 
 ```
-┌─────────────────────────────── Chrome ───────────────────────────────┐
+┌────────────────────────── Chrome / Vivaldi ──────────────────────────┐
 │  Active tab: "Docs - API"  https://example.com/api                    │
 │         │                                                             │
 │         │ tabs.onActivated / tabs.onUpdated / windows.onFocusChanged  │
 │         ▼                                                             │
-│  background.js (service worker)                                        │
-│         │ filters chrome://, edge://, about:, T3 Code itself          │
+│  background.js (service worker)                                       │
+│         │ filters chrome://, vivaldi://, about:, T3 Code itself       │
 │         ▼                                                             │
 │  chrome.storage.local { activeTab: { title, url, tabId, stamp } }     │
 │         │                                                             │
 │         ▼                                                             │
 │  ┌──────────────────────── Side panel ─────────────────────────────┐  │
-│  │  [Auto-sync ●]  [Inserisci scheda ora]  [⚙]                     │  │
-│  │  ┌───────────────────────────────────────────────────────────┐  │  │
-│  │  │  iframe: T3 Code (http://127.0.0.1:3773)                   │  │  │
-│  │  │                                                           │  │  │
-│  │  │  [Active Tab: "Docs - API" (https://example.com/api)]     │  │  │
-│  │  │  <your existing prompt text stays here>                   │  │  │
-│  │  │                                                           │  │  │
-│  │  │  content.js  ◄── chrome.storage.onChanged                 │  │  │
-│  │  └───────────────────────────────────────────────────────────┘  │  │
+│  │  [Chat | Web UI]   [Auto-sync ●]   [⚙]                          │  │
+│  │                                                                 │  │
+│  │  Mode 1 (Chat): Native UI ──► http://127.0.0.1:4773 (bridge)    │  │
+│  │     └── OpenCode / Hermes / Pi / OMP / Claude / Codex / Gemini  │  │
+│  │     └── Ollama (direct :11434)                                  │  │
+│  │                                                                 │  │
+│  │  Mode 2 (Web UI): iframe ──► T3 Code (http://127.0.0.1:3773)    │  │
+│  │     └── content.js injects [Active Tab: "Title" (URL)]          │  │
 │  └─────────────────────────────────────────────────────────────────┘  │
 └───────────────────────────────────────────────────────────────────────┘
 ```
 
-`chrome.storage.local` is used as a small event bus. Unlike a runtime message it
-survives service-worker restarts and also reaches the T3 Code iframe when it
-loads *after* the tab change. The service worker additionally emits a runtime
-message for live Side Panel UI feedback.
+`chrome.storage.local` is used as a durable event bus that survives service-worker
+restarts and reaches both the Native Chat UI and the Embedded Web UI iframe.
 
 ---
 
 ## Features
 
-- **Side Panel first**: T3 Code fills the panel in an iframe with
-  `clipboard-read; clipboard-write` allowed.
-- **Automatic tab sync**: title and URL are pushed on tab switch, URL change,
-  title change and window focus.
-- **Safe prompt updates**: only the leading `[Active Tab: ...]` tag is replaced;
-  text you already typed is preserved.
-- **Auto-sync toggle**: pause updates from the compact toolbar (persisted in
-  `chrome.storage.sync`).
-- **Manual insert**: `Inserisci scheda ora` forces the current tab in, even when
-  auto-sync is paused.
-- **Composer support**: React-controlled `<textarea>` (native value setter +
-  `input` event) and `[contenteditable]` / Lexical / ProseMirror
-  (`execCommand` + input events).
-- **Resilient**: `MutationObserver` + exponential-backoff retries while T3 Code
-  is still mounting its UI; updates are skipped while you are actively typing
-  (unless forced).
-- **Offline handling**: a clear card with the `t3` command, the configured URL
-  and a `Riprova` button when the local server is not running.
-- **Configurable**: server URL, tag template and auto-sync default in the
-  options page.
+- **Dual-mode Side Panel**: switch between **Native Multi-Agent Chat** and **Embedded Web UI (T3 Code)** with one click.
+- **Auto-discovery & auto-configuration**: scans your machine via the local bridge (`npm run bridge`) for OpenCode, Hermes, Pi, OMP, Claude Code, Codex, Gemini, Ollama, T3 Code, and Orca.
+- **Browse Health Check & 3-Step Setup**: Settings checks `browse` CLI, local relay, browser extension pairing, and linked MCP agents, with copyable commands and 1-click MCP setup.
+- **Automatic tab sync**: title and URL update on tab switch, URL change, title change, and window focus, with a toggleable **Auto-sync** switch and per-message tab attachment.
+- **Safe prompt updates (Web UI mode)**: replaces only the leading `[Active Tab: ...]` tag without touching your draft; supports React `<textarea>` and `[contenteditable]` / Lexical / ProseMirror composers.
+- **T3 Code iframe support**: strips frame-blocking headers (`rules.json`), upgrades T3 loopback session cookies for iframe WebSockets, and clicks `or start without a project` automatically.
+- **Offline handling**: clear cards with copyable commands (`npm run bridge` / `t3`) and **Retry** buttons.
 
 ---
 
 ## Requirements
 
-- Google Chrome (or a Chromium browser with Side Panel support), **Chrome 116+**.
-- T3 Code reachable at `http://127.0.0.1:3773` by default (`t3` in a terminal).
+- Chrome, Vivaldi, or any Chromium browser with Side Panel support (**Chromium 116+**).
+- **Node.js 18+** (only needed for `npm run bridge` in Native Multi-Agent mode, or `npm run package`).
+- Optional: **T3 Code** (`t3` at `http://127.0.0.1:3773`) for Embedded Web UI mode, and **`browse`** (`opencode-browse`) for agent browser control via MCP.
 - Optional: Node.js 18+ only if you want to regenerate icons or build the release
   ZIP. Nothing is required to load the extension.
 

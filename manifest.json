@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Browse Plus Agent",
   "version": "1.0.0",
-  "description": "Opens T3 Code in Chrome's side panel and syncs the active tab title and URL into its prompt as context.",
+  "description": "Side panel AI browser assistant supporting native multi-agent backends (OpenCode, Hermes, Pi, OMP, Claude, Codex, Gemini, Ollama) and embedded T3 Code Web UI with Browse MCP auto-setup.",
   "minimum_chrome_version": "116",
   "permissions": [
     "sidePanel",
@@ -42,7 +42,7 @@
   },
   "options_ui": {
     "page": "options.html",
-    "open_in_tab": false
+    "open_in_tab": true
   },
   "content_scripts": [
     {

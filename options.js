@@ -1,12 +1,15 @@
 /**
  * Browse Plus Agent - options page controller.
  *
- * Persists the T3 Code URL, the context-tag template and the auto-sync default
- * in chrome.storage.sync (the same keys the service worker and content script
- * read).
+ * Handles:
+ *   - Switching between Native Multi-Agent Chat and Embedded Web UI modes
+ *   - Auto-discovering & auto-configuring installed agents via the local bridge
+ *     (plus direct HTTP probes for T3 Code, Ollama, and Browse relay when offline)
+ *   - Checking Browse CLI / relay / browser pairing / MCP status + 1-click setup
+ *   - Persisting endpoints and tab context template in chrome.storage.sync
  */
 
-import { DEFAULTS, formatTag, normalizeT3Url } from "./lib/config.js";
+import { AGENT_CATALOG, DEFAULTS, formatTag, normalizeT3Url } from "./lib/config.js";
 
 const PREVIEW_TAB = {
   title: "Example page - Browse Plus Agent",
@@ -14,8 +17,35 @@ const PREVIEW_TAB = {
 };
 
 const ui = {
+  themeLight: document.getElementById("themeLight"),
+  themeDark: document.getElementById("themeDark"),
+  radioNative: document.getElementById("radioNative"),
+  radioEmbed: document.getElementById("radioEmbed"),
+  cardModeNative: document.getElementById("cardModeNative"),
+  cardModeEmbed: document.getElementById("cardModeEmbed"),
+  scanBtn: document.getElementById("scanBtn"),
+  bridgeNotice: document.getElementById("bridgeNotice"),
+  scanStatus: document.getElementById("scanStatus"),
+  agentList: document.getElementById("agentList"),
+  // Browse health check
+  configureBrowseBtn: document.getElementById("configureBrowseBtn"),
+  chkCliBadge: document.getElementById("chkCliBadge"),
+  chkCliDetail: document.getElementById("chkCliDetail"),
+  chkRelayBadge: document.getElementById("chkRelayBadge"),
+  chkRelayDetail: document.getElementById("chkRelayDetail"),
+  chkExtBadge: document.getElementById("chkExtBadge"),
+  chkExtDetail: document.getElementById("chkExtDetail"),
+  chkAgentsBadge: document.getElementById("chkAgentsBadge"),
+  chkAgentsDetail: document.getElementById("chkAgentsDetail"),
+  browseActionStatus: document.getElementById("browseActionStatus"),
+  browseGuide: document.getElementById("browseGuide"),
+  mcpSnippet: document.getElementById("mcpSnippet"),
+  copyMcpSnippet: document.getElementById("copyMcpSnippet"),
+  // Form
   form: document.getElementById("settingsForm"),
+  bridgeUrl: document.getElementById("bridgeUrl"),
   t3Url: document.getElementById("t3Url"),
+  ollamaUrl: document.getElementById("ollamaUrl"),
   tagTemplate: document.getElementById("tagTemplate"),
   autoSync: document.getElementById("autoSync"),
   previewTag: document.getElementById("previewTag"),
@@ -24,60 +54,466 @@ const ui = {
   resetDefaults: document.getElementById("resetDefaults"),
 };
 
+let settings = { ...DEFAULTS };
+let lastScan = null;
+
 init();
 
 async function init() {
-  let settings = { ...DEFAULTS };
   try {
     settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
-  } catch (error) {
-    setStatus("Could not read saved settings.", "error");
+  } catch {
+    setStatus(ui.status, "Could not read saved settings.", "error");
   }
 
-  ui.t3Url.value = settings.t3Url;
-  ui.tagTemplate.value = settings.tagTemplate;
+  hydrateForm();
+  bindEvents();
+  await scanAndAutoConfigure({ autoSave: false });
+}
+
+function hydrateForm() {
+  const isNative = settings.mode === "native";
+  ui.radioNative.checked = isNative;
+  ui.radioEmbed.checked = !isNative;
+  ui.cardModeNative.classList.toggle("is-selected", isNative);
+  ui.cardModeEmbed.classList.toggle("is-selected", !isNative);
+
+  ui.themeLight.classList.toggle("is-active", settings.theme !== "dark");
+  ui.themeDark.classList.toggle("is-active", settings.theme === "dark");
+  document.documentElement.dataset.theme = settings.theme === "dark" ? "dark" : "light";
+
+  ui.bridgeUrl.value = settings.bridgeUrl || DEFAULTS.bridgeUrl;
+  ui.t3Url.value = settings.t3Url || DEFAULTS.t3Url;
+  ui.ollamaUrl.value = settings.ollamaUrl || DEFAULTS.ollamaUrl;
+  ui.tagTemplate.value = settings.tagTemplate || DEFAULTS.tagTemplate;
   ui.autoSync.checked = Boolean(settings.autoSync);
   renderPreview();
+}
+
+function bindEvents() {
+  ui.themeLight.addEventListener("click", () => setTheme("light"));
+  ui.themeDark.addEventListener("click", () => setTheme("dark"));
+  ui.radioNative.addEventListener("change", () => setMode("native"));
+  ui.radioEmbed.addEventListener("change", () => setMode("embed"));
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "sync" || !changes.theme) return;
+    settings.theme = changes.theme.newValue;
+    hydrateForm();
+  });
+
+  ui.scanBtn.addEventListener("click", () => scanAndAutoConfigure({ autoSave: true }));
+  ui.configureBrowseBtn.addEventListener("click", onConfigureBrowse);
 
   ui.tagTemplate.addEventListener("input", renderPreview);
   ui.form.addEventListener("submit", onSave);
   ui.testConnection.addEventListener("click", onTestConnection);
   ui.resetDefaults.addEventListener("click", onResetDefaults);
+
+  document.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const text = btn.getAttribute("data-copy") || "";
+      await copyText(text, btn);
+    });
+  });
+
+  ui.copyMcpSnippet.addEventListener("click", async () => {
+    await copyText(ui.mcpSnippet.textContent || "", ui.copyMcpSnippet);
+  });
+}
+
+async function setTheme(theme) {
+  settings.theme = theme === "dark" ? "dark" : "light";
+  hydrateForm();
+  await chrome.storage.sync.set({ theme: settings.theme });
+}
+
+async function setMode(mode) {
+  settings.mode = mode;
+  hydrateForm();
+  await chrome.storage.sync.set({ mode });
+  setStatus(
+    ui.status,
+    mode === "native" ? "Switched to Native Multi-Agent Chat." : "Switched to Embedded Web UI.",
+  );
 }
 
 // ---------------------------------------------------------------------------
-// Rendering
+// Auto-discovery & Auto-configuration
+// ---------------------------------------------------------------------------
+
+async function scanAndAutoConfigure({ autoSave = false } = {}) {
+  ui.scanBtn.disabled = true;
+  setStatus(ui.scanStatus, "Scanning local machine and services…", "info");
+
+  const bridgeUrl = (ui.bridgeUrl.value.trim() || settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const t3Url = (ui.t3Url.value.trim() || settings.t3Url || DEFAULTS.t3Url).replace(/\/$/, "");
+  const ollamaUrl = (ui.ollamaUrl.value.trim() || settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
+
+  const bridgeData = await fetchJson(`${bridgeUrl}/api/discover`, 3000);
+
+  if (bridgeData?.ok) {
+    ui.bridgeNotice.hidden = true;
+    lastScan = bridgeData;
+
+    const installedAgents = (bridgeData.agents || []).filter((a) => a.installed);
+    const nativeReady = installedAgents.filter((a) => a.supportsNativeChat);
+
+    // Auto-configure detected agents while preserving user model overrides.
+    const nextConfigured = { ...(settings.configuredAgents || {}) };
+    for (const agent of bridgeData.agents || []) {
+      const prev = nextConfigured[agent.id] || {};
+      nextConfigured[agent.id] = {
+        enabled: prev.enabled !== undefined ? prev.enabled : Boolean(agent.installed),
+        model: prev.model || (agent.id === "ollama" && agent.models?.[0] ? agent.models[0] : ""),
+        name: agent.name,
+        browseConfigured: Boolean(agent.browseConfigured),
+        supportsNativeChat: Boolean(agent.supportsNativeChat),
+      };
+    }
+    settings.configuredAgents = nextConfigured;
+
+    // Pick a sensible active agent if the current one isn't installed.
+    if (!nativeReady.some((a) => a.id === settings.activeAgent) && nativeReady.length > 0) {
+      settings.activeAgent = nativeReady[0].id;
+    }
+
+    if (autoSave || Object.keys(settings.configuredAgents || {}).length > 0) {
+      await chrome.storage.sync.set({
+        configuredAgents: settings.configuredAgents,
+        activeAgent: settings.activeAgent,
+      });
+    }
+
+    renderAgentList(bridgeData.agents || []);
+    renderBrowseHealth(bridgeData.browse, true);
+
+    setStatus(
+      ui.scanStatus,
+      `Found ${installedAgents.length} installed agent(s) on this machine. Auto-configuration saved.`,
+      "success",
+    );
+  } else {
+    // Fallback without bridge: probe local HTTP servers directly from the browser.
+    ui.bridgeNotice.hidden = false;
+    const [t3Up, ollamaData, relayUp] = await Promise.all([
+      probeReachable(t3Url, 1500),
+      fetchJson(`${ollamaUrl}/api/tags`, 1500),
+      probeReachable("http://127.0.0.1:19988/status", 1200),
+    ]);
+
+    const ollamaModels = Array.isArray(ollamaData?.models)
+      ? ollamaData.models.map((m) => m.name).filter(Boolean)
+      : [];
+
+    const fallbackAgents = AGENT_CATALOG.map((a) => {
+      if (a.id === "t3") {
+        return {
+          ...a,
+          installed: t3Up,
+          running: t3Up,
+          statusNote: t3Up ? `Running at ${t3Url}` : "Not reachable (start with `t3`)",
+          browseConfigured: false,
+        };
+      }
+      if (a.id === "ollama") {
+        const up = Boolean(ollamaData);
+        return {
+          ...a,
+          installed: up,
+          running: up,
+          models: ollamaModels,
+          statusNote: up ? `Running (${ollamaModels.length} model(s))` : "Not reachable",
+          browseConfigured: false,
+        };
+      }
+      return {
+        ...a,
+        installed: false,
+        running: false,
+        statusNote: "Start local bridge (`npm run bridge`) to auto-detect CLI",
+        browseConfigured: false,
+      };
+    });
+
+    renderAgentList(fallbackAgents);
+    renderBrowseHealth(
+      {
+        installed: null,
+        relayRunning: relayUp,
+        extensionConnected: null,
+        configuredAgents: [],
+      },
+      false,
+    );
+
+    setStatus(
+      ui.scanStatus,
+      "Bridge offline — probed local HTTP services only. Run `npm run bridge` for full auto-discovery.",
+      "info",
+    );
+  }
+
+  ui.scanBtn.disabled = false;
+}
+
+function renderAgentList(agents) {
+  ui.agentList.innerHTML = "";
+
+  for (const agent of agents) {
+    const saved = settings.configuredAgents?.[agent.id] || {};
+    const isDefault = settings.activeAgent === agent.id;
+
+    const row = document.createElement("div");
+    row.className = `agent-row${agent.installed ? "" : " is-missing"}`;
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = saved.enabled !== undefined ? Boolean(saved.enabled) : Boolean(agent.installed);
+    checkbox.disabled = !agent.supportsNativeChat;
+    checkbox.title = agent.supportsNativeChat
+      ? `Show ${agent.name} in Native Chat selector`
+      : `${agent.name} uses Embedded Web UI or external MCP`;
+    checkbox.addEventListener("change", async () => {
+      settings.configuredAgents = {
+        ...(settings.configuredAgents || {}),
+        [agent.id]: { ...saved, enabled: checkbox.checked },
+      };
+      await chrome.storage.sync.set({ configuredAgents: settings.configuredAgents });
+    });
+
+    const info = document.createElement("div");
+    info.className = "agent-info";
+
+    const titleLine = document.createElement("div");
+    titleLine.className = "agent-title-line";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "agent-name";
+    nameEl.textContent = agent.name;
+    titleLine.appendChild(nameEl);
+
+    // Install / running badge
+    const stateBadge = document.createElement("span");
+    if (agent.running) {
+      stateBadge.className = "badge badge-ok";
+      stateBadge.textContent = "Running";
+    } else if (agent.installed) {
+      stateBadge.className = "badge badge-ok";
+      stateBadge.textContent = "Installed";
+    } else {
+      stateBadge.className = "badge";
+      stateBadge.textContent = "Not detected";
+    }
+    titleLine.appendChild(stateBadge);
+
+    // Browse badge
+    const browseBadge = document.createElement("span");
+    if (agent.browseSupport === "context-only") {
+      browseBadge.className = "badge";
+      browseBadge.textContent = "Tab context";
+    } else if (agent.browseConfigured) {
+      browseBadge.className = "badge badge-ok";
+      browseBadge.textContent = agent.browseSupport === "builtin+mcp" ? "Browse (built-in/MCP)" : "Browse MCP ready";
+    } else if (agent.installed) {
+      browseBadge.className = "badge badge-warn";
+      browseBadge.textContent = "Browse not linked";
+    }
+    if (browseBadge.textContent) titleLine.appendChild(browseBadge);
+
+    if (isDefault && agent.supportsNativeChat) {
+      const defBadge = document.createElement("span");
+      defBadge.className = "badge badge-accent";
+      defBadge.textContent = "Default";
+      titleLine.appendChild(defBadge);
+    }
+
+    const descEl = document.createElement("span");
+    descEl.className = "agent-desc";
+    descEl.textContent = agent.statusNote || agent.description || "";
+
+    info.appendChild(titleLine);
+    info.appendChild(descEl);
+
+    const controls = document.createElement("div");
+    controls.className = "agent-controls";
+
+    if (agent.supportsNativeChat) {
+      const modelInput = document.createElement("input");
+      modelInput.type = "text";
+      modelInput.className = "input input-mono agent-model-input";
+      modelInput.placeholder = agent.models?.[0] ? `e.g. ${agent.models[0]}` : "Default model";
+      modelInput.value = saved.model || "";
+      modelInput.addEventListener("change", async () => {
+        settings.configuredAgents = {
+          ...(settings.configuredAgents || {}),
+          [agent.id]: {
+            ...(settings.configuredAgents?.[agent.id] || {}),
+            enabled: checkbox.checked,
+            model: modelInput.value.trim(),
+          },
+        };
+        await chrome.storage.sync.set({ configuredAgents: settings.configuredAgents });
+      });
+      controls.appendChild(modelInput);
+
+      if (agent.installed && !isDefault) {
+        const useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "btn btn-tonal btn-sm";
+        useBtn.textContent = "Use";
+        useBtn.addEventListener("click", async () => {
+          settings.activeAgent = agent.id;
+          settings.mode = "native";
+          await chrome.storage.sync.set({ activeAgent: agent.id, mode: "native" });
+          hydrateForm();
+          renderAgentList(agents);
+          setStatus(ui.scanStatus, `Default agent set to ${agent.name} (Native Chat).`);
+        });
+        controls.appendChild(useBtn);
+      }
+    } else if (agent.id === "t3") {
+      const embedBtn = document.createElement("button");
+      embedBtn.type = "button";
+      embedBtn.className = "btn btn-sm";
+      embedBtn.textContent = "Use Web UI";
+      embedBtn.addEventListener("click", () => setMode("embed"));
+      controls.appendChild(embedBtn);
+    }
+
+    row.appendChild(checkbox);
+    row.appendChild(info);
+    row.appendChild(controls);
+    ui.agentList.appendChild(row);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Browse health check & 1-click configure
+// ---------------------------------------------------------------------------
+
+function setTile(badgeEl, detailEl, kind, badgeText, detailText) {
+  badgeEl.className = `badge${kind ? ` badge-${kind}` : ""}`;
+  badgeEl.textContent = badgeText;
+  detailEl.textContent = detailText;
+}
+
+function renderBrowseHealth(browse, hasBridge) {
+  if (!hasBridge) {
+    setTile(ui.chkCliBadge, ui.chkCliDetail, "warn", "Needs bridge", "Run `npm run bridge` to check");
+    setTile(
+      ui.chkRelayBadge,
+      ui.chkRelayDetail,
+      browse?.relayRunning ? "ok" : "warn",
+      browse?.relayRunning ? "Running" : "Not detected",
+      "http://127.0.0.1:19988",
+    );
+    setTile(ui.chkExtBadge, ui.chkExtDetail, "warn", "Unknown", "Start bridge to inspect pairing");
+    setTile(ui.chkAgentsBadge, ui.chkAgentsDetail, "warn", "Unknown", "Start bridge to inspect MCP configs");
+    ui.configureBrowseBtn.hidden = true;
+    ui.browseGuide.open = true;
+    return;
+  }
+
+  const cliOk = Boolean(browse?.installed);
+  const relayOk = Boolean(browse?.relayRunning);
+  const extOk = Boolean(browse?.extensionConnected);
+  const configured = browse?.configuredAgents || [];
+
+  setTile(
+    ui.chkCliBadge,
+    ui.chkCliDetail,
+    cliOk ? "ok" : "err",
+    cliOk ? `v${browse.version || "ok"}` : "Not installed",
+    cliOk ? browse.executable || "Installed" : "Run Step 1 below to install",
+  );
+
+  setTile(
+    ui.chkRelayBadge,
+    ui.chkRelayDetail,
+    relayOk ? "ok" : "warn",
+    relayOk ? "Running" : "Stopped",
+    browse?.relayEndpoint || "http://127.0.0.1:19988",
+  );
+
+  const browserNames = (browse?.browsers || []).map((b) => b.name).filter(Boolean).join(", ");
+  setTile(
+    ui.chkExtBadge,
+    ui.chkExtDetail,
+    extOk ? "ok" : "warn",
+    extOk ? "Connected" : "Not paired",
+    extOk ? browserNames || "Browser connected" : "Run `browse install` to pair",
+  );
+
+  setTile(
+    ui.chkAgentsBadge,
+    ui.chkAgentsDetail,
+    configured.length > 0 ? "ok" : "warn",
+    `${configured.length} linked`,
+    configured.length > 0
+      ? configured
+          .slice(0, 4)
+          .map((a) => a.name)
+          .join(", ") + (configured.length > 4 ? ` +${configured.length - 4}` : "")
+      : "No agents configured yet",
+  );
+
+  ui.configureBrowseBtn.hidden = !cliOk;
+  // Auto-collapse the guide when everything is healthy; keep open when anything needs attention.
+  ui.browseGuide.open = !(cliOk && relayOk && extOk && configured.length > 0);
+}
+
+async function onConfigureBrowse() {
+  ui.configureBrowseBtn.disabled = true;
+  setStatus(ui.browseActionStatus, "Running `browse install -y` for all detected agents…", "info");
+
+  const bridgeUrl = (ui.bridgeUrl.value.trim() || settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  try {
+    const res = await fetch(`${bridgeUrl}/api/browse/configure`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      setStatus(ui.browseActionStatus, "Browse MCP configured for detected agents!", "success");
+      await scanAndAutoConfigure({ autoSave: true });
+    } else {
+      setStatus(ui.browseActionStatus, data.error || data.stderr || "Configuration failed.", "error");
+    }
+  } catch (error) {
+    setStatus(ui.browseActionStatus, `Could not reach bridge: ${error.message}`, "error");
+  } finally {
+    ui.configureBrowseBtn.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// General settings form
 // ---------------------------------------------------------------------------
 
 function renderPreview() {
   ui.previewTag.textContent = `${formatTag(ui.tagTemplate.value || DEFAULTS.tagTemplate, PREVIEW_TAB)}\n`;
 }
 
-function setStatus(message, kind = "success") {
-  ui.status.textContent = message;
-  ui.status.classList.toggle("is-error", kind === "error");
-  ui.status.classList.toggle("is-info", kind === "info");
-}
-
-// ---------------------------------------------------------------------------
-// Actions
-// ---------------------------------------------------------------------------
-
 async function onSave(event) {
   event.preventDefault();
 
+  let bridgeUrl;
   let t3Url;
+  let ollamaUrl;
   try {
+    bridgeUrl = normalizeT3Url(ui.bridgeUrl.value);
     t3Url = normalizeT3Url(ui.t3Url.value);
+    ollamaUrl = normalizeT3Url(ui.ollamaUrl.value);
   } catch (error) {
-    setStatus(error.message, "error");
-    ui.t3Url.focus();
+    setStatus(ui.status, error.message, "error");
     return;
   }
 
   const tagTemplate = ui.tagTemplate.value.trim();
   if (!tagTemplate) {
-    setStatus("Tag format cannot be empty.", "error");
+    setStatus(ui.status, "Tag format cannot be empty.", "error");
     ui.tagTemplate.focus();
     return;
   }
@@ -85,11 +521,12 @@ async function onSave(event) {
   const autoSync = ui.autoSync.checked;
 
   try {
-    await chrome.storage.sync.set({ t3Url, tagTemplate, autoSync });
-    ui.t3Url.value = t3Url;
-    setStatus("Settings saved.");
+    settings = { ...settings, bridgeUrl, t3Url, ollamaUrl, tagTemplate, autoSync };
+    await chrome.storage.sync.set({ bridgeUrl, t3Url, ollamaUrl, tagTemplate, autoSync });
+    hydrateForm();
+    setStatus(ui.status, "Settings saved.");
   } catch (error) {
-    setStatus(`Save failed: ${error.message || error}`, "error");
+    setStatus(ui.status, `Save failed: ${error.message || error}`, "error");
   }
 }
 
@@ -98,31 +535,74 @@ async function onTestConnection() {
   try {
     url = normalizeT3Url(ui.t3Url.value);
   } catch (error) {
-    setStatus(error.message, "error");
+    setStatus(ui.status, error.message, "error");
     return;
   }
 
   ui.testConnection.disabled = true;
-  setStatus("Checking...", "info");
+  setStatus(ui.status, "Checking…", "info");
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3000);
-
-  try {
-    await fetch(url, { cache: "no-store", signal: controller.signal });
-    setStatus(`Server reachable at ${url}.`);
-  } catch {
-    setStatus(`No response from ${url}. Is T3 Code running?`, "error");
-  } finally {
-    clearTimeout(timeout);
-    ui.testConnection.disabled = false;
-  }
+  const ok = await probeReachable(url, 3000);
+  setStatus(
+    ui.status,
+    ok ? `Web UI reachable at ${url}.` : `No response from ${url}. Is T3 Code running?`,
+    ok ? "success" : "error",
+  );
+  ui.testConnection.disabled = false;
 }
 
 function onResetDefaults() {
-  ui.t3Url.value = DEFAULTS.t3Url;
-  ui.tagTemplate.value = DEFAULTS.tagTemplate;
-  ui.autoSync.checked = DEFAULTS.autoSync;
-  renderPreview();
-  setStatus("Defaults restored in the form. Click Save to apply.", "info");
+  settings = { ...DEFAULTS };
+  hydrateForm();
+  setStatus(ui.status, "Defaults restored in the form. Click Save settings to apply.", "info");
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function setStatus(el, message, kind = "success") {
+  el.textContent = message;
+  el.classList.toggle("is-error", kind === "error");
+  el.classList.toggle("is-info", kind === "info");
+}
+
+async function copyText(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+    const prev = btn.textContent;
+    btn.textContent = "Copied!";
+    setTimeout(() => {
+      btn.textContent = prev;
+    }, 1400);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function fetchJson(url, timeoutMs = 2000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeReachable(url, timeoutMs = 1500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    await fetch(url, { cache: "no-store", signal: controller.signal });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }

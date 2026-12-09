@@ -9,86 +9,211 @@
     <link rel="stylesheet" href="options.css" />
   </head>
   <body>
+    <header class="top-bar">
+      <div class="top-bar-inner">
+        <div class="top-brand">
+          <img src="icons/icon48.png" width="26" height="26" alt="" class="page-logo" />
+          <span class="top-brand-name">Browse Plus Agent</span>
+          <span class="top-brand-tag">Settings &amp; Discovery</span>
+        </div>
+        <div class="top-actions">
+          <div class="theme-switch" role="group" aria-label="Color theme">
+            <button type="button" class="theme-pill" id="themeLight" data-theme="light">Light</button>
+            <button type="button" class="theme-pill" id="themeDark" data-theme="dark">Dark</button>
+          </div>
+          <button type="button" class="btn btn-primary" id="scanBtn">Scan &amp; Auto-Configure</button>
+        </div>
+      </div>
+    </header>
+
     <main class="page">
-      <header class="page-header">
-        <img src="icons/icon48.png" width="36" height="36" alt="" class="page-logo" />
-        <div>
-          <h1>Browse Plus Agent</h1>
-          <p class="subtitle">Send the active browser tab as context to T3 Code.</p>
-        </div>
-      </header>
+      <section class="page-hero">
+        <h1>Configure agents and browser control</h1>
+        <p class="subtitle">Connect local AI backends to your side panel and keep Browse MCP ready across every agent.</p>
+      </section>
 
-      <form id="settingsForm" class="card" novalidate>
-        <div class="field">
-          <label for="t3Url">T3 Code server URL</label>
-          <input
-            class="input input-mono"
-            type="url"
-            id="t3Url"
-            name="t3Url"
-            placeholder="http://127.0.0.1:3773"
-            spellcheck="false"
-            autocomplete="off"
-            required
-          />
-          <p class="hint">
-            Examples: <code>http://127.0.0.1:3773</code>, <code>http://100.x.y.z:3773</code> (Tailscale),
-            <code>https://app.t3.codes</code>.
-          </p>
-        </div>
+      <!-- ==================== TOP 2-COLUMN ROW: MODE + BROWSE HEALTH ==================== -->
+      <div class="top-grid">
+        <section class="card">
+          <div class="section-head">
+            <div>
+              <h2>Side Panel Mode</h2>
+              <p class="hint">Switch anytime here or from the side panel toggle.</p>
+            </div>
+          </div>
 
-        <div class="field">
-          <label for="tagTemplate">Injected tag format</label>
-          <input
-            class="input input-mono"
-            type="text"
-            id="tagTemplate"
-            name="tagTemplate"
-            spellcheck="false"
-            autocomplete="off"
-            required
-          />
-          <p class="hint">
-            Available placeholders: <code>{title}</code> and <code>{url}</code>. The tag is always
-            placed at the top of the prompt on its own line.
-          </p>
-          <div class="preview" aria-live="polite">
-            <span class="preview-label">Preview</span>
-            <code id="previewTag"></code>
+          <div class="mode-grid">
+            <label class="mode-card" id="cardModeNative">
+              <input type="radio" name="mode" value="native" id="radioNative" />
+              <div class="mode-card-body">
+                <strong>Native Multi-Agent Chat</strong>
+                <span>Built-in chat with active Browse actions (fill forms, complete flows, checkout) for OpenCode, Hermes, Pi, OMP, Claude, Codex, Gemini, and Ollama.</span>
+              </div>
+            </label>
+
+            <label class="mode-card" id="cardModeEmbed">
+              <input type="radio" name="mode" value="embed" id="radioEmbed" />
+              <div class="mode-card-body">
+                <strong>Embedded Web UI (T3 Code)</strong>
+                <span>Loads T3 Code (or another web UI) full-screen in the side panel with automatic tab context sync.</span>
+              </div>
+            </label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-head">
+            <div>
+              <h2>Browse Health Check</h2>
+              <p class="hint">Live status of the CLI, relay, browser pairing, and MCP configs.</p>
+            </div>
+            <button type="button" class="btn btn-tonal btn-sm" id="configureBrowseBtn" hidden>Auto-Link Agents</button>
+          </div>
+
+          <div class="browse-grid" id="browseGrid">
+            <div class="check-tile">
+              <span class="badge" id="chkCliBadge">Checking…</span>
+              <strong>Browse CLI</strong>
+              <span class="hint" id="chkCliDetail">Waiting for scan</span>
+            </div>
+            <div class="check-tile">
+              <span class="badge" id="chkRelayBadge">Checking…</span>
+              <strong>Local Relay</strong>
+              <span class="hint" id="chkRelayDetail">127.0.0.1:19988</span>
+            </div>
+            <div class="check-tile">
+              <span class="badge" id="chkExtBadge">Checking…</span>
+              <strong>Browser Paired</strong>
+              <span class="hint" id="chkExtDetail">Waiting for scan</span>
+            </div>
+            <div class="check-tile">
+              <span class="badge" id="chkAgentsBadge">Checking…</span>
+              <strong>Agents Linked</strong>
+              <span class="hint" id="chkAgentsDetail">MCP configs</span>
+            </div>
+          </div>
+
+          <p class="status" id="browseActionStatus" role="status" aria-live="polite"></p>
+
+          <details class="setup-guide" id="browseGuide" open>
+            <summary>How to install &amp; configure Browse (3 steps)</summary>
+            <ol class="steps-list">
+              <li>
+                <strong>Install Browse CLI</strong>:
+                <div class="cmd-row">
+                  <code>npm install -g opencode-browse</code>
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="npm install -g opencode-browse">Copy</button>
+                </div>
+              </li>
+              <li>
+                <strong>Pair browser &amp; link all installed agents</strong>:
+                <div class="cmd-row">
+                  <code>browse install -y</code>
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="browse install -y">Copy</button>
+                </div>
+              </li>
+              <li>
+                <strong>Manual MCP entry (T3 Code, Orca, OMP, custom clients)</strong>:
+                <div class="cmd-row cmd-row-block">
+                  <pre id="mcpSnippet">{
+  "mcpServers": {
+    "browse": {
+      "command": "browse",
+      "args": ["mcp"]
+    }
+  }
+}</pre>
+                  <button type="button" class="btn btn-tonal btn-sm" id="copyMcpSnippet">Copy JSON</button>
+                </div>
+              </li>
+            </ol>
+          </details>
+        </section>
+      </div>
+
+      <!-- ==================== AGENTS ON THIS MACHINE (3-COL GRID) ==================== -->
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>Agents on This Machine</h2>
+            <p class="hint">Enable agents in the Side Panel selector, override models, or pick your default backend.</p>
           </div>
         </div>
 
-        <div class="field">
-          <label class="checkbox-row" for="autoSync">
-            <input type="checkbox" id="autoSync" name="autoSync" />
-            <span>
-              <span class="checkbox-title">Enable auto-sync by default</span>
-              <span class="hint">You can pause it anytime from the side panel toolbar.</span>
-            </span>
-          </label>
+        <div class="callout" id="bridgeNotice" hidden>
+          <div class="callout-body">
+            <strong>Start the local bridge to auto-detect CLI agents</strong>
+            <p>Run this once in your terminal to enable full machine scanning and native CLI streaming:</p>
+            <div class="cmd-row">
+              <code>cd /home/alberto/.t3/projects/browse-plus-agent &amp;&amp; npm run bridge</code>
+              <button type="button" class="btn btn-tonal btn-sm" data-copy="cd /home/alberto/.t3/projects/browse-plus-agent && npm run bridge">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <p class="status is-info" id="scanStatus" role="status" aria-live="polite"></p>
+        <div class="agent-list" id="agentList"></div>
+      </section>
+
+      <!-- ==================== ENDPOINTS & TAB CONTEXT ==================== -->
+      <form id="settingsForm" class="card" novalidate>
+        <div class="section-head">
+          <div>
+            <h2>Endpoints &amp; Tab Context</h2>
+            <p class="hint">Local URLs and how the active browser tab tag is formatted.</p>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="bridgeUrl">Local Bridge URL</label>
+            <input class="input input-mono" type="url" id="bridgeUrl" name="bridgeUrl" placeholder="http://127.0.0.1:4773" spellcheck="false" autocomplete="off" required />
+            <p class="hint">Started with <code>npm run bridge</code>.</p>
+          </div>
+
+          <div class="field">
+            <label for="t3Url">Embedded Web UI URL</label>
+            <input class="input input-mono" type="url" id="t3Url" name="t3Url" placeholder="http://127.0.0.1:3773" spellcheck="false" autocomplete="off" required />
+            <p class="hint">e.g. T3 Code (<code>:3773</code>), Hermes (<code>:9119</code>), or <code>https://app.t3.codes</code>.</p>
+          </div>
+
+          <div class="field">
+            <label for="ollamaUrl">Direct Ollama URL</label>
+            <input class="input input-mono" type="url" id="ollamaUrl" name="ollamaUrl" placeholder="http://127.0.0.1:11434" spellcheck="false" autocomplete="off" required />
+            <p class="hint">Works directly even without the bridge.</p>
+          </div>
+
+          <div class="field">
+            <label for="tagTemplate">Active tab context tag format</label>
+            <input class="input input-mono" type="text" id="tagTemplate" name="tagTemplate" spellcheck="false" autocomplete="off" required />
+            <div class="preview" aria-live="polite">
+              <span class="preview-label">Preview</span>
+              <code id="previewTag"></code>
+            </div>
+          </div>
+
+          <div class="field field-full">
+            <label class="checkbox-row" for="autoSync">
+              <input type="checkbox" id="autoSync" name="autoSync" />
+              <span>
+                <span class="checkbox-title">Auto-attach active browser tab by default</span>
+                <span class="hint">You can detach or re-attach anytime from the tab pill in the Side Panel composer.</span>
+              </span>
+            </label>
+          </div>
         </div>
 
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">Save settings</button>
-          <button type="button" class="btn" id="testConnection">Test connection</button>
+          <button type="button" class="btn btn-tonal" id="testConnection">Test Web UI</button>
           <button type="button" class="btn btn-ghost" id="resetDefaults">Reset defaults</button>
         </div>
 
         <p class="status" id="status" role="status" aria-live="polite"></p>
       </form>
 
-      <section class="card tips">
-        <h2>How it works</h2>
-        <ol>
-          <li>The side panel loads T3 Code in an iframe connected to the configured server.</li>
-          <li>Whenever you switch tabs (or the URL changes), the service worker publishes <code>title</code> and <code>url</code>.</li>
-          <li>The content script updates the <code>[Active Tab: ...]</code> tag at the top of the prompt without touching text you already typed.</li>
-          <li>OpenCode reads the tag and uses <code>opencode-browse</code> on that URL. Install the skill from <code>opencode/SKILL.md</code>.</li>
-        </ol>
-      </section>
-
       <footer class="page-footer">
-        <span>Manifest V3 · zero dependencies · no data sent to third parties</span>
+        <span>Manifest V3 · zero dependencies · runs locally on 127.0.0.1</span>
       </footer>
     </main>
 

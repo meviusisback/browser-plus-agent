@@ -13,6 +13,7 @@
     "url": "https://github.com/meviusisback/browser-plus-agent/issues"
   },
   "scripts": {
+    "bridge": "node bridge/server.mjs",
     "icons": "node scripts/make-icons.mjs",
     "check": "node scripts/check.mjs",
     "package": "node scripts/package.mjs",

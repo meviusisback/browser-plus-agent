@@ -1,32 +1,89 @@
-/* Shared design tokens and primitives for the extension pages. */
+/* Shared design tokens and calm application-first primitives. */
 
 :root {
+  color-scheme: light;
+
+  /* Surface */
+  --canvas: #fbfbfb;
+  --surface: #ffffff;
+  --surface-subtle: #f3f3f3;
+  --surface-tonal: #ebebeb;
+  --toggle-track: #eef1f1;
+  --disabled: #929292;
+
+  /* Text (teal-navy ink, never pure black) */
+  --ink: #0b2833;
+  --ink-muted: #475d65;
+  --ink-subtle: #839297;
+  --ink-deep: #15171b;
+
+  /* Brand & Accent */
+  --primary: #252525;
+  --on-primary: #fbfbfb;
+  --accent: #016a71;
+  --accent-bright: #32b8c6;
+  --accent-tint: #dbeaea;
+  --accent-glow: radial-gradient(circle at 100% 0%, rgba(61, 149, 149, 0.1), transparent 72%);
+
+  /* Semantic */
+  --hairline: #d7dbdd;
+  --hairline-soft: #eaeced;
+  --positive: #016b1d;
+  --positive-tint: #e4f3e8;
+  --negative: #a23544;
+  --negative-tint: #f8eaec;
+
+  /* Elevation */
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-2: 0 0 0 1px rgba(11, 40, 51, 0.08), 0 6px 18px rgba(0, 0, 0, 0.06);
+  --shadow-3: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
+
+  /* Radii */
+  --rounded-sm: 6px;
+  --rounded-md: 8px;
+  --rounded-lg: 12px;
+  --rounded-xl: 16px;
+  --rounded-composer: 20px;
+  --rounded-full: 9999px;
+
+  /* Typography */
+  --font: "Inter", "Hanken Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --serif: "Newsreader", Georgia, "Times New Roman", serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+html[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #0b0b10;
-  --surface: #121218;
-  --surface-2: #18181f;
-  --surface-3: #202029;
-  --border: #26262f;
-  --border-strong: #34343f;
+  --canvas: #15171b;
+  --surface: #1d2025;
+  --surface-subtle: #24282e;
+  --surface-tonal: #2b3038;
+  --toggle-track: #22262c;
+  --disabled: #5c646c;
 
-  --text: #ececf1;
-  --muted: #9a9aa8;
-  --faint: #6b6b78;
+  --ink: #edf2f4;
+  --ink-muted: #9fb0b7;
+  --ink-subtle: #6c7d84;
+  --ink-deep: #15171b;
 
-  --accent: #7c3aed;
-  --accent-strong: #8b5cf6;
-  --accent-soft: rgba(124, 58, 237, 0.16);
+  --primary: #edf2f4;
+  --on-primary: #15171b;
+  --accent: #32b8c6;
+  --accent-bright: #32b8c6;
+  --accent-tint: rgba(50, 184, 198, 0.16);
+  --accent-glow: radial-gradient(circle at 100% 0%, rgba(50, 184, 198, 0.14), transparent 72%);
 
-  --success: #34d399;
-  --danger: #f87171;
-  --warning: #fbbf24;
+  --hairline: #313740;
+  --hairline-soft: #272c33;
+  --positive: #34d399;
+  --positive-tint: rgba(52, 211, 153, 0.14);
+  --negative: #f87171;
+  --negative-tint: rgba(248, 113, 113, 0.14);
 
-  --radius: 10px;
-  --radius-sm: 7px;
-
-  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-2: 0 0 0 1px rgba(237, 242, 244, 0.08), 0 6px 18px rgba(0, 0, 0, 0.35);
+  --shadow-3: 0 10px 20px -3px rgba(0, 0, 0, 0.45);
 }
 
 * {
@@ -39,11 +96,12 @@ body {
 }
 
 body {
-  background: var(--bg);
-  color: var(--text);
+  background: var(--canvas);
+  color: var(--ink);
   font-family: var(--font);
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -56,7 +114,7 @@ textarea {
 }
 
 a {
-  color: var(--accent-strong);
+  color: var(--accent);
   text-decoration: none;
 }
 
@@ -66,7 +124,7 @@ a:hover {
 
 code {
   font-family: var(--mono);
-  font-size: 0.92em;
+  font-size: 12px;
 }
 
 /* --- Buttons ------------------------------------------------------------- */
@@ -78,66 +136,70 @@ code {
   gap: 6px;
   height: 32px;
   padding: 0 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--rounded-md);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: 13px;
   font-weight: 500;
+  line-height: 20px;
   white-space: nowrap;
   cursor: pointer;
-  transition:
-    background 120ms ease,
-    border-color 120ms ease,
-    transform 80ms ease;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
 .btn:hover {
-  background: var(--surface-3);
-  border-color: #454552;
-}
-
-.btn:active {
-  transform: translateY(1px);
+  background: var(--surface-subtle);
 }
 
 .btn:focus-visible,
 .icon-btn:focus-visible {
-  outline: 2px solid var(--accent-strong);
+  outline: 2px solid var(--accent-bright);
   outline-offset: 2px;
 }
 
 .btn-primary {
-  background: var(--accent);
-  border-color: transparent;
-  color: #fff;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
 }
 
 .btn-primary:hover {
-  background: var(--accent-strong);
+  opacity: 0.9;
+}
+
+.btn-tonal {
+  background: var(--surface-tonal);
   border-color: transparent;
+  color: var(--ink);
+}
+
+.btn-tonal:hover {
+  background: var(--hairline-soft);
 }
 
 .btn-ghost {
   background: transparent;
   border-color: transparent;
-  color: var(--muted);
+  color: var(--ink-muted);
 }
 
 .btn-ghost:hover {
-  background: var(--surface-2);
-  border-color: var(--border);
-  color: var(--text);
+  background: var(--surface-subtle);
+  color: var(--ink);
 }
 
 .btn-sm {
   height: 28px;
   padding: 0 10px;
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 .btn:disabled {
-  opacity: 0.5;
+  background: var(--disabled);
+  border-color: transparent;
+  color: var(--on-primary);
+  opacity: 0.65;
   cursor: not-allowed;
 }
 
@@ -145,22 +207,20 @@ code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: var(--rounded-md);
   background: transparent;
-  color: var(--muted);
+  color: var(--ink-muted);
   cursor: pointer;
-  transition:
-    background 120ms ease,
-    color 120ms ease;
+  transition: background 120ms ease, color 120ms ease;
 }
 
 .icon-btn:hover {
-  background: var(--surface-2);
-  color: var(--text);
+  background: var(--surface-subtle);
+  color: var(--ink);
 }
 
 .icon-btn svg {
@@ -191,9 +251,9 @@ code {
 .switch-track {
   position: relative;
   width: 30px;
-  height: 16px;
-  border-radius: 999px;
-  background: #33333d;
+  height: 18px;
+  border-radius: var(--rounded-full);
+  background: var(--hairline);
   transition: background 150ms ease;
 }
 
@@ -201,29 +261,26 @@ code {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
-  background: #fff;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
   transition: transform 150ms ease;
 }
 
 .switch input:checked + .switch-track {
-  background: var(--accent);
+  background: var(--primary);
 }
 
 .switch input:checked + .switch-track .switch-thumb {
-  transform: translateX(14px);
-}
-
-.switch input:focus-visible + .switch-track {
-  outline: 2px solid var(--accent-strong);
-  outline-offset: 2px;
+  transform: translateX(12px);
 }
 
 .switch-label {
-  font-size: 11.5px;
-  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
 }
 
 /* --- Form fields --------------------------------------------------------- */
@@ -235,37 +292,38 @@ code {
 }
 
 .field label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
 }
 
 .field .hint {
-  font-size: 11.5px;
-  color: var(--muted);
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-muted);
 }
 
 .input {
   width: 100%;
-  height: 34px;
-  padding: 0 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--rounded-md);
   background: var(--surface);
-  color: var(--text);
+  color: var(--ink);
+  font-size: 14px;
   outline: none;
-  transition:
-    border-color 120ms ease,
-    box-shadow 120ms ease;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
 .input:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  border-color: var(--ink-muted);
+  box-shadow: 0 0 0 2px rgba(11, 40, 51, 0.06);
 }
 
 .input::placeholder {
-  color: var(--faint);
+  color: var(--ink-subtle);
 }
 
 .input-mono {
