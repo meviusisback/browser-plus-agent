@@ -205,11 +205,11 @@ function isInjectable(tab) {
  * @param {boolean} force  ignore the autoSync setting (manual button)
  */
 async function publishActiveTab(reason, force = false) {
-  if (!force && !settings.autoSync) return { ok: false, error: "Auto-sync è disattivato." };
+  if (!force && !settings.autoSync) return { ok: false, error: "Auto-sync is paused." };
 
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!isInjectable(tab)) {
-    return { ok: false, error: "La scheda attiva non è utilizzabile come contesto." };
+    return { ok: false, error: "The active tab cannot be used as context." };
   }
 
   const payload = {

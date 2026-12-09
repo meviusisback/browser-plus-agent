@@ -31,7 +31,7 @@ async function init() {
   try {
     settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
   } catch (error) {
-    setStatus("Impossibile leggere le impostazioni salvate.", "error");
+    setStatus("Could not read saved settings.", "error");
   }
 
   ui.t3Url.value = settings.t3Url;
@@ -77,7 +77,7 @@ async function onSave(event) {
 
   const tagTemplate = ui.tagTemplate.value.trim();
   if (!tagTemplate) {
-    setStatus("Il formato del tag non può essere vuoto.", "error");
+    setStatus("Tag format cannot be empty.", "error");
     ui.tagTemplate.focus();
     return;
   }
@@ -87,9 +87,9 @@ async function onSave(event) {
   try {
     await chrome.storage.sync.set({ t3Url, tagTemplate, autoSync });
     ui.t3Url.value = t3Url;
-    setStatus("Impostazioni salvate.");
+    setStatus("Settings saved.");
   } catch (error) {
-    setStatus(`Salvataggio non riuscito: ${error.message || error}`, "error");
+    setStatus(`Save failed: ${error.message || error}`, "error");
   }
 }
 
@@ -103,16 +103,16 @@ async function onTestConnection() {
   }
 
   ui.testConnection.disabled = true;
-  setStatus("Verifica in corso...", "info");
+  setStatus("Checking...", "info");
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3000);
 
   try {
     await fetch(url, { cache: "no-store", signal: controller.signal });
-    setStatus(`Server raggiungibile su ${url}.`);
+    setStatus(`Server reachable at ${url}.`);
   } catch {
-    setStatus(`Nessuna risposta da ${url}. T3 Code è avviato?`, "error");
+    setStatus(`No response from ${url}. Is T3 Code running?`, "error");
   } finally {
     clearTimeout(timeout);
     ui.testConnection.disabled = false;
@@ -124,5 +124,5 @@ function onResetDefaults() {
   ui.tagTemplate.value = DEFAULTS.tagTemplate;
   ui.autoSync.checked = DEFAULTS.autoSync;
   renderPreview();
-  setStatus("Valori predefiniti ripristinati nel form. Premi Salva per applicarli.", "info");
+  setStatus("Defaults restored in the form. Click Save to apply.", "info");
 }

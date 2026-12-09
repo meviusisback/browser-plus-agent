@@ -66,7 +66,7 @@ function bindEvents() {
     const autoSync = ui.autoSync.checked;
     state.settings.autoSync = autoSync;
     await chrome.storage.sync.set({ autoSync });
-    toast(autoSync ? "Auto-sync attivo." : "Auto-sync in pausa.");
+    toast(autoSync ? "Auto-sync enabled." : "Auto-sync paused.");
   });
 
   ui.insertNow.addEventListener("click", publishManualTab);
@@ -116,9 +116,9 @@ function onRuntimeMessage(message) {
 
   if (message?.type === "CONTENT_INJECT_STATUS") {
     if (!message.ok) {
-      toast("Prompt non trovato in T3 Code: apri una chat e riprova.", true);
+      toast("Prompt not found in T3 Code: open a chat and try again.", true);
     } else if (message.reason === "manual") {
-      toast("Scheda attiva inserita nel prompt.");
+      toast("Active tab inserted into prompt.");
     }
     return;
   }
@@ -183,7 +183,7 @@ function setOnline(online, { loadFrame = false } = {}) {
   ui.offline.hidden = online;
   ui.frame.hidden = !online;
   ui.syncDot.classList.toggle("is-offline", !online);
-  ui.syncDot.title = online ? "T3 Code connesso" : "T3 Code offline";
+  ui.syncDot.title = online ? "T3 Code connected" : "T3 Code offline";
 
   if (online && loadFrame) {
     const url = state.settings.t3Url;
@@ -207,12 +207,12 @@ async function publishManualTab() {
     });
 
     if (response?.ok) {
-      toast("Scheda attiva inviata al prompt.");
+      toast("Active tab sent to prompt.");
     } else {
-      toast(response?.error || "Nessuna scheda valida da inserire.", true);
+      toast(response?.error || "No valid tab to insert.", true);
     }
   } catch (error) {
-    toast("Service worker non raggiungibile. Riapri il pannello.", true);
+    toast("Service worker unreachable. Reopen the side panel.", true);
   } finally {
     ui.insertNow.disabled = false;
   }

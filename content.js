@@ -106,19 +106,44 @@
   }
 
   /**
-   * Best-effort: click T3 Code's "New thread" button once when the side panel
-   * iframe finishes mounting, so the panel starts on a fresh thread.
+   * Check whether a DOM element is actually rendered and visible on screen.
+   */
+  function isElementVisible(element) {
+    if (!element || !element.isConnected) return false;
+    const rect = element.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return false;
+    const style = getComputedStyle(element);
+    return (
+      style.visibility !== "hidden" &&
+      style.display !== "none" &&
+      Number(style.opacity) !== 0
+    );
+  }
+
+  /**
+   * When T3 Code opens inside the side panel iframe on the "What should we build?"
+   * screen, click "or start without a project" once so the panel starts on a
+   * fresh projectless thread.
    */
   function maybeStartNewThread() {
-    const NEW_THREAD_RE = /\bnew\s+(thread|chat)\b/i;
-    const MAX_ATTEMPTS = 20;
-    let attempts = 0;
+    const WITHOUT_PROJECT_RE = /\bstart\s+without\s+a\s+project\b/i;
+    const TIMEOUT_MS = 12000;
+    let done = false;
+    let observer = null;
+    let stopTimer = 0;
+
+    const finish = () => {
+      done = true;
+      observer?.disconnect();
+      observer = null;
+      clearTimeout(stopTimer);
+    };
 
     const tryClick = () => {
-      attempts += 1;
+      if (done) return true;
       const candidates = document.querySelectorAll('button, [role="button"], a');
       for (const el of candidates) {
-        if (!isElementVisible(el)) continue;
+        if (el.disabled || !isElementVisible(el)) continue;
         const label = [
           el.getAttribute("aria-label"),
           el.getAttribute("title"),
@@ -127,8 +152,20 @@
           .filter(Boolean)
           .join(" ")
           .trim();
-        if (NEW_THREAD_RE.test(label)) {
+        if (WITHOUT_PROJECT_RE.test(label)) {
+          finish();
           el.click();
+          // Re-inject the active tab once the projectless composer settles.
+          setTimeout(async () => {
+            if (!state.settings.autoSync) return;
+            try {
+              const local = await chrome.storage.local.get(ACTIVE_TAB_KEY);
+              const tab = local[ACTIVE_TAB_KEY];
+              if (tab?.url) queueInjection(tab, "auto");
+            } catch {
+              /* ignore */
+            }
+          }, 300);
           return true;
         }
       }
@@ -136,11 +173,20 @@
     };
 
     if (tryClick()) return;
-    const timer = setInterval(() => {
-      if (tryClick() || attempts >= MAX_ATTEMPTS) {
-        clearInterval(timer);
-      }
-    }, 250);
+
+    if (document.documentElement) {
+      observer = new MutationObserver(() => {
+        tryClick();
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "hidden", "disabled"],
+      });
+    }
+
+    stopTimer = setTimeout(finish, TIMEOUT_MS);
   }
 
   function onStorageChanged(changes, area) {

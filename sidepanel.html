@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="it">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -14,10 +14,10 @@
       <div class="brand" title="Browse Plus Agent">
         <img src="icons/icon16.png" width="16" height="16" alt="" />
         <span class="brand-name">Browse Plus</span>
-        <span class="sync-dot" id="syncDot" title="Stato T3 Code"></span>
+        <span class="sync-dot" id="syncDot" title="T3 Code status"></span>
       </div>
 
-      <label class="switch" title="Sincronizza automaticamente la scheda attiva nel prompt">
+      <label class="switch" title="Automatically sync the active tab into the prompt">
         <input type="checkbox" id="autoSync" />
         <span class="switch-track"><span class="switch-thumb"></span></span>
         <span class="switch-label">Auto-sync</span>
@@ -25,15 +25,15 @@
 
       <div class="toolbar-actions">
         <button type="button" class="btn btn-primary btn-sm" id="insertNow">
-          Inserisci scheda ora
+          Insert tab now
         </button>
-        <button type="button" class="icon-btn" id="openOptions" title="Apri impostazioni" aria-label="Apri impostazioni">
+        <button type="button" class="icon-btn" id="openOptions" title="Open settings" aria-label="Open settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.94 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.94a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.56 1.03Z" />
           </svg>
         </button>
-        <button type="button" class="icon-btn" id="collapse" title="Nascondi barra" aria-label="Nascondi barra">
+        <button type="button" class="icon-btn" id="collapse" title="Hide toolbar" aria-label="Hide toolbar">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m18 15-6-6-6 6" />
           </svg>
@@ -41,7 +41,7 @@
       </div>
     </header>
 
-    <button type="button" class="expand-handle" id="expand" title="Mostra barra" aria-label="Mostra barra" hidden>
+    <button type="button" class="expand-handle" id="expand" title="Show toolbar" aria-label="Show toolbar" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="m6 9 6 6 6-6" />
       </svg>
@@ -67,16 +67,16 @@
               <path d="m9 14 6 3-6 3z" />
             </svg>
           </div>
-          <h1>T3 Code non è raggiungibile</h1>
-          <p>Il server locale sembra spento. Avvialo dal terminale:</p>
+          <h1>T3 Code is unreachable</h1>
+          <p>The local server appears to be stopped. Start it from your terminal:</p>
           <code class="offline-cmd">t3</code>
           <p class="offline-url" id="offlineUrl"></p>
           <div class="offline-actions">
-            <button type="button" class="btn btn-primary" id="retry">Riprova</button>
-            <button type="button" class="btn btn-ghost" id="offlineOptions">Apri impostazioni</button>
+            <button type="button" class="btn btn-primary" id="retry">Retry</button>
+            <button type="button" class="btn btn-ghost" id="offlineOptions">Open settings</button>
           </div>
           <p class="offline-hint">
-            Se T3 Code gira su un altro host, cambia l'URL nelle impostazioni.
+            If T3 Code is running on another host, update the URL in settings.
           </p>
         </div>
       </section>
