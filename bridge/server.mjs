@@ -250,6 +250,7 @@ async function discoverBrowse() {
       relayEndpoint: "http://127.0.0.1:19988",
       extensionConnected: false,
       browsers: [],
+      tabs: [],
       configuredAgents: [],
       nextStep: "Install browse CLI and pair the browser extension.",
     };
@@ -278,6 +279,14 @@ async function discoverBrowse() {
           name: b.name,
           connected: Boolean(b.connected),
           tabs: b.tabs ?? 0,
+        }))
+      : [],
+    tabs: Array.isArray(parsed?.tabs)
+      ? parsed.tabs.map((t) => ({
+          id: t.id ?? t.tabId ?? null,
+          url: t.url || "",
+          title: t.title || "",
+          lent: Boolean(t.lent),
         }))
       : [],
     configuredAgents,
@@ -394,7 +403,8 @@ function sendSse(res, event, data) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function buildAgentCommand(agentId, { message, sessionId, model }) {
+function buildAgentCommand(agentId, { message, sessionId, model, reasoning }) {
+  const effort = String(reasoning || "").trim().toLowerCase();
   switch (agentId) {
     case "opencode": {
       const bin = findBinary(["opencode"]);
@@ -403,7 +413,10 @@ function buildAgentCommand(agentId, { message, sessionId, model }) {
       if (sessionId && sessionId.startsWith("ses")) {
         args.push("--session", sessionId);
       }
-      if (model) args.push("--model", model);
+      if (model) {
+        const modelArg = effort && !model.includes("#") ? `${model}#${effort}` : model;
+        args.push("--model", modelArg);
+      }
       args.push(message);
       return { bin, args, mode: "opencode-json", sessionMode: "discovered" };
     }
@@ -413,6 +426,7 @@ function buildAgentCommand(agentId, { message, sessionId, model }) {
       const args = ["chat", "-q", message, "--oneshot", "-Q"];
       if (sessionId) args.push("--resume", sessionId);
       if (model) args.push("-m", model);
+      if (effort) args.push("--reasoning", effort === "max" ? "high" : effort);
       return { bin, args, mode: "text", sessionMode: "discovered" };
     }
     case "pi": {
@@ -421,6 +435,7 @@ function buildAgentCommand(agentId, { message, sessionId, model }) {
       const args = ["--print"];
       if (sessionId) args.push("--continue");
       if (model) args.push("--model", model);
+      if (effort) args.push("--thinking", effort);
       args.push(message);
       return { bin, args, mode: "text", sessionMode: "boolean" };
     }
@@ -430,6 +445,7 @@ function buildAgentCommand(agentId, { message, sessionId, model }) {
       const args = ["-p"];
       if (sessionId) args.push("-c");
       if (model) args.push(`--model=${model}`);
+      if (effort) args.push(`--thinking=${effort}`);
       args.push(message);
       return { bin, args, mode: "text", sessionMode: "boolean" };
     }
@@ -439,15 +455,19 @@ function buildAgentCommand(agentId, { message, sessionId, model }) {
       const args = ["-p", "--output-format", "stream-json", "--verbose"];
       if (sessionId) args.push("--resume", sessionId);
       if (model) args.push("--model", model);
+      if (effort) args.push("--effort", effort === "max" ? "high" : effort);
       args.push(message);
       return { bin, args, mode: "claude-stream-json", sessionMode: "discovered" };
     }
     case "codex": {
       const bin = findBinary(["codex"]);
       if (!bin) throw new Error("Codex CLI not found on this machine.");
+      const reasoningOpt = effort
+        ? ["-c", `model_reasoning_effort=${effort === "max" ? "high" : effort}`]
+        : [];
       const args = sessionId
-        ? ["exec", "resume", "--last", message]
-        : ["exec", "--skip-git-repo-check", ...(model ? ["-m", model] : []), message];
+        ? ["exec", "resume", "--last", ...reasoningOpt, message]
+        : ["exec", "--skip-git-repo-check", ...reasoningOpt, ...(model ? ["-m", model] : []), message];
       return { bin, args, mode: "text", sessionMode: "boolean" };
     }
     case "gemini": {
@@ -570,6 +590,7 @@ async function handleChat(req, res, body) {
       message,
       sessionId: body.sessionId || "",
       model: body.model || "",
+      reasoning: body.reasoning || "",
     });
   } catch (error) {
     sendSse(res, "error", { message: error.message });
@@ -773,6 +794,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/discover") {
       const data = await discoverAll();
       sendJson(req, res, 200, data);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/browse/status") {
+      const browse = await discoverBrowse();
+      sendJson(req, res, 200, { ok: true, browse });
       return;
     }
 

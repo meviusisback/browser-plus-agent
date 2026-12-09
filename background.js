@@ -243,6 +243,22 @@ function schedule(reason) {
 
 chrome.tabs.onActivated.addListener(() => schedule("tab-activated"));
 
+let agentRunUntil = 0;
+
+// When an agent opens a new background tab during an active prompt run,
+// bring focus straight to that newly created tab.
+chrome.tabs.onCreated.addListener((tab) => {
+  if (Date.now() > agentRunUntil) return;
+  const targetUrl = tab.pendingUrl || tab.url || "";
+  if (targetUrl && INTERNAL_URL.test(targetUrl)) return;
+  if (targetUrl && isT3Url(targetUrl, settings.t3Url)) return;
+
+  chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+  if (typeof tab.windowId === "number") {
+    chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  }
+});
+
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
   if (!tab.active) return;
   if (changeInfo.url || changeInfo.title || changeInfo.status === "complete") {
@@ -304,8 +320,118 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === "EXTRACT_TAB_CONTEXT") {
+    extractTabContext(message.tabId)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
+  if (message?.type === "AGENT_RUN_STATE") {
+    agentRunUntil = message.active ? Date.now() + 120_000 : Date.now() + 4_000;
+    sendResponse({ ok: true });
+    return false;
+  }
+
   return false;
 });
+
+// ---------------------------------------------------------------------------
+// Live page snapshot extractor (runs in active tab on send)
+// ---------------------------------------------------------------------------
+
+async function extractTabContext(requestedTabId) {
+  let tab = null;
+  if (typeof requestedTabId === "number") {
+    tab = await chrome.tabs.get(requestedTabId).catch(() => null);
+  }
+  if (!tab) {
+    [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  }
+  if (!isInjectable(tab)) {
+    return { ok: false, error: "Active tab cannot be inspected." };
+  }
+
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: () => {
+      const MAX_TEXT = 6000;
+      const MAX_FIELDS = 40;
+      const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
+
+      const selection = collapse(window.getSelection?.()?.toString()).slice(0, 1000);
+
+      const headings = Array.from(document.querySelectorAll("h1, h2"))
+        .map((h) => collapse(h.innerText))
+        .filter(Boolean)
+        .slice(0, 8);
+
+      const fields = [];
+      const controls = document.querySelectorAll(
+        'input:not([type="hidden"]), textarea, select, button[type="submit"]',
+      );
+      for (const el of controls) {
+        if (fields.length >= MAX_FIELDS) break;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+
+        const tag = el.tagName.toLowerCase();
+        const type = tag === "input" ? (el.type || "text").toLowerCase() : tag;
+        let label = "";
+        if (el.id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (lbl) label = collapse(lbl.innerText);
+        }
+        if (!label) {
+          const parentLabel = el.closest("label");
+          if (parentLabel) label = collapse(parentLabel.innerText);
+        }
+        label = label || collapse(el.getAttribute("aria-label") || el.placeholder || el.name || el.innerText);
+
+        let value = "";
+        if (type === "password") {
+          value = el.value ? "[redacted]" : "";
+        } else if (type === "checkbox" || type === "radio") {
+          value = el.checked ? "checked" : "unchecked";
+        } else if (tag === "select") {
+          value = collapse(el.options?.[el.selectedIndex]?.text || el.value);
+        } else if (tag !== "button") {
+          value = collapse(el.value).slice(0, 120);
+        }
+
+        fields.push({ type, name: el.name || "", label: label.slice(0, 80), value });
+      }
+
+      const rawText = String(document.body?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+      const text = rawText.slice(0, MAX_TEXT);
+      const truncated = rawText.length > MAX_TEXT;
+
+      return { selection, headings, fields, text, truncated };
+    },
+  });
+
+  const snap = results?.[0]?.result;
+  if (!snap) return { ok: false, error: "Could not extract page content." };
+
+  const parts = [];
+  if (snap.selection) parts.push(`Selected text: ${snap.selection}`);
+  if (snap.headings?.length) parts.push(`Headings: ${snap.headings.join(" | ")}`);
+  if (snap.fields?.length) {
+    const lines = snap.fields.map((f) => {
+      const id = f.label || f.name || f.type;
+      const val = f.value ? ` = "${f.value}"` : "";
+      return `- [${f.type}] ${id}${val}`;
+    });
+    parts.push(`Visible form controls:\n${lines.join("\n")}`);
+  }
+  if (snap.text) {
+    parts.push(
+      `Page text${snap.truncated ? " (truncated)" : ""}:\n${snap.text}`,
+    );
+  }
+
+  return { ok: true, formatted: parts.join("\n\n") };
+}
 
 // Restore settings and ensure T3 cookies work in the side panel as soon as the worker wakes up.
 loadSettings().then(() => syncT3Cookies().catch(() => {}));

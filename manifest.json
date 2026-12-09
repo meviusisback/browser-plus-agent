@@ -9,6 +9,7 @@
     "tabs",
     "storage",
     "cookies",
+    "scripting",
     "declarativeNetRequestWithHostAccess"
   ],
   "declarative_net_request": {
@@ -23,7 +24,9 @@
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
-    "https://app.t3.codes/*"
+    "https://app.t3.codes/*",
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js",

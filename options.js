@@ -48,6 +48,7 @@ const ui = {
   ollamaUrl: document.getElementById("ollamaUrl"),
   tagTemplate: document.getElementById("tagTemplate"),
   autoSync: document.getElementById("autoSync"),
+  includePageContext: document.getElementById("includePageContext"),
   previewTag: document.getElementById("previewTag"),
   status: document.getElementById("status"),
   testConnection: document.getElementById("testConnection"),
@@ -87,6 +88,7 @@ function hydrateForm() {
   ui.ollamaUrl.value = settings.ollamaUrl || DEFAULTS.ollamaUrl;
   ui.tagTemplate.value = settings.tagTemplate || DEFAULTS.tagTemplate;
   ui.autoSync.checked = Boolean(settings.autoSync);
+  ui.includePageContext.checked = Boolean(settings.includePageContext);
   renderPreview();
 }
 
@@ -519,10 +521,26 @@ async function onSave(event) {
   }
 
   const autoSync = ui.autoSync.checked;
+  const includePageContext = ui.includePageContext.checked;
 
   try {
-    settings = { ...settings, bridgeUrl, t3Url, ollamaUrl, tagTemplate, autoSync };
-    await chrome.storage.sync.set({ bridgeUrl, t3Url, ollamaUrl, tagTemplate, autoSync });
+    settings = {
+      ...settings,
+      bridgeUrl,
+      t3Url,
+      ollamaUrl,
+      tagTemplate,
+      autoSync,
+      includePageContext,
+    };
+    await chrome.storage.sync.set({
+      bridgeUrl,
+      t3Url,
+      ollamaUrl,
+      tagTemplate,
+      autoSync,
+      includePageContext,
+    });
     hydrateForm();
     setStatus(ui.status, "Settings saved.");
   } catch (error) {

@@ -9,34 +9,23 @@
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
-    <!-- Ultra-lean top toolbar: no duplicated tab controls -->
+    <!-- Ultra-lean top toolbar -->
     <header class="toolbar" id="toolbar">
       <div class="brand" title="Browse Plus Agent">
         <img src="icons/icon16.png" width="16" height="16" alt="" />
+        <span class="brand-name">Browse Plus</span>
         <span class="sync-dot" id="syncDot" title="Connection status"></span>
       </div>
-
-      <div class="mode-switch" role="tablist" aria-label="Frontend mode">
-        <button type="button" class="mode-tab" id="modeNative" data-mode="native" role="tab" aria-selected="true">
-          Chat
-        </button>
-        <button type="button" class="mode-tab" id="modeEmbed" data-mode="embed" role="tab" aria-selected="false">
-          Web UI
-        </button>
-      </div>
-
-      <label class="switch" title="Automatically attach the active tab as context">
-        <input type="checkbox" id="autoSync" />
-        <span class="switch-track"><span class="switch-thumb"></span></span>
-        <span class="switch-label">Auto</span>
-      </label>
 
       <div class="toolbar-actions">
         <button type="button" class="btn btn-sm" id="insertNow" title="Insert active tab into prompt" hidden>
           + Tab
         </button>
-        <button type="button" class="btn btn-ghost btn-sm" id="newChat" title="Start a fresh projectless chat">
-          + New
+        <button type="button" class="btn btn-tonal btn-sm new-chat-btn" id="newChat" title="Start a fresh projectless chat">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M8 3.25v9.5M3.25 8h9.5" />
+          </svg>
+          <span>New</span>
         </button>
         <button type="button" class="icon-btn" id="themeToggle" title="Toggle light / dark mode" aria-label="Toggle light / dark mode">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -66,19 +55,6 @@
     <main class="stage">
       <!-- ==================== MODE 1: NATIVE MULTI-AGENT CHAT ==================== -->
       <section class="native-view" id="nativeView" hidden>
-        <div class="agent-bar">
-          <select id="agentSelect" class="agent-select" aria-label="Select agent"></select>
-          <button type="button" class="browse-pill" id="browsePill" title="Open Browse setup in settings">
-            Browse
-          </button>
-          <button type="button" class="actions-toggle" id="actionsToggle" title="Quick Browse page actions" aria-expanded="false">
-            Actions
-          </button>
-        </div>
-
-        <!-- Collapsible quick Browse actions drawer (for active page interactions anytime) -->
-        <div class="actions-drawer" id="actionsDrawer" hidden></div>
-
         <div class="bridge-banner" id="bridgeBanner" hidden>
           <div class="bridge-banner-text">
             <strong>Bridge offline</strong>
@@ -93,7 +69,85 @@
         <div class="chat-messages" id="chatMessages" role="log" aria-live="polite"></div>
 
         <div class="composer-wrap">
+          <!-- Collapsible quick Browse actions drawer above the composer -->
+          <div class="actions-drawer" id="actionsDrawer" hidden></div>
+
           <form class="composer-box" id="chatForm">
+            <!-- Compact curved agent, model & reasoning bar docked at top of composer -->
+            <div class="composer-top">
+              <div class="composer-top-controls">
+                <div class="agent-dropdown" id="agentDropdown">
+                  <button
+                    type="button"
+                    class="agent-trigger"
+                    id="agentTrigger"
+                    aria-haspopup="listbox"
+                    aria-expanded="false"
+                    title="Select AI agent"
+                  >
+                    <span class="agent-trigger-label" id="agentLabel">OpenCode</span>
+                    <svg class="agent-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m4 6 4 4 4-4" />
+                    </svg>
+                  </button>
+                  <div class="agent-menu" id="agentMenu" role="listbox" hidden></div>
+                </div>
+
+                <div class="model-dropdown" id="modelDropdown">
+                  <button
+                    type="button"
+                    class="agent-trigger model-trigger"
+                    id="modelTrigger"
+                    aria-haspopup="dialog"
+                    aria-expanded="false"
+                    title="Select model and reasoning effort"
+                  >
+                    <span class="agent-trigger-label" id="modelLabel">Default</span>
+                    <svg class="agent-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m4 6 4 4 4-4" />
+                    </svg>
+                  </button>
+                  <div class="model-menu" id="modelMenu" role="dialog" aria-label="Model and reasoning effort" hidden>
+                    <div class="menu-section">
+                      <span class="menu-title">Model</span>
+                      <div class="menu-input-row">
+                        <input
+                          type="text"
+                          id="modelCustomInput"
+                          class="menu-input"
+                          placeholder="Default or model id..."
+                          spellcheck="false"
+                          autocomplete="off"
+                        />
+                        <button type="button" class="menu-apply-btn" id="modelApplyBtn">Set</button>
+                      </div>
+                      <div class="model-options" id="modelOptions"></div>
+                    </div>
+                    <div class="menu-divider"></div>
+                    <div class="menu-section">
+                      <span class="menu-title">Reasoning effort</span>
+                      <div class="effort-pills" id="effortPills" role="group" aria-label="Reasoning effort">
+                        <button type="button" class="effort-pill" data-effort="">Auto</button>
+                        <button type="button" class="effort-pill" data-effort="low">Low</button>
+                        <button type="button" class="effort-pill" data-effort="medium">Med</button>
+                        <button type="button" class="effort-pill" data-effort="high">High</button>
+                        <button type="button" class="effort-pill" data-effort="max">Max</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="composer-top-pills">
+                <button type="button" class="browse-pill" id="browsePill" title="Open Browse setup in settings">
+                  Browse
+                </button>
+                <button type="button" class="actions-toggle" id="actionsToggle" title="Quick Browse page actions" aria-expanded="false">
+                  Actions
+                </button>
+              </div>
+            </div>
+
             <textarea
               id="chatInput"
               class="chat-input"
@@ -103,14 +157,29 @@
             <div class="composer-footer">
               <div class="tab-context" id="tabContext">
                 <span class="tab-dot" id="tabDot"></span>
-                <span class="tab-context-label" id="tabContextText">No active tab</span>
-                <button type="button" class="tab-context-btn" id="tabContextToggle" title="Attach or detach the active browser tab">
-                  Attach
+                <span class="tab-context-label" id="tabContextText"></span>
+                <button
+                  type="button"
+                  class="tab-page-btn"
+                  id="pageContextToggle"
+                  title="Include live page text and visible form fields"
+                >
+                  Page
+                </button>
+                <button type="button" class="tab-context-btn" id="tabContextToggle" title="Attach active tab">
+                  + Attach tab
                 </button>
               </div>
-              <button type="submit" class="btn btn-primary send-btn" id="sendBtn" aria-label="Send message">
-                Send
-              </button>
+              <div class="composer-actions">
+                <label class="switch" title="Automatically attach the active tab on tab switch">
+                  <input type="checkbox" id="autoSync" />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span class="switch-label">Auto</span>
+                </label>
+                <button type="submit" class="btn btn-primary send-btn" id="sendBtn" aria-label="Send message">
+                  Send
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -141,6 +210,7 @@
     </main>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <div class="custom-tooltip" id="customTooltip" role="tooltip" hidden></div>
 
     <script type="module" src="sidepanel.js"></script>
   </body>

@@ -75,8 +75,6 @@ const ui = {
   toolbar: document.getElementById("toolbar"),
   expand: document.getElementById("expand"),
   collapse: document.getElementById("collapse"),
-  modeNative: document.getElementById("modeNative"),
-  modeEmbed: document.getElementById("modeEmbed"),
   autoSync: document.getElementById("autoSync"),
   insertNow: document.getElementById("insertNow"),
   themeToggle: document.getElementById("themeToggle"),
@@ -89,9 +87,21 @@ const ui = {
   offlineUrl: document.getElementById("offlineUrl"),
   syncDot: document.getElementById("syncDot"),
   toast: document.getElementById("toast"),
+  customTooltip: document.getElementById("customTooltip"),
   // Native chat UI
   nativeView: document.getElementById("nativeView"),
-  agentSelect: document.getElementById("agentSelect"),
+  agentDropdown: document.getElementById("agentDropdown"),
+  agentTrigger: document.getElementById("agentTrigger"),
+  agentLabel: document.getElementById("agentLabel"),
+  agentMenu: document.getElementById("agentMenu"),
+  modelDropdown: document.getElementById("modelDropdown"),
+  modelTrigger: document.getElementById("modelTrigger"),
+  modelLabel: document.getElementById("modelLabel"),
+  modelMenu: document.getElementById("modelMenu"),
+  modelCustomInput: document.getElementById("modelCustomInput"),
+  modelApplyBtn: document.getElementById("modelApplyBtn"),
+  modelOptions: document.getElementById("modelOptions"),
+  effortPills: document.getElementById("effortPills"),
   browsePill: document.getElementById("browsePill"),
   actionsToggle: document.getElementById("actionsToggle"),
   actionsDrawer: document.getElementById("actionsDrawer"),
@@ -101,7 +111,9 @@ const ui = {
   retryBridge: document.getElementById("retryBridge"),
   chatMessages: document.getElementById("chatMessages"),
   tabContext: document.getElementById("tabContext"),
+  tabDot: document.getElementById("tabDot"),
   tabContextText: document.getElementById("tabContextText"),
+  pageContextToggle: document.getElementById("pageContextToggle"),
   tabContextToggle: document.getElementById("tabContextToggle"),
   chatForm: document.getElementById("chatForm"),
   chatInput: document.getElementById("chatInput"),
@@ -124,6 +136,7 @@ const state = {
   abortController: null,
   activeRequestId: "",
   probeTimer: 0,
+  browsePollTimer: 0,
   toastTimer: 0,
   toolbarCollapsed: false,
 };
@@ -141,6 +154,7 @@ async function init() {
   applyTheme(state.settings.theme);
 
   bindEvents();
+  bindTooltips();
   renderActionsDrawer();
   renderToolbar();
   await refreshActiveTab();
@@ -156,8 +170,6 @@ async function init() {
 // ---------------------------------------------------------------------------
 
 function bindEvents() {
-  ui.modeNative.addEventListener("click", () => setMode("native"));
-  ui.modeEmbed.addEventListener("click", () => setMode("embed"));
   ui.switchToNative.addEventListener("click", () => setMode("native"));
 
   ui.autoSync.addEventListener("change", async () => {
@@ -192,12 +204,43 @@ function bindEvents() {
     ui.actionsToggle.setAttribute("aria-expanded", String(nextOpen));
   });
 
-  ui.agentSelect.addEventListener("change", async () => {
-    state.settings.activeAgent = ui.agentSelect.value;
-    state.sessionId = "";
-    await chrome.storage.sync.set({ activeAgent: state.settings.activeAgent });
-    renderBrowsePill();
-    if (state.messages.length === 0) renderMessages();
+  ui.agentTrigger.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = ui.agentMenu.hidden;
+    closePopovers();
+    ui.agentMenu.hidden = !open;
+    ui.agentTrigger.setAttribute("aria-expanded", String(open));
+  });
+
+  ui.modelTrigger.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = ui.modelMenu.hidden;
+    closePopovers();
+    if (open) renderModelMenu();
+    ui.modelMenu.hidden = !open;
+    ui.modelTrigger.setAttribute("aria-expanded", String(open));
+  });
+
+  ui.modelApplyBtn.addEventListener("click", () => applyModelChoice(ui.modelCustomInput.value));
+  ui.modelCustomInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      applyModelChoice(ui.modelCustomInput.value);
+    }
+  });
+
+  ui.effortPills.querySelectorAll(".effort-pill").forEach((pill) => {
+    pill.addEventListener("click", async () => {
+      state.settings.reasoningEffort = pill.dataset.effort ?? "";
+      await chrome.storage.sync.set({ reasoningEffort: state.settings.reasoningEffort });
+      renderModelMenu();
+    });
+  });
+
+  document.addEventListener("click", (event) => {
+    if (!ui.agentDropdown.contains(event.target) && !ui.modelDropdown.contains(event.target)) {
+      closePopovers();
+    }
   });
 
   ui.newChat.addEventListener("click", () => {
@@ -218,6 +261,30 @@ function bindEvents() {
   });
 
   ui.retryBridge.addEventListener("click", () => probeNativeBackends());
+
+  ui.pageContextToggle.addEventListener("click", async () => {
+    const next = !state.settings.includePageContext;
+    state.settings.includePageContext = next;
+    await chrome.storage.sync.set({ includePageContext: next });
+    renderTabContext();
+    toast(next ? "Live page text & forms included." : "URL & title only.");
+  });
+
+  ui.tabContextText.addEventListener("click", async () => {
+    const prevUrl = state.activeTab?.url || "";
+    await refreshActiveTab();
+    if (state.activeTab?.url) {
+      state.attachTab = true;
+      renderTabContext();
+      toast(
+        state.activeTab.url !== prevUrl
+          ? "Updated to current active tab."
+          : "Attached tab is already up to date.",
+      );
+    } else {
+      toast("Current tab cannot be attached (internal browser page).", true);
+    }
+  });
 
   ui.tabContextToggle.addEventListener("click", async () => {
     if (state.attachTab && state.activeTab) {
@@ -309,12 +376,8 @@ async function setMode(mode) {
 function renderToolbar() {
   const isNative = state.settings.mode === "native";
   ui.autoSync.checked = Boolean(state.settings.autoSync);
-  ui.modeNative.classList.toggle("is-active", isNative);
-  ui.modeEmbed.classList.toggle("is-active", !isNative);
-  ui.modeNative.setAttribute("aria-selected", String(isNative));
-  ui.modeEmbed.setAttribute("aria-selected", String(!isNative));
 
-  // Keep toolbar lean: + Tab is only needed in Embedded Web UI mode; Auto stays visible in both.
+  // Keep toolbar lean: + Tab is only needed in Embedded Web UI mode; + New is Chat-only.
   ui.insertNow.hidden = isNative;
   ui.newChat.hidden = !isNative;
 }
@@ -329,6 +392,7 @@ function applyTheme(theme) {
 
 async function applyMode() {
   clearTimeout(state.probeTimer);
+  clearInterval(state.browsePollTimer);
   const isNative = state.settings.mode === "native";
 
   ui.nativeView.hidden = !isNative;
@@ -339,6 +403,7 @@ async function applyMode() {
     renderTabContext();
     renderMessages();
     await probeNativeBackends();
+    state.browsePollTimer = setInterval(refreshBrowseStatus, 4000);
   } else {
     await probeEmbedServer({ loadFrame: true });
   }
@@ -353,6 +418,7 @@ function onStorageChanged(changes, area) {
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in DEFAULTS) state.settings[key] = newValue;
       if (key === "theme") applyTheme(newValue);
+      if (key === "includePageContext") renderTabContext();
       if (key === "autoSync") {
         state.attachTab = Boolean(newValue);
         renderTabContext();
@@ -384,6 +450,7 @@ function onStorageChanged(changes, area) {
     state.activeTab = changes[ACTIVE_TAB_KEY].newValue || null;
     if (state.settings.autoSync) state.attachTab = true;
     renderTabContext();
+    renderBrowsePill();
     flashDot();
   }
 }
@@ -393,6 +460,7 @@ function onRuntimeMessage(message) {
     state.activeTab = message.tab || null;
     if (state.settings.autoSync) state.attachTab = true;
     renderTabContext();
+    renderBrowsePill();
     flashDot();
     return;
   }
@@ -440,7 +508,17 @@ async function refreshActiveTab() {
 
 function renderTabContext() {
   const attached = Boolean(state.attachTab && state.activeTab?.url);
+  const includePage = Boolean(state.settings.includePageContext);
   ui.tabContext.classList.toggle("is-attached", attached);
+  ui.tabDot.hidden = !attached;
+  ui.tabContextText.hidden = !attached;
+  ui.pageContextToggle.hidden = !attached;
+  ui.pageContextToggle.classList.toggle("is-on", includePage);
+  ui.pageContextToggle.textContent = includePage ? "Page" : "+Page";
+  ui.pageContextToggle.dataset.tooltip = includePage
+    ? "Live Page Snapshot is ON:\nSends this tab's visible text (up to 6,000 chars), headings, selection, and visible form fields/labels directly to the agent — no extra Browse click needed (passwords redacted).\n\nClick to send URL & title only."
+    : "Live Page Snapshot is OFF:\nSends only this tab's title and URL (best when using Browse MCP tools directly or to save tokens).\n\nClick to include visible page text, selection, and form fields.";
+  ui.pageContextToggle.removeAttribute("title");
 
   if (attached) {
     let host = "";
@@ -451,12 +529,17 @@ function renderTabContext() {
     }
     const label = state.activeTab.title ? `${state.activeTab.title} · ${host}` : host;
     ui.tabContextText.textContent = label;
-    ui.tabContextText.title = state.activeTab.url;
-    ui.tabContextToggle.textContent = "Detach";
+    ui.tabContextText.dataset.tooltip = `${state.activeTab.url}\nClick to update to your current active tab`;
+    ui.tabContextText.removeAttribute("title");
+    ui.tabContextToggle.textContent = "×";
+    ui.tabContextToggle.dataset.tooltip = "Detach active tab";
+    ui.tabContextToggle.removeAttribute("title");
   } else {
-    ui.tabContextText.textContent = "Tab not attached";
-    ui.tabContextText.title = "";
-    ui.tabContextToggle.textContent = "Attach";
+    ui.tabContextText.textContent = "";
+    delete ui.tabContextText.dataset.tooltip;
+    ui.tabContextToggle.textContent = "+ Attach tab";
+    ui.tabContextToggle.dataset.tooltip = "Attach active browser tab";
+    ui.tabContextToggle.removeAttribute("title");
   }
 }
 
@@ -514,21 +597,123 @@ function getAvailableChatAgents() {
   return list.length > 0 ? list : AGENT_CATALOG.filter((a) => a.supportsNativeChat);
 }
 
-function renderAgentSelect() {
-  const agents = getAvailableChatAgents();
-  ui.agentSelect.innerHTML = "";
+function closePopovers() {
+  ui.agentMenu.hidden = true;
+  ui.agentTrigger.setAttribute("aria-expanded", "false");
+  ui.modelMenu.hidden = true;
+  ui.modelTrigger.setAttribute("aria-expanded", "false");
+}
 
-  for (const agent of agents) {
-    const opt = document.createElement("option");
-    opt.value = agent.id;
-    opt.textContent = agent.name;
-    ui.agentSelect.appendChild(opt);
+function getAgentModel(agentId) {
+  return state.settings.configuredAgents?.[agentId]?.model || "";
+}
+
+async function applyModelChoice(rawModel) {
+  const agentId = state.settings.activeAgent || "opencode";
+  const model = String(rawModel || "").trim();
+  const prev = state.settings.configuredAgents?.[agentId] || {};
+  state.settings.configuredAgents = {
+    ...(state.settings.configuredAgents || {}),
+    [agentId]: { ...prev, model },
+  };
+  await chrome.storage.sync.set({ configuredAgents: state.settings.configuredAgents });
+  renderModelMenu();
+  closePopovers();
+}
+
+function renderModelMenu() {
+  const agentId = state.settings.activeAgent || "opencode";
+  const currentModel = getAgentModel(agentId);
+  const effort = state.settings.reasoningEffort || "";
+
+  const shortModel = currentModel ? currentModel.split("/").pop() : "Default";
+  const effortShort = { low: "Low", medium: "Med", high: "High", max: "Max" }[effort] || "";
+  ui.modelLabel.textContent = effortShort ? `${shortModel} · ${effortShort}` : shortModel;
+  ui.modelCustomInput.value = currentModel;
+
+  const discovered = state.discoveredAgents.find((a) => a.id === agentId);
+  const catalog = AGENT_CATALOG.find((a) => a.id === agentId);
+  const rawModels = [
+    ...(discovered?.models || []),
+    ...(catalog?.suggestedModels || []),
+  ];
+  const uniqueModels = Array.from(new Set(rawModels.filter(Boolean)));
+
+  ui.modelOptions.innerHTML = "";
+
+  const makeOption = (value, label) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isSelected = currentModel === value;
+    btn.className = `agent-option${isSelected ? " is-selected" : ""}`;
+    btn.textContent = label;
+    btn.addEventListener("click", () => applyModelChoice(value));
+    return btn;
+  };
+
+  ui.modelOptions.appendChild(makeOption("", "Default (agent preset)"));
+  for (const m of uniqueModels) {
+    ui.modelOptions.appendChild(makeOption(m, m));
   }
 
+  ui.effortPills.querySelectorAll(".effort-pill").forEach((pill) => {
+    pill.classList.toggle("is-selected", (pill.dataset.effort ?? "") === effort);
+  });
+}
+
+function renderAgentSelect() {
+  const agents = getAvailableChatAgents();
   const desired = state.settings.activeAgent;
   const chosen = agents.some((a) => a.id === desired) ? desired : agents[0]?.id || "opencode";
-  ui.agentSelect.value = chosen;
   state.settings.activeAgent = chosen;
+
+  const activeAgentObj = agents.find((a) => a.id === chosen);
+  ui.agentLabel.textContent = activeAgentObj?.name || chosen;
+
+  ui.agentMenu.innerHTML = "";
+  for (const agent of agents) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.role = "option";
+    const isSelected = agent.id === chosen;
+    item.className = `agent-option${isSelected ? " is-selected" : ""}${agent.browseConfigured ? " is-browse" : ""}`;
+    item.setAttribute("aria-selected", String(isSelected));
+
+    const name = document.createElement("span");
+    name.textContent = agent.name;
+
+    const dot = document.createElement("span");
+    dot.className = "agent-option-dot";
+    dot.title = agent.browseConfigured ? "Browse MCP ready" : "";
+
+    item.appendChild(name);
+    item.appendChild(dot);
+
+    item.addEventListener("click", async () => {
+      closePopovers();
+      if (state.settings.activeAgent === agent.id) return;
+      state.settings.activeAgent = agent.id;
+      state.sessionId = "";
+      await chrome.storage.sync.set({ activeAgent: agent.id });
+      renderAgentSelect();
+      renderModelMenu();
+      renderBrowsePill();
+      if (state.messages.length === 0) renderMessages();
+    });
+
+    ui.agentMenu.appendChild(item);
+  }
+  renderModelMenu();
+}
+
+async function refreshBrowseStatus() {
+  if (!state.bridgeOnline || state.settings.mode !== "native") return;
+  const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const res = await fetchJson(`${bridgeUrl}/api/browse/status`, 1800);
+  if (res?.ok && res.browse) {
+    state.browseStatus = res.browse;
+    renderBrowsePill();
+  }
 }
 
 function renderBrowsePill() {
@@ -536,25 +721,46 @@ function renderBrowsePill() {
   const agent = state.discoveredAgents.find((a) => a.id === activeId);
   const browse = state.browseStatus;
 
-  ui.browsePill.classList.remove("is-ok", "is-warn");
+  ui.browsePill.classList.remove("is-ok", "is-warn", "is-err");
+  ui.browsePill.removeAttribute("title");
 
   if (!state.bridgeOnline) {
-    ui.browsePill.textContent = "Browse ?";
-    ui.browsePill.title = "Start the local bridge or open Settings to check Browse status";
+    ui.browsePill.textContent = "Browse";
+    ui.browsePill.classList.add("is-err");
+    ui.browsePill.dataset.tooltip =
+      "Local bridge offline — cannot check Opencode Browse status.\nStart `npm run bridge` or click to open Settings.";
     return;
   }
 
-  if (browse?.installed && browse?.extensionConnected && agent?.browseConfigured) {
-    ui.browsePill.textContent = "Browse ON";
+  if (agent?.browseSupport === "context-only") {
+    ui.browsePill.textContent = "Tab";
+    ui.browsePill.dataset.tooltip = `${agent.name} uses attached tab + Live Page Snapshot (no MCP Browse).`;
+    return;
+  }
+
+  if (!browse?.installed || !browse?.extensionConnected || !agent?.browseConfigured) {
+    ui.browsePill.textContent = "Setup";
+    ui.browsePill.classList.add("is-err");
+    ui.browsePill.dataset.tooltip =
+      "Opencode Browse is not paired or configured for this agent.\nClick to open Browse Setup in Settings.";
+    return;
+  }
+
+  const tabs = Array.isArray(browse.tabs) ? browse.tabs : [];
+  const activeUrl = state.activeTab?.url || "";
+  const hasLentTab = tabs.some(
+    (t) => t.lent || (activeUrl && t.url && t.url === activeUrl),
+  );
+
+  if (hasLentTab) {
+    ui.browsePill.textContent = "Browse";
     ui.browsePill.classList.add("is-ok");
-    ui.browsePill.title = `Browse v${browse.version || ""} ready for ${agent.name}`;
-  } else if (agent?.browseSupport === "context-only") {
-    ui.browsePill.textContent = "Tab only";
-    ui.browsePill.title = `${agent.name} receives active tab context (no MCP Browse)`;
+    ui.browsePill.dataset.tooltip = `Opencode Browse is ON (${tabs.length} active/lent tab${tabs.length === 1 ? "" : "s"}) for ${agent.name}.`;
   } else {
-    ui.browsePill.textContent = "Setup Browse";
-    ui.browsePill.classList.add("is-warn");
-    ui.browsePill.title = "Click to configure Browse in Settings";
+    ui.browsePill.textContent = "Browse";
+    ui.browsePill.classList.add("is-err");
+    ui.browsePill.dataset.tooltip =
+      "Opencode Browse extension is NOT clicked ON for this tab (0 lent tabs).\nClick the Opencode Browse icon on the page if the agent needs to control this exact open tab.";
   }
 }
 
@@ -641,7 +847,16 @@ async function sendMessage() {
   let finalPrompt = rawPrompt;
   if (state.attachTab && state.activeTab?.url) {
     const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, state.activeTab);
-    finalPrompt = `${tag}\n${rawPrompt}`;
+    let pageBlock = "";
+    if (state.settings.includePageContext) {
+      const extracted = await chrome.runtime
+        .sendMessage({ type: "EXTRACT_TAB_CONTEXT", tabId: state.activeTab.tabId })
+        .catch(() => null);
+      if (extracted?.ok && extracted.formatted) {
+        pageBlock = `\n[Page Snapshot]\n${extracted.formatted}\n[/Page Snapshot]`;
+      }
+    }
+    finalPrompt = `${tag}${pageBlock}\n${rawPrompt}`;
   }
 
   ui.chatInput.value = "";
@@ -691,6 +906,7 @@ async function sendMessage() {
         message: finalPrompt,
         sessionId: state.sessionId,
         model: savedAgent.model || "",
+        reasoning: state.settings.reasoningEffort || "",
         ollamaUrl: state.settings.ollamaUrl || DEFAULTS.ollamaUrl,
         history:
           agentId === "ollama"
@@ -857,6 +1073,9 @@ function setStreaming(streaming) {
   state.streaming = streaming;
   ui.sendBtn.textContent = streaming ? "Stop" : "Send";
   ui.sendBtn.classList.toggle("is-stop", streaming);
+  chrome.runtime
+    .sendMessage({ type: "AGENT_RUN_STATE", active: Boolean(streaming) })
+    .catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -963,6 +1182,48 @@ function renderMarkdownLite(text) {
   const withBlocks = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code) => `<pre><code>${code}</code></pre>`);
   const withInline = withBlocks.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   return withInline.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function bindTooltips() {
+  const tip = ui.customTooltip;
+  if (!tip) return;
+  let activeEl = null;
+
+  const show = (el) => {
+    const text = el?.dataset?.tooltip;
+    if (!text) return hide();
+    activeEl = el;
+    tip.textContent = text;
+    tip.hidden = false;
+
+    const rect = el.getBoundingClientRect();
+    const tipRect = tip.getBoundingClientRect();
+    const left = Math.max(8, Math.min(rect.left + rect.width / 2 - tipRect.width / 2, window.innerWidth - tipRect.width - 8));
+    const top = Math.max(8, rect.top - tipRect.height - 8);
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  };
+
+  const hide = () => {
+    activeEl = null;
+    tip.hidden = true;
+  };
+
+  document.addEventListener("pointerover", (e) => {
+    const target = e.target?.closest?.("[data-tooltip]");
+    if (target) show(target);
+  });
+  document.addEventListener("pointerout", (e) => {
+    if (!activeEl) return;
+    const related = e.relatedTarget?.closest?.("[data-tooltip]");
+    if (related !== activeEl) hide();
+  });
+  document.addEventListener("focusin", (e) => {
+    const target = e.target?.closest?.("[data-tooltip]");
+    if (target) show(target);
+  });
+  document.addEventListener("focusout", hide);
+  document.addEventListener("pointerdown", hide);
 }
 
 function toast(message, isError = false) {
