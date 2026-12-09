@@ -1,0 +1,19 @@
+# Dependencies (there are none today, but keep clones clean)
+node_modules/
+
+# Release artifacts
+dist/
+*.zip
+
+# Logs and local env
+*.log
+npm-debug.log*
+.env
+.env.*
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

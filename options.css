@@ -1,0 +1,173 @@
+/* Options page: a single centered column that also fits Chrome's embedded view. */
+
+body {
+  min-height: 100vh;
+  background:
+    radial-gradient(700px 320px at 50% -10%, rgba(124, 58, 237, 0.13), transparent 70%),
+    var(--bg);
+}
+
+.page {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 28px 20px 40px;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.page-logo {
+  border-radius: 9px;
+  box-shadow: 0 6px 20px rgba(124, 58, 237, 0.25);
+}
+
+.page-header h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.subtitle {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.card {
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.18);
+}
+
+.card + .card {
+  margin-top: 14px;
+}
+
+#settingsForm {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.preview {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.preview-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.preview code {
+  color: var(--accent-strong);
+  word-break: break-all;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  font-weight: 400 !important;
+}
+
+.checkbox-row input {
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.checkbox-row > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.checkbox-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.status {
+  min-height: 18px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--success);
+}
+
+.status.is-error {
+  color: var(--danger);
+}
+
+.status.is-info {
+  color: var(--muted);
+}
+
+.tips h2 {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tips ol {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.tips li + li {
+  margin-top: 6px;
+}
+
+.tips code {
+  color: var(--text);
+}
+
+.page-footer {
+  margin-top: 20px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+@media (max-width: 480px) {
+  .page {
+    padding: 20px 12px 32px;
+  }
+
+  .card {
+    padding: 16px;
+  }
+
+  .form-actions .btn {
+    flex: 1 1 auto;
+  }
+}

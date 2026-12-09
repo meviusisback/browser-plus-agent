@@ -1,0 +1,293 @@
+/* Side panel layout: compact toolbar on top, T3 Code iframe fills the rest. */
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* --- Toolbar ------------------------------------------------------------- */
+
+/* The hidden attribute must win over the display values below. */
+.toolbar[hidden],
+.expand-handle[hidden] {
+  display: none;
+}
+
+.toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 8px 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.brand img {
+  display: block;
+  border-radius: 3px;
+}
+
+.brand-name {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.15);
+  transition: background 150ms ease;
+  flex: 0 0 auto;
+}
+
+.sync-dot.is-offline {
+  background: var(--danger);
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.15);
+}
+
+.sync-dot.is-flash {
+  animation: dot-flash 500ms ease;
+}
+
+@keyframes dot-flash {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.7);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.toolbar .switch {
+  margin-left: auto;
+}
+
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+/* --- Expand handle (toolbar collapsed) ----------------------------------- */
+
+.expand-handle {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(18, 18, 24, 0.85);
+  color: var(--muted);
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+}
+
+.expand-handle:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.expand-handle svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* --- Stage / iframe ------------------------------------------------------ */
+
+.stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--bg);
+}
+
+.t3-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--bg);
+}
+
+/* --- Offline state ------------------------------------------------------- */
+
+.offline {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background:
+    radial-gradient(600px 300px at 50% 0%, rgba(124, 58, 237, 0.12), transparent 70%),
+    var(--bg);
+}
+
+.offline[hidden] {
+  display: none;
+}
+
+.offline-card {
+  width: 100%;
+  max-width: 320px;
+  padding: 22px 20px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+  text-align: center;
+}
+
+.offline-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.offline-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.offline-card h1 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.offline-card p {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.offline-cmd {
+  display: inline-block;
+  padding: 5px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.offline-url {
+  margin-top: 12px !important;
+  font-family: var(--mono);
+  font-size: 10.5px !important;
+  color: var(--faint) !important;
+  word-break: break-all;
+}
+
+.offline-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.offline-hint {
+  margin: 14px 0 0 !important;
+  font-size: 11px !important;
+  color: var(--faint) !important;
+}
+
+/* --- Toast --------------------------------------------------------------- */
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  z-index: 20;
+  max-width: calc(100% - 24px);
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  transform: translate(-50%, 8px);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
+}
+
+.toast.is-visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.toast.is-error {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+
+/* --- Narrow panel tweaks -------------------------------------------------- */
+
+@media (max-width: 430px) {
+  .switch-label {
+    display: none;
+  }
+
+  .brand-name {
+    display: none;
+  }
+
+  #insertNow {
+    padding: 0 8px;
+  }
+}
+
+@media (max-width: 340px) {
+  #insertNow {
+    font-size: 0;
+    width: 28px;
+    padding: 0;
+  }
+
+  #insertNow::after {
+    content: "+";
+    font-size: 16px;
+    line-height: 1;
+  }
+}

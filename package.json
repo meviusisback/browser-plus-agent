@@ -1,0 +1,25 @@
+{
+  "name": "browse-plus-agent",
+  "version": "1.0.0",
+  "description": "Chrome side panel extension that pipes the active tab into T3 Code's prompt for OpenCode + opencode-browse.",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/meviusisback/browser-plus-agent.git"
+  },
+  "homepage": "https://github.com/meviusisback/browser-plus-agent#readme",
+  "bugs": {
+    "url": "https://github.com/meviusisback/browser-plus-agent/issues"
+  },
+  "scripts": {
+    "icons": "node scripts/make-icons.mjs",
+    "check": "node scripts/check.mjs",
+    "package": "node scripts/package.mjs",
+    "build": "npm run icons && npm run check && npm run package"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

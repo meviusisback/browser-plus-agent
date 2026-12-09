@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Browse Plus Agent - Impostazioni</title>
+    <link rel="icon" href="icons/icon16.png" />
+    <link rel="stylesheet" href="styles/base.css" />
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-header">
+        <img src="icons/icon48.png" width="36" height="36" alt="" class="page-logo" />
+        <div>
+          <h1>Browse Plus Agent</h1>
+          <p class="subtitle">Invia la scheda attiva del browser come contesto a T3 Code.</p>
+        </div>
+      </header>
+
+      <form id="settingsForm" class="card" novalidate>
+        <div class="field">
+          <label for="t3Url">URL del server T3 Code</label>
+          <input
+            class="input input-mono"
+            type="url"
+            id="t3Url"
+            name="t3Url"
+            placeholder="http://127.0.0.1:3773"
+            spellcheck="false"
+            autocomplete="off"
+            required
+          />
+          <p class="hint">
+            Esempi: <code>http://127.0.0.1:3773</code>, <code>http://100.x.y.z:3773</code> (Tailscale),
+            <code>https://app.t3.codes</code>.
+          </p>
+        </div>
+
+        <div class="field">
+          <label for="tagTemplate">Formato del tag iniettato</label>
+          <input
+            class="input input-mono"
+            type="text"
+            id="tagTemplate"
+            name="tagTemplate"
+            spellcheck="false"
+            autocomplete="off"
+            required
+          />
+          <p class="hint">
+            Placeholder disponibili: <code>{title}</code> e <code>{url}</code>. Il tag viene sempre
+            messo in cima al prompt, su una riga separata.
+          </p>
+          <div class="preview" aria-live="polite">
+            <span class="preview-label">Anteprima</span>
+            <code id="previewTag"></code>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="checkbox-row" for="autoSync">
+            <input type="checkbox" id="autoSync" name="autoSync" />
+            <span>
+              <span class="checkbox-title">Auto-sync attivo per impostazione predefinita</span>
+              <span class="hint">Puoi metterlo in pausa in qualsiasi momento dalla barra del side panel.</span>
+            </span>
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Salva impostazioni</button>
+          <button type="button" class="btn" id="testConnection">Test connessione</button>
+          <button type="button" class="btn btn-ghost" id="resetDefaults">Ripristina default</button>
+        </div>
+
+        <p class="status" id="status" role="status" aria-live="polite"></p>
+      </form>
+
+      <section class="card tips">
+        <h2>Come funziona</h2>
+        <ol>
+          <li>Il side panel carica T3 Code nell'iframe e resta agganciato al server configurato.</li>
+          <li>Quando cambi scheda (o cambia l'URL), il service worker pubblica <code>title</code> e <code>url</code>.</li>
+          <li>Il content script aggiorna il tag <code>[Active Tab: ...]</code> in cima al prompt, senza toccare il testo già scritto.</li>
+          <li>OpenCode legge il tag e usa <code>opencode-browse</code> su quell'URL. Installa la skill da <code>opencode/SKILL.md</code>.</li>
+        </ol>
+      </section>
+
+      <footer class="page-footer">
+        <span>Manifest V3 · nessuna dipendenza · nessun dato inviato a terzi</span>
+      </footer>
+    </main>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>
