@@ -27,6 +27,7 @@ const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || process.env.BPA_BRIDGE_PORT || 4773);
 const HOME = os.homedir();
 const ALLOWED_EXTENSION_ID = String(process.env.BPA_ALLOWED_EXTENSION_ID || "").trim();
+const REQUIRE_EXTENSION_ID = process.env.BPA_REQUIRE_EXTENSION_ID === "1";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -1745,6 +1746,7 @@ function isAllowedOrigin(origin) {
   if (ALLOWED_EXTENSION_ID) {
     return origin === `chrome-extension://${ALLOWED_EXTENSION_ID}`;
   }
+  if (REQUIRE_EXTENSION_ID) return false;
   return /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
 }
 
@@ -1962,6 +1964,13 @@ server.listen(PORT, HOST, () => {
     console.log(`Run \`cat ${BRIDGE_AUTH.file}\` and paste it into Extension Settings -> Local Bridge Token.`);
   } else {
     console.log(`Bridge auth token: loaded from BPA_BRIDGE_TOKEN`);
+  }
+  if (ALLOWED_EXTENSION_ID) {
+    console.log(`Allowed extension origin pinned to: chrome-extension://${ALLOWED_EXTENSION_ID}`);
+  } else {
+    console.warn(
+      `WARNING: BPA_ALLOWED_EXTENSION_ID is not set; any local Chrome extension origin presenting the bearer token is accepted. Pin your extension ID with BPA_ALLOWED_EXTENSION_ID=<32-char-id> (or set BPA_REQUIRE_EXTENSION_ID=1 to enforce).`,
+    );
   }
   console.log(`Endpoints: GET /api/discover, POST /api/warmup, POST /api/chat, POST /api/browse/configure`);
   // Background warm discovery cache on bridge startup.
