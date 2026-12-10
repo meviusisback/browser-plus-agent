@@ -231,6 +231,12 @@ function buildChildEnv({ includeOpenCodePassword = false } = {}) {
 const activeRuns = new Map();
 const MAX_CONCURRENT_CHATS = Math.max(1, Number(process.env.BPA_MAX_CONCURRENT_CHATS || 4) || 4);
 
+function deleteRunIfSame(requestId, runEntry) {
+  if (activeRuns.get(requestId) === runEntry) {
+    activeRuns.delete(requestId);
+  }
+}
+
 /** Short-lived discovery cache so opening the panel responds immediately. */
 let discoverCache = { at: 0, promise: null, data: null, gen: 0 };
 const DISCOVER_TTL_MS = 8000;
@@ -1425,36 +1431,33 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
   }
 }
 
-async function handleOllamaChat(req, res, body) {
-  const requestId = body.requestId || crypto.randomUUID();
+async function handleOllamaChat(req, res, body, requestId, runEntry) {
   let model = String(body.model || "").trim();
-
-  if (!model) {
-    const tags = await probeHttp(`${OLLAMA_BASE_URL}/api/tags`, 2000);
-    if (tags.reachable) {
-      try {
-        model = JSON.parse(tags.text)?.models?.[0]?.name || "";
-      } catch {
-        model = "";
-      }
-    }
-  }
-  if (!model) {
-    sendSse(res, "error", { message: "No Ollama model found. Pull one first (e.g. `ollama pull llama3.2`)." });
-    res.end();
-    return;
-  }
-
   const controller = new AbortController();
-  activeRuns.set(requestId, { abort: () => controller.abort() });
+  runEntry.abort = () => controller.abort();
   req.on("close", () => {
     controller.abort();
-    activeRuns.delete(requestId);
+    deleteRunIfSame(requestId, runEntry);
   });
 
-  sendSse(res, "start", { requestId, agentId: "ollama", model });
-
   try {
+    if (!model) {
+      const tags = await probeHttp(`${OLLAMA_BASE_URL}/api/tags`, 2000);
+      if (tags.reachable) {
+        try {
+          model = JSON.parse(tags.text)?.models?.[0]?.name || "";
+        } catch {
+          model = "";
+        }
+      }
+    }
+    if (!model) {
+      sendSse(res, "error", { message: "No Ollama model found. Pull one first (e.g. `ollama pull llama3.2`)." });
+      return;
+    }
+
+    sendSse(res, "start", { requestId, agentId: "ollama", model });
+
     const messages = Array.isArray(body.history) && body.history.length > 0
       ? body.history
       : [{ role: "user", content: body.message }];
@@ -1505,37 +1508,35 @@ async function handleOllamaChat(req, res, body) {
       sendSse(res, "error", { message: error.message || String(error) });
     }
   } finally {
-    activeRuns.delete(requestId);
-    res.end();
+    deleteRunIfSame(requestId, runEntry);
+    if (!res.writableEnded) res.end();
   }
 }
 
-async function handleLlamaCppChat(req, res, body) {
-  const requestId = body.requestId || crypto.randomUUID();
+async function handleLlamaCppChat(req, res, body, requestId, runEntry) {
   let model = String(body.model || "").trim();
-
-  if (!model) {
-    const modelsProbe = await probeHttp(`${LLAMACPP_BASE_URL}/v1/models`, 2000);
-    if (modelsProbe.reachable) {
-      try {
-        const parsed = JSON.parse(modelsProbe.text);
-        model = parsed?.data?.[0]?.id || parsed?.models?.[0]?.name || "";
-      } catch {
-        model = "";
-      }
-    }
-  }
-
   const controller = new AbortController();
-  activeRuns.set(requestId, { abort: () => controller.abort() });
+  runEntry.abort = () => controller.abort();
   req.on("close", () => {
     controller.abort();
-    activeRuns.delete(requestId);
+    deleteRunIfSame(requestId, runEntry);
   });
 
-  sendSse(res, "start", { requestId, agentId: "llamacpp", model: model || "default" });
-
   try {
+    if (!model) {
+      const modelsProbe = await probeHttp(`${LLAMACPP_BASE_URL}/v1/models`, 2000);
+      if (modelsProbe.reachable) {
+        try {
+          const parsed = JSON.parse(modelsProbe.text);
+          model = parsed?.data?.[0]?.id || parsed?.models?.[0]?.name || "";
+        } catch {
+          model = "";
+        }
+      }
+    }
+
+    sendSse(res, "start", { requestId, agentId: "llamacpp", model: model || "default" });
+
     const messages =
       Array.isArray(body.history) && body.history.length > 0
         ? body.history
@@ -1596,12 +1597,20 @@ async function handleLlamaCppChat(req, res, body) {
       sendSse(res, "error", { message: error.message || String(error) });
     }
   } finally {
-    activeRuns.delete(requestId);
-    res.end();
+    deleteRunIfSame(requestId, runEntry);
+    if (!res.writableEnded) res.end();
   }
 }
 
 async function handleChat(req, res, body) {
+  const requestId = String(body.requestId || "").trim() || crypto.randomUUID();
+  if (activeRuns.has(requestId)) {
+    sendJson(req, res, 409, {
+      ok: false,
+      error: "Duplicate requestId: a chat with this ID is already active.",
+    });
+    return;
+  }
   if (activeRuns.size >= MAX_CONCURRENT_CHATS) {
     sendJson(req, res, 429, {
       ok: false,
@@ -1609,6 +1618,9 @@ async function handleChat(req, res, body) {
     });
     return;
   }
+
+  const runEntry = { abort: () => {} };
+  activeRuns.set(requestId, runEntry);
 
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
@@ -1620,21 +1632,21 @@ async function handleChat(req, res, body) {
   const agentId = String(body.agentId || "").trim();
   const message = String(body.message || "").trim();
   if (!agentId || !message) {
+    deleteRunIfSame(requestId, runEntry);
     sendSse(res, "error", { message: "Missing agentId or message." });
     res.end();
     return;
   }
 
   if (agentId === "ollama") {
-    await handleOllamaChat(req, res, body);
+    await handleOllamaChat(req, res, body, requestId, runEntry);
     return;
   }
   if (agentId === "llamacpp") {
-    await handleLlamaCppChat(req, res, body);
+    await handleLlamaCppChat(req, res, body, requestId, runEntry);
     return;
   }
 
-  const requestId = body.requestId || crypto.randomUUID();
   const useOpenCodeServer =
     agentId === "opencode" && Boolean(opencodeServerReady && opencodeServerProc && opencodeServerUrl);
   let spec;
@@ -1648,6 +1660,7 @@ async function handleChat(req, res, body) {
       useOpenCodeServer,
     });
   } catch (error) {
+    deleteRunIfSame(requestId, runEntry);
     sendSse(res, "error", { message: error.message });
     res.end();
     return;
@@ -1702,16 +1715,14 @@ async function handleChat(req, res, body) {
     }
   };
 
-  activeRuns.set(requestId, {
-    abort: () => {
-      killProcessTree();
-      if (!res.writableEnded) res.end();
-    },
-  });
+  runEntry.abort = () => {
+    killProcessTree();
+    if (!res.writableEnded) res.end();
+  };
 
   req.on("close", () => {
     if (!res.writableEnded) killProcessTree();
-    activeRuns.delete(requestId);
+    deleteRunIfSame(requestId, runEntry);
   });
 
   sendSse(res, "start", { requestId, agentId });
@@ -1833,13 +1844,13 @@ async function handleChat(req, res, body) {
   });
 
   child.on("error", (error) => {
-    activeRuns.delete(requestId);
+    deleteRunIfSame(requestId, runEntry);
     sendSse(res, "error", { message: `Failed to start ${agentId}: ${error.message}` });
-    res.end();
+    if (!res.writableEnded) res.end();
   });
 
   child.on("close", (code) => {
-    activeRuns.delete(requestId);
+    deleteRunIfSame(requestId, runEntry);
     if ((spec.mode === "claude-stream-json" || spec.mode === "opencode-json") && !skippingOversizedLine && lineBuffer.trim()) {
       processJsonLine(lineBuffer);
       lineBuffer = "";
@@ -2058,10 +2069,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/api/chat/abort") {
       const body = await readJsonBody(req);
-      const run = activeRuns.get(body.requestId);
+      const reqId = String(body.requestId || "").trim();
+      const run = reqId ? activeRuns.get(reqId) : null;
       if (run) {
         run.abort();
-        activeRuns.delete(body.requestId);
+        deleteRunIfSame(reqId, run);
       }
       sendJson(req, res, 200, { ok: true, aborted: Boolean(run) });
       return;
