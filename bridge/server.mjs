@@ -18,7 +18,17 @@
 import http from "node:http";
 import net from "node:net";
 import { execFile, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -92,11 +102,58 @@ function loadOrCreateBridgeToken() {
 
   const token = crypto.randomBytes(32).toString("hex");
   mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
-  writeFileSync(tokenFile, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+
+  if (!rotate) {
+    try {
+      const fd = openSync(tokenFile, "wx", 0o600);
+      try {
+        writeSync(fd, `${token}\n`, 0, "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        chmodSync(tokenFile, 0o600);
+      } catch {
+        /* ignore */
+      }
+      return { token, source: "created", file: tokenFile };
+    } catch (error) {
+      if (error?.code === "EEXIST") {
+        try {
+          const existing = readFileSync(tokenFile, "utf8").trim();
+          if (existing.length >= 16) {
+            return { token: existing, source: "file", file: tokenFile };
+          }
+        } catch {
+          /* fall through to atomic replace */
+        }
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  const tmpFile = `${tokenFile}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   try {
-    chmodSync(tokenFile, 0o600);
-  } catch {
-    /* ignore */
+    const fd = openSync(tmpFile, "wx", 0o600);
+    try {
+      writeSync(fd, `${token}\n`, 0, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      chmodSync(tmpFile, 0o600);
+    } catch {
+      /* ignore */
+    }
+    renameSync(tmpFile, tokenFile);
+  } catch (error) {
+    try {
+      unlinkSync(tmpFile);
+    } catch {
+      /* ignore */
+    }
+    throw error;
   }
   return { token, source: rotate ? "rotated" : "created", file: tokenFile };
 }
