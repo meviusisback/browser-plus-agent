@@ -769,6 +769,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === "DESCRIBE_ELEMENT") {
+    describeElement(message.tool, message.args || {}, message.tabId)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
   if (message?.type === "FOCUS_TAB") {
     focusTab(message.tabId, message.url)
       .then(sendResponse)
@@ -1038,6 +1045,115 @@ async function waitForTabLoad(tabId, timeoutMs = 8000) {
     const timer = setTimeout(finish, timeoutMs);
     chrome.tabs.onUpdated.addListener(onUpdated);
   });
+}
+
+async function describeElement(toolName, args, requestedTabId) {
+  if (toolName !== "click_element" && toolName !== "fill_field") {
+    return { ok: false };
+  }
+  const tab = await resolveTargetTab(requestedTabId);
+  if (!isInjectable(tab)) return { ok: false };
+
+  const idx = Number.isInteger(Number(args.index)) && Number(args.index) > 0 ? Number(args.index) : 0;
+  const selector = String(args.selector || "").trim();
+  const textMatch = String(args.text || "").trim().toLowerCase();
+  const labelQuery = String(args.label || args.name || "").trim().toLowerCase();
+
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      args: [toolName, idx, selector, textMatch, labelQuery],
+      func: (tool, indexArg, sel, txt, lbl) => {
+        const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
+        const isVis = (el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+
+        let target = null;
+        if (indexArg > 0) {
+          target = document.querySelector(`[data-bpa-idx="${indexArg}"]`);
+        }
+        if (!target && sel) {
+          try {
+            const matches = Array.from(document.querySelectorAll(sel));
+            target = matches.find(isVis) || matches[0] || null;
+          } catch {
+            target = null;
+          }
+        }
+        if (!target && tool === "click_element" && txt) {
+          const els = Array.from(
+            document.querySelectorAll(
+              'a, button, [role="button"], input[type="submit"], input[type="button"], summary',
+            ),
+          ).filter(isVis);
+          const labelsOf = (el) =>
+            [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("data-tooltip")]
+              .map((s) => String(s || "").trim().toLowerCase())
+              .filter(Boolean);
+          target =
+            els.find((el) => labelsOf(el).some((l) => l === txt)) ||
+            els.find((el) => labelsOf(el).some((l) => l.includes(txt))) ||
+            null;
+        }
+        if (!target && tool === "fill_field" && lbl) {
+          const inputs = document.querySelectorAll(
+            'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="textbox"]',
+          );
+          for (const el of inputs) {
+            if (!isVis(el)) continue;
+            const name = (el.name || "").toLowerCase();
+            const ph = (el.placeholder || "").toLowerCase();
+            const aria = (el.getAttribute("aria-label") || "").toLowerCase();
+            let textLbl = "";
+            if (el.id) {
+              const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+              if (l) textLbl = (l.innerText || "").toLowerCase();
+            }
+            if (name === lbl || textLbl.includes(lbl) || ph.includes(lbl) || aria.includes(lbl)) {
+              target = el;
+              break;
+            }
+          }
+        }
+        if (!target) return { ok: false };
+
+        const tagName = target.tagName.toLowerCase();
+        const inputType = tagName === "input" ? String(target.type || "text").toLowerCase() : "";
+        let assocLabel = "";
+        if (target.id) {
+          const l = document.querySelector(`label[for="${CSS.escape(target.id)}"]`);
+          if (l) assocLabel = collapse(l.innerText);
+        }
+        if (!assocLabel) {
+          const parentLbl = target.closest("label");
+          if (parentLbl) assocLabel = collapse(parentLbl.innerText);
+        }
+        const ariaLabel = collapse(target.getAttribute("aria-label") || "");
+        const visibleText = collapse(
+          tagName === "input" || tagName === "textarea"
+            ? target.placeholder || target.name || ""
+            : target.innerText || target.textContent || "",
+        );
+        const label = (assocLabel || ariaLabel || visibleText || target.name || "").slice(0, 80);
+        const href = tagName === "a" ? String(target.getAttribute("href") || "").slice(0, 160) : "";
+
+        return {
+          ok: true,
+          tagName,
+          inputType,
+          label,
+          ariaLabel: ariaLabel.slice(0, 80),
+          text: visibleText.slice(0, 80),
+          href,
+        };
+      },
+    });
+    return res?.[0]?.result || { ok: false };
+  } catch {
+    return { ok: false };
+  }
 }
 
 async function executeBrowserTool(toolName, args, requestedTabId) {

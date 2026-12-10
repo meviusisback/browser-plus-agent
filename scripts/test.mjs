@@ -13,6 +13,7 @@ import {
   DEFAULTS,
   agentSupportsProfiles,
   formatTag,
+  formatToolActionSummary,
   getAgentProfileKind,
   isLoopbackUrl,
   normalizeOllamaNumCtx,
@@ -178,5 +179,44 @@ describe("loopback URL helper (lib/config.js)", () => {
     assert.equal(isLoopbackUrl("https://app.t3.codes"), false);
     assert.equal(isLoopbackUrl("http://192.168.1.10:3773"), false);
     assert.equal(isLoopbackUrl("file:///etc/passwd"), false);
+  });
+});
+
+describe("tool confirmation summary (M2)", () => {
+  it("shows index and resolved element label for click_element", () => {
+    const withResolved = formatToolActionSummary(
+      "click_element",
+      { index: 7 },
+      { ok: true, tagName: "button", label: "Confirm transfer" },
+    );
+    assert.ok(withResolved.summary.includes("#7"), withResolved.summary);
+    assert.ok(withResolved.summary.includes("Confirm transfer"), withResolved.summary);
+    assert.ok(!withResolved.summary.includes("unspecified"));
+
+    const withoutResolved = formatToolActionSummary("click_element", { index: 7 }, null);
+    assert.ok(withoutResolved.summary.includes("#7"), withoutResolved.summary);
+    assert.ok(withoutResolved.detail.includes('"index":7'), withoutResolved.detail);
+  });
+
+  it("shows index, field description, and value for fill_field", () => {
+    const withResolved = formatToolActionSummary(
+      "fill_field",
+      { index: 3, value: "x" },
+      { ok: true, tagName: "input", inputType: "email", label: "Email" },
+    );
+    assert.ok(withResolved.summary.includes("#3"), withResolved.summary);
+    assert.ok(withResolved.summary.includes("Email"), withResolved.summary);
+    assert.ok(withResolved.detail.includes("Value: x"), withResolved.detail);
+
+    const withoutResolved = formatToolActionSummary("fill_field", { index: 3, value: "x" }, null);
+    assert.ok(withoutResolved.summary.includes("#3"), withoutResolved.summary);
+    assert.ok(withoutResolved.detail.includes("Value: x"), withoutResolved.detail);
+    assert.ok(withoutResolved.detail.includes('"index":3'), withoutResolved.detail);
+  });
+
+  it("never renders unspecified or empty detail when unresolved", () => {
+    const emptyClick = formatToolActionSummary("click_element", {}, null);
+    assert.ok(!emptyClick.summary.includes("unspecified"));
+    assert.ok(emptyClick.detail.includes("{}"));
   });
 });

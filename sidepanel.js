@@ -18,6 +18,7 @@ import {
   USER_PROFILE_KEY,
   agentSupportsProfiles,
   formatTag,
+  formatToolActionSummary,
   formatUserProfile,
   getAgentProfileKind,
 } from "./lib/config.js";
@@ -1924,41 +1925,6 @@ function sanitizeUntrustedBlock(text) {
   );
 }
 
-function formatToolActionSummary(tool, args = {}) {
-  if (tool === "get_active_page") {
-    return {
-      summary: "Read active page text and form values",
-      detail: "",
-    };
-  }
-  if (tool === "navigate_tab") {
-    const dest = String(args.url || "").trim() || "(no URL)";
-    return {
-      summary: args.newTab ? `Open new tab: ${dest}` : `Navigate active tab to: ${dest}`,
-      detail: "",
-    };
-  }
-  if (tool === "click_element") {
-    const target = args.text ? `"${String(args.text).slice(0, 120)}"` : args.selector || "(unspecified)";
-    return {
-      summary: `Click element ${target}`,
-      detail: args.selector && args.text ? `Selector: ${args.selector}` : "",
-    };
-  }
-  if (tool === "fill_field") {
-    const field = args.label || args.name || args.selector || "form field";
-    const val = String(args.value ?? "");
-    return {
-      summary: `Fill "${String(field).slice(0, 80)}"`,
-      detail: `Value: ${val.slice(0, 240)}${val.length > 240 ? "…" : ""}`,
-    };
-  }
-  return {
-    summary: `Run browser action: ${tool}`,
-    detail: JSON.stringify(args || {}, null, 2).slice(0, 240),
-  };
-}
-
 function resolveToolConfirmation(allowed, reason = "") {
   const pending = state.pendingToolConfirm;
   state.pendingToolConfirm = null;
@@ -1966,12 +1932,24 @@ function resolveToolConfirmation(allowed, reason = "") {
   if (pending) pending.resolve({ allowed: Boolean(allowed), reason });
 }
 
-function requestToolConfirmation({ tool, args }) {
+async function requestToolConfirmation({ tool, args }) {
   if (!ui.toolConfirmBar) {
-    return Promise.resolve({ allowed: false, reason: "Confirmation UI unavailable." });
+    return { allowed: false, reason: "Confirmation UI unavailable." };
   }
   if (state.pendingToolConfirm) {
     resolveToolConfirmation(false, "Superseded by another action.");
+  }
+
+  let resolved = null;
+  if (tool === "click_element" || tool === "fill_field") {
+    resolved = await chrome.runtime
+      .sendMessage({
+        type: "DESCRIBE_ELEMENT",
+        tool,
+        args: args || {},
+        tabId: state.activeTab?.tabId,
+      })
+      .catch(() => null);
   }
 
   let originLabel = "active tab";
@@ -1980,7 +1958,7 @@ function requestToolConfirmation({ tool, args }) {
   } catch {
     /* keep default */
   }
-  const { summary, detail } = formatToolActionSummary(tool, args);
+  const { summary, detail } = formatToolActionSummary(tool, args, resolved);
   if (ui.toolConfirmOrigin) ui.toolConfirmOrigin.textContent = originLabel;
   if (ui.toolConfirmSummary) ui.toolConfirmSummary.textContent = summary;
   if (ui.toolConfirmDetail) {
