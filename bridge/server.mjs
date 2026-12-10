@@ -100,8 +100,29 @@ function loadOrCreateBridgeToken() {
   return { token, source: rotate ? "rotated" : "created", file: tokenFile };
 }
 
-const BRIDGE_AUTH = loadOrCreateBridgeToken();
-const BRIDGE_TOKEN_BUF = Buffer.from(BRIDGE_AUTH.token, "utf8");
+function isPortInUse(port, host) {
+  return new Promise((resolve) => {
+    const tester = net.createServer();
+    tester.unref();
+    tester.once("error", (err) => {
+      resolve(Boolean(err && err.code === "EADDRINUSE"));
+    });
+    tester.once("listening", () => {
+      tester.close(() => resolve(false));
+    });
+    tester.listen(port, host);
+  });
+}
+
+if (process.argv.includes("--rotate-token") && (await isPortInUse(PORT, HOST))) {
+  console.error(
+    `Error: Bridge is already listening on http://${HOST}:${PORT}. Stop the running bridge before running --rotate-token so the live process and token file stay in sync.`,
+  );
+  process.exit(1);
+}
+
+let BRIDGE_AUTH = loadOrCreateBridgeToken();
+let BRIDGE_TOKEN_BUF = Buffer.from(BRIDGE_AUTH.token, "utf8");
 
 /** Extra binary directories that non-login shells / desktop launchers often omit from PATH. */
 const EXTRA_BIN_DIRS = [
@@ -1946,6 +1967,27 @@ server.listen(PORT, HOST, () => {
   // Background warm discovery cache on bridge startup.
   getDiscovery().catch(() => {});
 });
+
+if (process.platform !== "win32") {
+  process.on("SIGHUP", () => {
+    if (!BRIDGE_AUTH.file) {
+      console.log("SIGHUP received, but bridge token is loaded from BPA_BRIDGE_TOKEN env var.");
+      return;
+    }
+    try {
+      const reloaded = readFileSync(BRIDGE_AUTH.file, "utf8").trim();
+      if (reloaded.length < 16) {
+        console.warn("SIGHUP ignored: token file must be at least 16 characters.");
+        return;
+      }
+      BRIDGE_AUTH = { ...BRIDGE_AUTH, token: reloaded, source: "reloaded" };
+      BRIDGE_TOKEN_BUF = Buffer.from(reloaded, "utf8");
+      console.log(`Bridge auth token reloaded live from ${BRIDGE_AUTH.file}.`);
+    } catch (error) {
+      console.warn(`SIGHUP failed to reload token file: ${error.message}`);
+    }
+  });
+}
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {

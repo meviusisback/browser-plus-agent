@@ -6,6 +6,14 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 import { escapeHtml, renderMarkdownLite } from "../lib/markdown.js";
 import {
@@ -218,5 +226,35 @@ describe("tool confirmation summary (M2)", () => {
     const emptyClick = formatToolActionSummary("click_element", {}, null);
     assert.ok(!emptyClick.summary.includes("unspecified"));
     assert.ok(emptyClick.detail.includes("{}"));
+  });
+});
+
+describe("bridge token rotation (L1)", () => {
+  it("refuses --rotate-token without modifying token file when port is already in use", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bpa-l1-"));
+    const tokenFile = path.join(tmpDir, "bridge.token");
+    const originalToken = "a".repeat(64);
+    writeFileSync(tokenFile, `${originalToken}\n`, { mode: 0o600 });
+
+    const blocker = net.createServer();
+    await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+    const { port } = blocker.address();
+
+    try {
+      const res = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "bridge", "server.mjs"), "--rotate-token"],
+        {
+          env: { ...process.env, PORT: String(port), BPA_BRIDGE_TOKEN_FILE: tokenFile },
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      assert.notEqual(res.status, 0, "expected non-zero exit when port is in use");
+      assert.equal(readFileSync(tokenFile, "utf8").trim(), originalToken, "token file must not be modified");
+    } finally {
+      blocker.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
