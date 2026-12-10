@@ -14,7 +14,16 @@
  * restarts and T3 Code loading after the event happened.
  */
 
-import { ACTIVE_TAB_KEY, DEFAULTS, isLoopbackUrl, isT3Url } from "./lib/config.js";
+import {
+  ACTIVE_TAB_KEY,
+  ALLOWED_FILL_INPUT_TYPES,
+  DEFAULTS,
+  SENSITIVE_AUTOCOMPLETE_SOURCE,
+  SENSITIVE_FIELD_NAME_SOURCE,
+  SENSITIVE_NUMERIC_CODE_SOURCE,
+  isLoopbackUrl,
+  isT3Url,
+} from "./lib/config.js";
 
 /** Schemes that are browser internals and never useful as context. */
 const INTERNAL_URL = /^(chrome|edge|about|brave|opera|vivaldi|devtools|chrome-extension|moz-extension|view-source):/i;
@@ -916,12 +925,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // Live page snapshot extractor (runs in active tab on send)
 // ---------------------------------------------------------------------------
 
-/** Shared sensitive-field patterns reused by both extractTabContext and fill_field. */
-const SENSITIVE_AUTOCOMPLETE_SOURCE =
-  "(?:^|\\s)(?:current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)(?:\\s|$)";
-const SENSITIVE_FIELD_NAME_SOURCE =
-  "\\b(password|passwd|passcode|secret|api[_ -]?key|token|ssn|cvv|cvc|card[_ -]?number)\\b";
-
 async function extractTabContext(requestedTabId, { compact = false } = {}) {
   let tab = null;
   if (typeof requestedTabId === "number") {
@@ -940,11 +943,31 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
 
   const results = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    args: [maxText, maxFields, maxInteractive, SENSITIVE_AUTOCOMPLETE_SOURCE, SENSITIVE_FIELD_NAME_SOURCE],
-    func: (MAX_TEXT, MAX_FIELDS, MAX_INTERACTIVE, acSource, nameSource) => {
+    args: [
+      maxText,
+      maxFields,
+      maxInteractive,
+      SENSITIVE_AUTOCOMPLETE_SOURCE,
+      SENSITIVE_FIELD_NAME_SOURCE,
+      SENSITIVE_NUMERIC_CODE_SOURCE,
+    ],
+    func: (MAX_TEXT, MAX_FIELDS, MAX_INTERACTIVE, acSource, nameSource, numericCodeSource) => {
       const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
       const sensitiveAcRe = new RegExp(acSource);
       const sensitiveNameRe = new RegExp(nameSource, "i");
+      const sensitiveNumericRe = new RegExp(numericCodeSource, "i");
+      const isSensitiveEl = (el, type, labelText) => {
+        const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+        const inputMode = String(el.getAttribute("inputmode") || "").toLowerCase();
+        const ctx = `${el.name || ""} ${el.id || ""} ${labelText || ""} ${el.getAttribute("aria-label") || ""} ${el.placeholder || ""}`;
+        return (
+          type === "password" ||
+          type === "hidden" ||
+          sensitiveAcRe.test(ac) ||
+          sensitiveNameRe.test(ctx) ||
+          (inputMode === "numeric" && sensitiveNumericRe.test(ctx))
+        );
+      };
 
       const selection = collapse(window.getSelection?.()?.toString()).slice(0, 1000);
 
@@ -975,11 +998,7 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
         }
         label = label || collapse(el.getAttribute("aria-label") || el.placeholder || el.name || el.innerText);
 
-        const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
-        const sensitiveField =
-          type === "password" ||
-          sensitiveAcRe.test(ac) ||
-          sensitiveNameRe.test(`${el.name || ""} ${el.id || ""} ${label}`);
+        const sensitiveField = isSensitiveEl(el, type, label);
 
         let value = "";
         if (sensitiveField) {
@@ -1050,11 +1069,7 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
           );
         if (!lbl && tag !== "input" && tag !== "textarea" && tag !== "select") continue;
 
-        const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
-        const sensitive =
-          type === "password" ||
-          sensitiveAcRe.test(ac) ||
-          sensitiveNameRe.test(`${el.name || ""} ${el.id || ""} ${lbl}`);
+        const sensitive = isSensitiveEl(el, type, lbl);
 
         let val = "";
         if (tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable) {
@@ -1395,11 +1410,22 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
     const value = String(args.value ?? "");
     const res = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      args: [idx, selector, labelQuery, value, SENSITIVE_AUTOCOMPLETE_SOURCE, SENSITIVE_FIELD_NAME_SOURCE],
-      func: (indexArg, sel, lbl, val, acSource, nameSource) => {
+      args: [
+        idx,
+        selector,
+        labelQuery,
+        value,
+        SENSITIVE_AUTOCOMPLETE_SOURCE,
+        SENSITIVE_FIELD_NAME_SOURCE,
+        SENSITIVE_NUMERIC_CODE_SOURCE,
+        ALLOWED_FILL_INPUT_TYPES,
+      ],
+      func: (indexArg, sel, lbl, val, acSource, nameSource, numericCodeSource, allowedInputTypes) => {
         const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
         const sensitiveAcRe = new RegExp(acSource);
         const sensitiveNameRe = new RegExp(nameSource, "i");
+        const sensitiveNumericRe = new RegExp(numericCodeSource, "i");
+        const allowedTypes = new Set(allowedInputTypes);
         const isVis = (el) => {
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
@@ -1449,14 +1475,29 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
           target.getAttribute("aria-label") || "",
           target.placeholder || "",
         ].join(" ");
+        const isEditableControl =
+          target.isContentEditable ||
+          target instanceof HTMLSelectElement ||
+          target instanceof HTMLTextAreaElement ||
+          (target instanceof HTMLInputElement &&
+            allowedTypes.has(String(target.type || "text").toLowerCase()));
+        if (!isEditableControl) {
+          return {
+            ok: false,
+            error: "Refusing to fill non-textual input or unsupported element type.",
+          };
+        }
+
         const ac = String(target.getAttribute("autocomplete") || "").toLowerCase();
+        const inputMode = String(target.getAttribute("inputmode") || "").toLowerCase();
         if (
           target.type === "password" ||
           target.type === "hidden" ||
           sensitiveAcRe.test(ac) ||
-          sensitiveNameRe.test(labelContext)
+          sensitiveNameRe.test(labelContext) ||
+          (inputMode === "numeric" && sensitiveNumericRe.test(labelContext))
         ) {
-          return { ok: false, error: "Refusing to auto-fill sensitive password/payment fields." };
+          return { ok: false, error: "Refusing to auto-fill sensitive password/OTP/payment fields." };
         }
         target.scrollIntoView({ block: "center", behavior: "instant" });
         target.focus();

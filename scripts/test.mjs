@@ -27,6 +27,7 @@ import {
   isLoopbackBridge,
   isLoopbackUrl,
   isPlaintextRemoteUrl,
+  isSensitiveFieldMeta,
   normalizeOllamaNumCtx,
   sanitizeTabTitle,
   sanitizeTabUrl,
@@ -246,6 +247,24 @@ describe("tool confirmation summary (M2)", () => {
     const emptyClick = formatToolActionSummary("click_element", {}, null);
     assert.ok(!emptyClick.summary.includes("unspecified"));
     assert.ok(emptyClick.detail.includes("{}"));
+  });
+});
+
+describe("sensitive field detection (L9)", () => {
+  it("flags otp, pin, totp, mfa, iban, routing, account_number, csc, and numeric codes", () => {
+    for (const name of ["otp", "pin", "totp", "mfa", "security_code", "iban", "routing", "account_number", "csc"]) {
+      assert.equal(
+        isSensitiveFieldMeta({ type: "text", context: name }),
+        true,
+        `expected ${name} to be sensitive`,
+      );
+    }
+    assert.equal(
+      isSensitiveFieldMeta({ type: "text", inputMode: "numeric", context: "Enter 6-digit verification code" }),
+      true,
+    );
+    assert.equal(isSensitiveFieldMeta({ type: "text", context: "firstName" }), false);
+    assert.equal(isSensitiveFieldMeta({ type: "email", context: "email" }), false);
   });
 });
 
