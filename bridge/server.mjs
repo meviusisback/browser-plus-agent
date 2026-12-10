@@ -252,6 +252,7 @@ let opencodeServerWanted = false;
 
 /** Track the currently preloaded agent so switching agents closes the previous one. */
 let currentWarmed = { agentId: "", model: "", ollamaUrl: "" };
+let warmupQueue = Promise.resolve();
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -381,7 +382,16 @@ async function ensureOpenCodeServer() {
   return opencodeServerBoot;
 }
 
-async function warmupAgent({ agentId, model }) {
+function warmupAgent(params) {
+  const run = warmupQueue.then(
+    () => runWarmupAgent(params),
+    () => runWarmupAgent(params),
+  );
+  warmupQueue = run.catch(() => {});
+  return run;
+}
+
+async function runWarmupAgent({ agentId, model }) {
   const nextAgentId = String(agentId || "").trim();
 
   // Always make sure browse relay is alive if browse is installed.
