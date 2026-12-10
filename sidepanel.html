@@ -12,7 +12,6 @@
     <!-- Ultra-lean top toolbar -->
     <header class="toolbar" id="toolbar">
       <div class="brand" title="Browse Plus Agent">
-        <img src="icons/icon48.png" width="18" height="18" alt="" />
         <span class="brand-name">Browse Plus</span>
         <span class="sync-dot" id="syncDot" title="Connection status"></span>
       </div>
@@ -94,6 +93,30 @@
         </div>
 
         <div class="composer-wrap">
+          <div class="tab-context" id="tabContext">
+            <span class="tab-dot" id="tabDot"></span>
+            <span class="tab-context-label" id="tabContextText"></span>
+            <button
+              type="button"
+              class="tab-page-btn"
+              id="pageContextToggle"
+              title="Include live page text and visible form fields"
+            >
+              +Page
+            </button>
+            <button
+              type="button"
+              class="tab-page-btn"
+              id="profileContextToggle"
+              title="Attach saved personal details for this message only"
+              hidden
+            >
+              +Profile
+            </button>
+            <button type="button" class="tab-context-btn" id="tabContextToggle" title="Attach active tab">
+              Attach tab
+            </button>
+          </div>
           <form class="composer-box" id="chatForm">
             <!-- Compact curved agent, model & reasoning bar docked at top of composer -->
             <div class="composer-top">
@@ -204,38 +227,20 @@
               placeholder="Ask anything or tell Browse what to do..."
             ></textarea>
             <div class="composer-footer">
-              <div class="tab-context" id="tabContext">
-                <span class="tab-dot" id="tabDot"></span>
-                <span class="tab-context-label" id="tabContextText"></span>
-                <button
-                  type="button"
-                  class="tab-page-btn"
-                  id="pageContextToggle"
-                  title="Include live page text and visible form fields"
-                >
-                  +Page
-                </button>
-                <button
-                  type="button"
-                  class="tab-page-btn"
-                  id="profileContextToggle"
-                  title="Attach saved personal details for this message only"
-                  hidden
-                >
-                  +Profile
-                </button>
-                <button type="button" class="tab-context-btn" id="tabContextToggle" title="Attach active tab">
-                  + Attach tab
-                </button>
-              </div>
               <div class="composer-actions">
                 <label class="switch" title="Automatically attach the active tab on tab switch">
                   <input type="checkbox" id="autoSync" />
                   <span class="switch-track"><span class="switch-thumb"></span></span>
                   <span class="switch-label">Auto</span>
                 </label>
-                <button type="submit" class="btn btn-primary send-btn" id="sendBtn" aria-label="Send message">
-                  Send
+                <button type="submit" class="btn btn-primary send-btn" id="sendBtn" aria-label="Send message" title="Send message">
+                  <svg class="send-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 18V6" />
+                    <path d="m6.5 11.5 5.5-5.5 5.5 5.5" />
+                  </svg>
+                  <svg class="stop-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6.5" y="6.5" width="11" height="11" rx="2.2" />
+                  </svg>
                 </button>
               </div>
             </div>

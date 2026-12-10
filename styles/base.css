@@ -16,6 +16,22 @@
   src: url("./fonts/plus-jakarta-var.woff2") format("woff2-variations");
 }
 
+@font-face {
+  font-family: "Oswald";
+  font-style: normal;
+  font-weight: 200 700;
+  font-display: swap;
+  src: url("./fonts/oswald-var.woff2") format("woff2-variations");
+}
+
+@font-face {
+  font-family: "TikTok Sans";
+  font-style: normal;
+  font-weight: 300 900;
+  font-display: swap;
+  src: url("./fonts/tiktok-sans-var.woff2") format("woff2-variations");
+}
+
 :root {
   color-scheme: light;
 
@@ -74,7 +90,7 @@
   --rounded-full: 9999px;
 
   /* Typography */
-  --font: "Inter", "Adwaita Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font: "TikTok Sans", "Inter", "Adwaita Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --display: "Plus Jakarta Sans", "Inter", "Adwaita Sans", ui-sans-serif, system-ui, sans-serif;
   --serif: var(--display);
   --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "Adwaita Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

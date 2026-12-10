@@ -13,6 +13,18 @@ Font Provenance
   Source: https://github.com/tokotype/PlusJakartaSans / Google Fonts
   License: SIL Open Font License 1.1 (OFL-1.1)
 
+- `oswald-var.woff2`
+  Font: Oswald (variable font, Latin subset)
+  Author: Vernon Adams, Kalapi Gajjar, Cyreal (The Oswald Project Authors)
+  Source: https://github.com/googlefonts/OswaldFont / Google Fonts
+  License: SIL Open Font License 1.1 (OFL-1.1)
+
+- `tiktok-sans-var.woff2`
+  Font: TikTok Sans (variable font, Latin subset)
+  Author: The TikTok Sans Project Authors
+  Source: https://github.com/tiktok/TikTokSans / Google Fonts
+  License: SIL Open Font License 1.1 (OFL-1.1)
+
 --------------------------------------------------------------------------------
 
 SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007

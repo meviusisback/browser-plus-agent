@@ -813,7 +813,7 @@ function renderTabContext() {
   } else {
     ui.tabContextText.textContent = "";
     delete ui.tabContextText.dataset.tooltip;
-    ui.tabContextToggle.textContent = "+ Attach tab";
+    ui.tabContextToggle.textContent = "Attach tab";
     ui.tabContextToggle.dataset.tooltip = "Attach active browser tab";
     ui.tabContextToggle.removeAttribute("title");
   }
@@ -2432,8 +2432,9 @@ function disconnectAgentRunPort() {
 
 function setStreaming(streaming) {
   state.streaming = streaming;
-  ui.sendBtn.textContent = streaming ? "Stop" : "Send";
   ui.sendBtn.classList.toggle("is-stop", streaming);
+  ui.sendBtn.setAttribute("aria-label", streaming ? "Stop response" : "Send message");
+  ui.sendBtn.title = streaming ? "Stop response" : "Send message";
   // Keep focus and stray keystrokes out of the side panel composer while an agent drives the page.
   ui.chatInput.readOnly = Boolean(streaming);
   if (streaming) ui.chatInput.blur();
