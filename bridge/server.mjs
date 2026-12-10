@@ -141,15 +141,34 @@ const EXTRA_BIN_DIRS = [
 function buildEnv() {
   const existing = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   const merged = Array.from(new Set([...EXTRA_BIN_DIRS, ...existing]));
-  return {
+  const env = {
     ...process.env,
     PATH: merged.join(path.delimiter),
     NO_COLOR: "1",
     FORCE_COLOR: "0",
   };
+  // Never leak bridge credentials into spawned agent or discovery child processes.
+  delete env.BPA_BRIDGE_TOKEN;
+  delete env.BPA_BRIDGE_TOKEN_FILE;
+  delete env.OPENCODE_PASSWORD;
+  delete env.OPENCODE_SERVER_PASSWORD;
+  return env;
 }
 
 const RUNTIME_ENV = buildEnv();
+
+function buildChildEnv({ includeOpenCodePassword = false } = {}) {
+  const env = { ...RUNTIME_ENV };
+  delete env.BPA_BRIDGE_TOKEN;
+  delete env.BPA_BRIDGE_TOKEN_FILE;
+  if (includeOpenCodePassword) {
+    env.OPENCODE_PASSWORD = OPENCODE_BRIDGE_PASSWORD;
+  } else {
+    delete env.OPENCODE_PASSWORD;
+    delete env.OPENCODE_SERVER_PASSWORD;
+  }
+  return env;
+}
 
 /** Track in-flight chat processes so the UI can abort them cleanly. */
 const activeRuns = new Map();
@@ -1546,9 +1565,7 @@ async function handleChat(req, res, body) {
 
   // Never accept cwd from HTTP request bodies.
   const cwd = HOME;
-  const childEnv = useOpenCodeServer
-    ? { ...RUNTIME_ENV, OPENCODE_PASSWORD: OPENCODE_BRIDGE_PASSWORD }
-    : RUNTIME_ENV;
+  const childEnv = buildChildEnv({ includeOpenCodePassword: useOpenCodeServer });
   const hasStdin = typeof spec.stdin === "string";
   const child = spawn(spec.bin, spec.args, {
     cwd,
