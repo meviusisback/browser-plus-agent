@@ -184,6 +184,8 @@ const state = {
   attachProfile: false,
   messages: [],
   sessionId: "",
+  sessionAgentId: "",
+  sessionProfile: "",
   streaming: false,
   abortController: null,
   activeRequestId: "",
@@ -246,6 +248,8 @@ async function init() {
         (savedSession.profile || "") === getAgentProfile(state.settings.activeAgent)
       ) {
         state.sessionId = savedSession.sessionId;
+        state.sessionAgentId = savedSession.agentId || "";
+        state.sessionProfile = savedSession.profile || "";
       }
     }
   } catch (error) {
@@ -422,7 +426,7 @@ function bindEvents() {
   ui.newChat.addEventListener("click", () => {
     abortActiveStream();
     state.messages = [];
-    state.sessionId = "";
+    clearActiveSessionId();
     clearLastSession();
     ui.chatMessages.innerHTML = "";
     renderMessages();
@@ -1215,7 +1219,7 @@ async function applyProfileChoice(rawProfile) {
     [agentId]: { ...prev, profile },
   };
   if (changed) {
-    state.sessionId = "";
+    clearActiveSessionId();
     saveLastSession();
   }
   await chrome.storage.sync.set({ configuredAgents: state.settings.configuredAgents });
@@ -1462,7 +1466,7 @@ function renderAgentSelect() {
       closePopovers();
       if (state.settings.activeAgent === agent.id) return;
       state.settings.activeAgent = agent.id;
-      state.sessionId = "";
+      clearActiveSessionId();
       await chrome.storage.sync.set({ activeAgent: agent.id });
       saveLastSession();
       renderAgentSelect();
@@ -1740,7 +1744,7 @@ function renderMessageActions(container, msg, index) {
       makeMsgActionButton("edit", "Edit", "Edit prompt and branch from here", () => {
         if (state.streaming) abortActiveStream();
         state.messages = state.messages.slice(0, index);
-        state.sessionId = "";
+        clearActiveSessionId();
         saveLastSession();
         ui.chatInput.value = msg.text || "";
         autoSizeInput();
@@ -1759,7 +1763,7 @@ function renderMessageActions(container, msg, index) {
         const prevPrompt = userIdx >= 0 ? state.messages[userIdx]?.text : "";
         if (!prevPrompt) return;
         state.messages = state.messages.slice(0, userIdx);
-        state.sessionId = "";
+        clearActiveSessionId();
         saveLastSession();
         renderMessages();
         ui.chatInput.value = prevPrompt;
@@ -1772,7 +1776,7 @@ function renderMessageActions(container, msg, index) {
     makeMsgActionButton("fork", "Fork", "Fork conversation from this message", () => {
       if (state.streaming) abortActiveStream();
       state.messages = state.messages.slice(0, index + 1);
-      state.sessionId = "";
+      clearActiveSessionId();
       saveLastSession();
       renderMessages();
       ui.chatInput.focus();
@@ -2021,7 +2025,8 @@ async function buildOptimizedPrompt(rawPrompt, agentId, { includeProfile = false
 
   // When continuing from a forked/edited branch without a backend session ID, carry recent prior turns.
   const isDirectApi = Boolean(agent?.directApi);
-  if (!isDirectApi && !state.sessionId && state.messages.length > 0) {
+  const boundSessionId = getBoundSessionId(agentId, getAgentProfile(agentId));
+  if (!isDirectApi && !boundSessionId && state.messages.length > 0) {
     const prior = state.messages
       .filter((m) => !m.isError && m.text && !m.streaming)
       .slice(-8)
@@ -2051,6 +2056,11 @@ async function sendMessage() {
   const activeProfile = agentSupportsProfiles(agentId, state.discoveredAgents)
     ? savedAgent.profile || ""
     : "";
+  // Bind session IDs strictly to their owning agent + profile (clear on automatic fallback).
+  if (state.sessionId && (state.sessionAgentId !== agentId || state.sessionProfile !== activeProfile)) {
+    clearActiveSessionId();
+  }
+  const activeSessionId = getBoundSessionId(agentId, activeProfile);
   const modelShort = savedAgent.model ? formatModelShort(savedAgent.model) : "";
 
   const includeProfile = Boolean(state.attachProfile);
@@ -2127,7 +2137,7 @@ async function sendMessage() {
         },
         onConfirmTool: requestToolConfirmation,
       });
-      if (result?.sessionId) state.sessionId = result.sessionId;
+      if (result?.sessionId) setActiveSessionId(result.sessionId, agentId, activeProfile);
       assistantMsg.status = "";
       if (!assistantMsg.text) assistantMsg.text = "(Done.)";
     } catch (error) {
@@ -2210,7 +2220,7 @@ async function sendMessage() {
         requestId,
         agentId,
         message: finalPrompt,
-        sessionId: state.sessionId,
+        sessionId: activeSessionId,
         model: savedAgent.model || "",
         profile: activeProfile,
         ollamaNumCtx: state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx,
@@ -2269,7 +2279,7 @@ async function sendMessage() {
           assistantMsg.status = payload.text;
           renderMessages();
         } else if (eventName === "done") {
-          if (payload.sessionId) state.sessionId = payload.sessionId;
+          if (payload.sessionId) setActiveSessionId(payload.sessionId, agentId, activeProfile);
           assistantMsg.status = "";
           assistantMsg.streaming = false;
           if (!assistantMsg.text) assistantMsg.text = "(No text output returned.)";
@@ -2301,18 +2311,39 @@ async function sendMessage() {
   }
 }
 
+function clearActiveSessionId() {
+  state.sessionId = "";
+  state.sessionAgentId = "";
+  state.sessionProfile = "";
+}
+
+function setActiveSessionId(sessionId, agentId, profile = "") {
+  state.sessionId = String(sessionId || "").trim();
+  state.sessionAgentId = state.sessionId ? String(agentId || "") : "";
+  state.sessionProfile = state.sessionId ? String(profile || "") : "";
+}
+
+function getBoundSessionId(agentId, profile = "") {
+  if (!state.sessionId) return "";
+  if (state.sessionAgentId !== agentId || state.sessionProfile !== String(profile || "")) {
+    return "";
+  }
+  return state.sessionId;
+}
+
 function saveLastSession() {
   if (state.messages.length === 0) {
     clearLastSession();
     return;
   }
   const activeAgentId = getEffectiveActiveAgentId();
+  const activeProfile = agentSupportsProfiles(activeAgentId, state.discoveredAgents)
+    ? getAgentProfile(activeAgentId)
+    : "";
   const payload = {
     agentId: activeAgentId,
-    profile: agentSupportsProfiles(activeAgentId, state.discoveredAgents)
-      ? getAgentProfile(activeAgentId)
-      : "",
-    sessionId: state.sessionId || "",
+    profile: activeProfile,
+    sessionId: getBoundSessionId(activeAgentId, activeProfile),
     messages: state.messages.slice(-MAX_SAVED_MESSAGES).map((m) => ({
       role: m.role,
       agentId: m.agentId || "",
