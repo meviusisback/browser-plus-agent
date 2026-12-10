@@ -474,6 +474,18 @@ function configuredT3Origin() {
   }
 }
 
+function isTrustedExtensionPage(sender) {
+  const extOrigin = new URL(SELF_EXT_PREFIX).origin;
+  return (
+    Boolean(sender) &&
+    sender.id === chrome.runtime.id &&
+    !sender.tab &&
+    sender.origin === extOrigin &&
+    typeof sender.url === "string" &&
+    sender.url.startsWith(SELF_EXT_PREFIX)
+  );
+}
+
 function isTrustedEmbedContentSender(sender) {
   if (sender?.id !== chrome.runtime.id) return false;
   if (settings.mode !== "embed") return false;
@@ -505,7 +517,7 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 
   if (port.name !== "embed-panel") return;
-  if (port.sender?.id !== chrome.runtime.id || port.sender?.tab) {
+  if (!isTrustedExtensionPage(port.sender)) {
     port.disconnect();
     return;
   }
@@ -808,7 +820,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   // Only accept privileged runtime messages from this extension's own pages (never content scripts).
-  if (sender?.id !== chrome.runtime.id || sender?.tab) {
+  if (!isTrustedExtensionPage(sender)) {
     return false;
   }
 
