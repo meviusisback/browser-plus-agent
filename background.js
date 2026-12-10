@@ -35,6 +35,9 @@ const BLANK_TAB_URL = /^(about:blank|(chrome|edge|brave|opera|vivaldi):\/\/(newt
 const AGENT_RUN_KEY = "browsePlusAgentRun";
 const UPGRADED_COOKIES_KEY = "upgradedT3Cookies";
 const COOKIE_RESTORE_ALARM = "restoreT3CookiesFallback";
+const HISTORY_PURGE_ALARM = "purgeExpiredChatHistory";
+const LAST_SESSION_KEY = "lastChatSession";
+const CHAT_HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
 const EMBED_DNR_RULE_ID = 1001;
 const EMBED_CONTENT_SCRIPT_ID = "t3-embed-content";
 const sessionStorageArea = chrome.storage.session || chrome.storage.local;
@@ -583,7 +586,39 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+async function purgeExpiredChatHistory() {
+  try {
+    const stored = await chrome.storage.local.get(LAST_SESSION_KEY);
+    const session = stored?.[LAST_SESSION_KEY];
+    if (!session) return;
+    const expired =
+      !settings.persistChatHistory ||
+      !session.updatedAt ||
+      Date.now() - Number(session.updatedAt) > CHAT_HISTORY_TTL_MS;
+    if (expired) {
+      await chrome.storage.local.remove(LAST_SESSION_KEY);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function ensureHistoryPurgeAlarm() {
+  if (!chrome.alarms?.create) return;
+  try {
+    chrome.alarms.create(HISTORY_PURGE_ALARM, { periodInMinutes: 60 });
+  } catch {
+    /* ignore */
+  }
+}
+
 chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm?.name === HISTORY_PURGE_ALARM) {
+    loadSettings()
+      .then(() => purgeExpiredChatHistory())
+      .catch(() => {});
+    return;
+  }
   if (alarm?.name !== COOKIE_RESTORE_ALARM) return;
   loadSettings()
     .then(async () => {
@@ -1580,8 +1615,10 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
 }
 
 // Restore settings and sync extension-scoped embed rules when the worker wakes up.
+ensureHistoryPurgeAlarm();
 loadSettings().then(async () => {
   await syncEmbedDnrRules();
   await syncEmbedContentScript();
+  await purgeExpiredChatHistory();
   if (!isEmbedSessionActive()) await restoreT3Cookies();
 });
