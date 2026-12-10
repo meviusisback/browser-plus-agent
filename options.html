@@ -535,6 +535,16 @@
           </div>
 
           <div class="field field-full">
+            <label class="checkbox-row" for="allowRemoteEmbedCookies">
+              <input type="checkbox" id="allowRemoteEmbedCookies" name="allowRemoteEmbedCookies" />
+              <span>
+                <span class="checkbox-title">Allow temporary cross-site session cookie for remote Embedded Web UI (opt-in)</span>
+                <span class="hint">Off by default (only loopback origins like <code>127.0.0.1</code> / <code>localhost</code> adjust <code>t3_session*</code> cookies while embedded). Enable only if embedding a remote HTTPS T3 Code server.</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="field field-full">
             <label class="checkbox-row" for="autoSync">
               <input type="checkbox" id="autoSync" name="autoSync" />
               <span>

@@ -10,6 +10,7 @@
     "storage",
     "cookies",
     "scripting",
+    "alarms",
     "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [

@@ -125,6 +125,7 @@ const ui = {
   bridgeToken: document.getElementById("bridgeToken"),
   clearBridgeTokenBtn: document.getElementById("clearBridgeTokenBtn"),
   t3Url: document.getElementById("t3Url"),
+  allowRemoteEmbedCookies: document.getElementById("allowRemoteEmbedCookies"),
   ollamaUrl: document.getElementById("ollamaUrl"),
   ollamaNumCtx: document.getElementById("ollamaNumCtx"),
   llamaCppUrl: document.getElementById("llamaCppUrl"),
@@ -202,6 +203,7 @@ function hydrateForm() {
   ui.bridgeUrl.value = settings.bridgeUrl || DEFAULTS.bridgeUrl;
   hydrateSecretInput(ui.bridgeToken, Boolean(bridgeToken), "Paste token from ~/.config/browse-plus-agent/bridge.token");
   ui.t3Url.value = settings.t3Url || DEFAULTS.t3Url;
+  if (ui.allowRemoteEmbedCookies) ui.allowRemoteEmbedCookies.checked = Boolean(settings.allowRemoteEmbedCookies);
   ui.ollamaUrl.value = settings.ollamaUrl || DEFAULTS.ollamaUrl;
   ui.ollamaNumCtx.value = String(normalizeOllamaNumCtx(settings.ollamaNumCtx));
   ui.llamaCppUrl.value = settings.llamaCppUrl || DEFAULTS.llamaCppUrl;
@@ -1046,6 +1048,7 @@ async function onSave(event) {
   }
 
   const autoSync = ui.autoSync.checked;
+  const allowRemoteEmbedCookies = Boolean(ui.allowRemoteEmbedCookies?.checked);
   const includePageContext = ui.includePageContext.checked;
   const persistChatHistory = Boolean(ui.persistChatHistory?.checked);
   const conciseMode = ui.conciseMode.checked;
@@ -1065,6 +1068,7 @@ async function onSave(event) {
       ...settings,
       bridgeUrl,
       t3Url,
+      allowRemoteEmbedCookies,
       ollamaUrl,
       ollamaNumCtx,
       llamaCppUrl,
@@ -1078,6 +1082,7 @@ async function onSave(event) {
     await chrome.storage.sync.set({
       bridgeUrl,
       t3Url,
+      allowRemoteEmbedCookies,
       ollamaUrl,
       ollamaNumCtx,
       llamaCppUrl,

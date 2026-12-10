@@ -260,8 +260,24 @@ async function init() {
   chrome.storage.onChanged.addListener(onStorageChanged);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
+  document.addEventListener("visibilitychange", () => {
+    if (state.settings.mode !== "embed") return;
+    if (document.hidden) {
+      disconnectEmbedPort();
+      chrome.runtime.sendMessage({ type: "RESTORE_T3_COOKIES" }).catch(() => {});
+    } else {
+      connectEmbedPort();
+      chrome.runtime
+        .sendMessage({ type: "SYNC_T3_COOKIES", url: state.settings.t3Url || DEFAULTS.t3Url })
+        .catch(() => {});
+    }
+  });
+
   window.addEventListener("pagehide", () => {
     disconnectEmbedPort();
+    if (state.settings.mode === "embed") {
+      chrome.runtime.sendMessage({ type: "RESTORE_T3_COOKIES" }).catch(() => {});
+    }
     if (!state.settings.persistChatHistory) {
       clearLastSession();
     }

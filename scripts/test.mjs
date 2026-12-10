@@ -14,6 +14,7 @@ import {
   agentSupportsProfiles,
   formatTag,
   getAgentProfileKind,
+  isLoopbackUrl,
   normalizeOllamaNumCtx,
   sanitizeTabTitle,
   sanitizeTabUrl,
@@ -165,5 +166,17 @@ describe("local LLM config helpers (lib/config.js)", () => {
   it("enables extension browser tools for llama.cpp", () => {
     const llamacpp = AGENT_CATALOG.find((a) => a.id === "llamacpp");
     assert.equal(llamacpp?.browseSupport, "extension");
+  });
+});
+
+describe("loopback URL helper (lib/config.js)", () => {
+  it("accepts loopback origins and rejects remote origins", () => {
+    assert.equal(isLoopbackUrl("http://127.0.0.1:3773"), true);
+    assert.equal(isLoopbackUrl("http://localhost:3773"), true);
+    assert.equal(isLoopbackUrl("http://[::1]:3773"), true);
+    assert.equal(isLoopbackUrl("https://app.localhost:3773"), true);
+    assert.equal(isLoopbackUrl("https://app.t3.codes"), false);
+    assert.equal(isLoopbackUrl("http://192.168.1.10:3773"), false);
+    assert.equal(isLoopbackUrl("file:///etc/passwd"), false);
   });
 });

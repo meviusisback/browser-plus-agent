@@ -14,7 +14,7 @@
  * restarts and T3 Code loading after the event happened.
  */
 
-import { ACTIVE_TAB_KEY, DEFAULTS, isT3Url } from "./lib/config.js";
+import { ACTIVE_TAB_KEY, DEFAULTS, isLoopbackUrl, isT3Url } from "./lib/config.js";
 
 /** Schemes that are browser internals and never useful as context. */
 const INTERNAL_URL = /^(chrome|edge|about|brave|opera|vivaldi|devtools|chrome-extension|moz-extension|view-source):/i;
@@ -25,6 +25,7 @@ const BLANK_TAB_URL = /^(about:blank|(chrome|edge|brave|opera|vivaldi):\/\/(newt
 /** Session storage key so active agent-run state survives MV3 service-worker restarts. */
 const AGENT_RUN_KEY = "browsePlusAgentRun";
 const UPGRADED_COOKIES_KEY = "upgradedT3Cookies";
+const COOKIE_RESTORE_ALARM = "restoreT3CookiesFallback";
 const EMBED_DNR_RULE_ID = 1001;
 const EMBED_CONTENT_SCRIPT_ID = "t3-embed-content";
 const sessionStorageArea = chrome.storage.session || chrome.storage.local;
@@ -66,7 +67,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   for (const [key, { newValue }] of Object.entries(changes)) {
     if (key in DEFAULTS) settings[key] = newValue;
   }
-  if (changes.mode || changes.t3Url) {
+  if (changes.mode || changes.t3Url || changes.allowRemoteEmbedCookies) {
     syncEmbedEnvironment({ previousT3Url: prevT3Url, previousMode: prevMode }).catch(() => {});
   }
 });
@@ -162,10 +163,19 @@ async function syncEmbedContentScript() {
 
 async function syncEmbedEnvironment({ previousT3Url, previousMode } = {}) {
   await Promise.all([syncEmbedDnrRules(), syncEmbedContentScript()]);
-  if (settings.mode !== "embed" || (previousT3Url && previousT3Url !== settings.t3Url)) {
+  const targetUrl = settings.t3Url || DEFAULTS.t3Url;
+  if (
+    settings.mode !== "embed" ||
+    (previousT3Url && previousT3Url !== settings.t3Url) ||
+    !isCookieUpgradeAllowed(targetUrl)
+  ) {
     await restoreT3Cookies();
   }
-  if (isEmbedSessionActive() && (previousMode !== "embed" || previousT3Url !== settings.t3Url)) {
+  if (
+    isEmbedSessionActive() &&
+    isCookieUpgradeAllowed(targetUrl) &&
+    (previousMode !== "embed" || previousT3Url !== settings.t3Url || settings.allowRemoteEmbedCookies)
+  ) {
     await syncT3Cookies(settings.t3Url);
   }
 }
@@ -177,18 +187,35 @@ async function syncEmbedEnvironment({ previousT3Url, previousMode } = {}) {
  */
 function isTrustworthyUrl(rawUrl) {
   try {
-    const { protocol, hostname } = new URL(rawUrl);
-    if (protocol === "https:") return true;
-    return (
-      hostname === "127.0.0.1" ||
-      hostname === "localhost" ||
-      hostname === "[::1]" ||
-      hostname === "::1" ||
-      hostname.endsWith(".localhost")
-    );
+    const { protocol } = new URL(rawUrl);
+    return protocol === "https:" || isLoopbackUrl(rawUrl);
   } catch {
     return false;
   }
+}
+
+/**
+ * Only upgrade T3 session cookies for loopback origins by default; remote
+ * HTTPS origins require the explicit `allowRemoteEmbedCookies` opt-in.
+ */
+function isCookieUpgradeAllowed(rawUrl) {
+  if (!isTrustworthyUrl(rawUrl)) return false;
+  if (isLoopbackUrl(rawUrl)) return true;
+  return Boolean(settings.allowRemoteEmbedCookies);
+}
+
+function scheduleCookieRestoreAlarm(delayMs = 30_000) {
+  if (!chrome.alarms?.create) return;
+  try {
+    chrome.alarms.create(COOKIE_RESTORE_ALARM, { when: Date.now() + delayMs });
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearCookieRestoreAlarm() {
+  if (!chrome.alarms?.clear) return;
+  chrome.alarms.clear(COOKIE_RESTORE_ALARM).catch(() => {});
 }
 
 function configuredT3Hostname() {
@@ -280,7 +307,7 @@ async function upgradeCookieForIframe(cookie, fallbackOrigin) {
   if (cookie.sameSite === "no_restriction" && cookie.secure) return false;
 
   const targetUrl = buildCookieUrl(cookie, fallbackOrigin);
-  if (!targetUrl || !isTrustworthyUrl(targetUrl)) return false;
+  if (!targetUrl || !isCookieUpgradeAllowed(targetUrl)) return false;
   try {
     if (new URL(targetUrl).hostname.toLowerCase() !== configuredT3Hostname()) return false;
   } catch {
@@ -324,6 +351,7 @@ async function upgradeCookieForIframe(cookie, fallbackOrigin) {
 
   try {
     await chrome.cookies.set(details);
+    scheduleCookieRestoreAlarm(60_000);
     return true;
   } catch (error) {
     console.warn("[Browse Plus Agent] Could not upgrade cookie:", cookie.name, error);
@@ -335,7 +363,10 @@ async function restoreT3Cookies() {
   if (!chrome.cookies) return { ok: false, restored: 0 };
   const originals = await getSavedCookieOriginals();
   const entries = Object.entries(originals);
-  if (entries.length === 0) return { ok: true, restored: 0 };
+  if (entries.length === 0) {
+    clearCookieRestoreAlarm();
+    return { ok: true, restored: 0 };
+  }
 
   restoringCookies = true;
   let restored = 0;
@@ -374,6 +405,7 @@ async function restoreT3Cookies() {
       }
     }
     await setSavedCookieOriginals({});
+    clearCookieRestoreAlarm();
   } finally {
     restoringCookies = false;
   }
@@ -387,7 +419,7 @@ async function syncT3Cookies(explicitUrl) {
 
   const configuredHost = configuredT3Hostname();
   const targetUrl = explicitUrl || settings.t3Url;
-  if (!configuredHost || !targetUrl || !isTrustworthyUrl(targetUrl)) return { ok: true, upgraded: 0 };
+  if (!configuredHost || !targetUrl || !isCookieUpgradeAllowed(targetUrl)) return { ok: true, upgraded: 0 };
   try {
     if (new URL(targetUrl).hostname.toLowerCase() !== configuredHost) {
       return { ok: true, upgraded: 0 };
@@ -447,9 +479,24 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => {
     embedPanelPorts.delete(port);
     if (embedPanelPorts.size === 0) {
+      scheduleCookieRestoreAlarm(5_000);
       restoreT3Cookies().catch(() => {});
     }
   });
+});
+
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm?.name !== COOKIE_RESTORE_ALARM) return;
+  loadSettings()
+    .then(async () => {
+      if (!isEmbedSessionActive()) {
+        await restoreT3Cookies();
+      } else {
+        // Keep a safety-net check scheduled in case the worker crashes while active.
+        scheduleCookieRestoreAlarm(60_000);
+      }
+    })
+    .catch(() => {});
 });
 
 // ---------------------------------------------------------------------------
