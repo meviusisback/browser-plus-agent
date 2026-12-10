@@ -88,8 +88,8 @@
                 <span class="step-num">3</span>
               </div>
               <div class="step-body">
-                <strong>Verify &amp; scan</strong>
-                <p>Once your agent reports <code>http://127.0.0.1:4773/api/discover</code> is healthy, scan to detect your agents.</p>
+                <strong>Paste token &amp; verify</strong>
+                <p>Copy the token from <code>~/.config/browse-plus-agent/bridge.token</code> (run <code>cat ~/.config/browse-plus-agent/bridge.token</code>) into <strong>Local Bridge Token</strong> below, then scan to detect your agents.</p>
                 <div class="step-actions">
                   <button type="button" class="btn btn-tonal btn-sm" data-onboarding-scan>Scan &amp; Verify</button>
                 </div>
@@ -133,10 +133,10 @@
                 <span class="step-line"></span>
               </div>
               <div class="step-body">
-                <strong>Verify it responds</strong>
-                <p>Check <code>http://127.0.0.1:4773/api/discover</code> returns <code>{"ok":true,...}</code>.</p>
+                <strong>Verify it responds (with your token)</strong>
+                <p>Check <code>http://127.0.0.1:4773/api/discover</code> returns <code>{"ok":true,...}</code> using the generated bearer token.</p>
                 <div class="step-actions">
-                  <button type="button" class="btn btn-tonal btn-sm" data-copy="curl -fsS http://127.0.0.1:4773/api/discover">Copy curl check</button>
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy='curl -fsS -H "Authorization: Bearer $(cat ~/.config/browse-plus-agent/bridge.token)" http://127.0.0.1:4773/api/discover'>Copy curl check</button>
                 </div>
               </div>
             </li>
@@ -319,9 +319,12 @@
         <div class="section-head">
           <div>
             <h2>Direct API Backends (Zero Bridge Required)</h2>
-            <p class="hint">Recommended for most users: paste an API key to chat and control browser tabs directly with zero terminal setup. Keys stay local in Chrome storage.</p>
+            <p class="hint">Paste an API key to chat and run confirmed browser actions directly with zero terminal setup. Keys are stored unencrypted in Chrome's local extension storage (never synced to your Google account).</p>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" id="saveKeysBtn">Save API Keys</button>
+          <div class="top-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="clearKeysBtn">Clear Keys</button>
+            <button type="button" class="btn btn-primary btn-sm" id="saveKeysBtn">Save API Keys</button>
+          </div>
         </div>
 
         <div class="form-grid">
@@ -367,8 +370,8 @@
             <label class="checkbox-row" for="profileEnabled">
               <input type="checkbox" id="profileEnabled" />
               <span>
-                <span class="checkbox-title">Allow agents to use my personal details for form filling</span>
-                <span class="hint">Attached automatically when your prompt mentions filling/checkout or when a form is visible on the active tab.</span>
+                <span class="checkbox-title">Enable +Profile toggle for form filling (opt-in)</span>
+                <span class="hint">Off by default. Personal details are NEVER auto-attached from page content — they are only sent when you explicitly click <code>+Profile</code> in the Side Panel for a message.</span>
               </span>
             </label>
           </div>
@@ -458,10 +461,10 @@
         <div class="callout" id="bridgeNotice" hidden>
           <div class="callout-body">
             <strong>Start the local bridge to auto-detect CLI agents</strong>
-            <p>Run this once in your terminal to enable full machine scanning and native CLI streaming:</p>
+            <p>Run <code>npm run bridge</code> in the extension repository, then paste the token from <code>~/.config/browse-plus-agent/bridge.token</code> into <strong>Local Bridge Token</strong> below:</p>
             <div class="cmd-row">
-              <code>cd /home/alberto/.t3/projects/browse-plus-agent &amp;&amp; npm run bridge</code>
-              <button type="button" class="btn btn-tonal btn-sm" data-copy="cd /home/alberto/.t3/projects/browse-plus-agent && npm run bridge">Copy</button>
+              <code>npm run bridge</code>
+              <button type="button" class="btn btn-tonal btn-sm" data-copy="npm run bridge">Copy</button>
             </div>
           </div>
         </div>
@@ -487,6 +490,12 @@
           </div>
 
           <div class="field">
+            <label for="bridgeToken">Local Bridge Token</label>
+            <input class="input input-mono" type="password" id="bridgeToken" name="bridgeToken" placeholder="Paste token from ~/.config/browse-plus-agent/bridge.token" spellcheck="false" autocomplete="off" />
+            <p class="hint">Required for bridge auth (<code>~/.config/browse-plus-agent/bridge.token</code>). Stored locally (unencrypted, never synced). <button type="button" class="onboarding-link" id="clearBridgeTokenBtn">Clear token</button></p>
+          </div>
+
+          <div class="field">
             <label for="t3Url">Embedded Web UI URL</label>
             <input class="input input-mono" type="url" id="t3Url" name="t3Url" placeholder="http://127.0.0.1:3773" spellcheck="false" autocomplete="off" required />
             <p class="hint">e.g. T3 Code (<code>:3773</code>), Hermes (<code>:9119</code>), or <code>https://app.t3.codes</code>.</p>
@@ -507,7 +516,7 @@
           <div class="field">
             <label for="opencodeServeUrl">Direct OpenCode Serve URL</label>
             <input class="input input-mono" type="url" id="opencodeServeUrl" name="opencodeServeUrl" placeholder="http://127.0.0.1:4096" spellcheck="false" autocomplete="off" required />
-            <p class="hint">Optional: run <code>opencode serve --cors "*"</code> for zero-bridge OpenCode.</p>
+            <p class="hint">Optional: run <code>opencode serve --cors "chrome-extension://&lt;your-ext-id&gt;"</code> for zero-bridge OpenCode.</p>
           </div>
 
           <div class="field">
@@ -533,8 +542,18 @@
             <label class="checkbox-row" for="includePageContext">
               <input type="checkbox" id="includePageContext" name="includePageContext" />
               <span>
-                <span class="checkbox-title">Include live page text &amp; form fields when a tab is attached</span>
-                <span class="hint">Reads visible text, headings, selection, and form controls from the active tab directly — works even with Ollama or without clicking the Browse extension.</span>
+                <span class="checkbox-title">Include live page text &amp; form fields when a tab is attached (opt-in)</span>
+                <span class="hint">Off by default (only title &amp; URL are sent). When enabled, visible page text, headings, selection, and non-sensitive form controls are sent to your selected model/backend (passwords &amp; payment fields redacted).</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="field field-full">
+            <label class="checkbox-row" for="persistChatHistory">
+              <input type="checkbox" id="persistChatHistory" name="persistChatHistory" />
+              <span>
+                <span class="checkbox-title">Remember chat history across browser restarts (24-hour retention)</span>
+                <span class="hint">Off by default (ephemeral — cleared when the side panel or browser closes). When enabled, recent turns expire automatically after 24 hours.</span>
               </span>
             </label>
           </div>
@@ -553,6 +572,7 @@
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">Save settings</button>
           <button type="button" class="btn btn-tonal" id="testConnection">Test Web UI</button>
+          <button type="button" class="btn btn-ghost" id="clearHistoryBtn">Clear chat history</button>
           <button type="button" class="btn btn-ghost" id="resetDefaults">Reset defaults</button>
         </div>
 

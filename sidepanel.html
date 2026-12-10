@@ -69,8 +69,8 @@
       <section class="native-view" id="nativeView" hidden>
         <div class="bridge-banner" id="bridgeBanner" hidden>
           <div class="bridge-banner-text">
-            <strong>Bridge offline</strong>
-            <span>Run <code>npm run bridge</code> in the extension folder.</span>
+            <strong id="bridgeBannerTitle">Bridge offline</strong>
+            <span id="bridgeBannerDetail">Run <code>npm run bridge</code> in the extension folder.</span>
           </div>
           <div class="bridge-banner-actions">
             <button type="button" class="btn btn-sm" id="copyBridgeCmd">Copy</button>
@@ -79,6 +79,19 @@
         </div>
 
         <div class="chat-messages" id="chatMessages" role="log" aria-live="polite"></div>
+
+        <div class="tool-confirm-bar" id="toolConfirmBar" role="alertdialog" aria-labelledby="toolConfirmTitle" aria-describedby="toolConfirmDetail" hidden>
+          <div class="tool-confirm-head">
+            <strong id="toolConfirmTitle">Confirm browser action</strong>
+            <span class="tool-confirm-origin" id="toolConfirmOrigin"></span>
+          </div>
+          <p class="tool-confirm-summary" id="toolConfirmSummary"></p>
+          <pre class="tool-confirm-detail" id="toolConfirmDetail" hidden></pre>
+          <div class="tool-confirm-actions">
+            <button type="button" class="btn btn-sm" id="toolConfirmDeny">Deny</button>
+            <button type="button" class="btn btn-primary btn-sm" id="toolConfirmAllow">Allow</button>
+          </div>
+        </div>
 
         <div class="composer-wrap">
           <form class="composer-box" id="chatForm">
@@ -166,7 +179,16 @@
                   id="pageContextToggle"
                   title="Include live page text and visible form fields"
                 >
-                  Page
+                  +Page
+                </button>
+                <button
+                  type="button"
+                  class="tab-page-btn"
+                  id="profileContextToggle"
+                  title="Attach saved personal details for this message only"
+                  hidden
+                >
+                  +Profile
                 </button>
                 <button type="button" class="tab-context-btn" id="tabContextToggle" title="Attach active tab">
                   + Attach tab

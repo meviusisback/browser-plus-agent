@@ -78,7 +78,8 @@ restarts and reaches both the Native Chat UI and the Embedded Web UI iframe.
 - **Browse Health Check & 3-Step Setup**: Settings checks `browse` CLI, local relay, browser extension pairing, and linked MCP agents, with copyable commands and 1-click MCP setup.
 - **Automatic tab sync**: title and URL update on tab switch, URL change, title change, and window focus, with a toggleable **Auto-sync** switch and per-message tab attachment.
 - **Safe prompt updates (Web UI mode)**: replaces only the leading `[Active Tab: ...]` tag without touching your draft; supports React `<textarea>` and `[contenteditable]` / Lexical / ProseMirror composers.
-- **T3 Code iframe support**: strips frame-blocking headers (`rules.json`), upgrades T3 loopback session cookies for iframe WebSockets, and clicks `or start without a project` automatically.
+- **T3 Code iframe support**: dynamically allows framing only the configured T3 Code origin inside this extension's Side Panel (scoped via `initiatorDomains`), temporarily adjusts only `t3_session*` cookies while the embedded panel is open (restoring original attributes on close/switch), dynamically scopes `content.js` to the extension iframe, and clicks `or start without a project` automatically.
+- **Security defaults**: the local bridge requires a bearer token (`~/.config/browse-plus-agent/bridge.token`) and validates `Host`, `Origin`, and `Content-Type`; live page snapshots (`+Page`) and personal form details (`+Profile`) are opt-in; mutating browser tools (`navigate_tab`, `click_element`, `fill_field`) require per-action user confirmation; chat history is ephemeral by default.
 - **Offline handling**: clear cards with copyable commands (`npm run bridge` / `t3`) and **Retry** buttons.
 
 ---
@@ -145,9 +146,9 @@ Install and start the Browse Plus Agent local bridge on this machine:
 
 1. Check that Node.js 18+ is installed (`node -v`). If missing or older than 18, install or switch to Node.js 18+.
 2. Locate the `browse-plus-agent` / `browser-plus-agent` repository on disk (or clone `https://github.com/meviusisback/browser-plus-agent.git` into a permanent folder if it is not cloned yet). No `npm install` is needed — the bridge has zero dependencies.
-3. Start the bridge (`npm run bridge` or `node bridge/server.mjs`) in the background (or set up a user service such as `systemd --user` on Linux / `launchd` on macOS if I want it to auto-start on login) so it stays running on `http://127.0.0.1:4773`.
-4. Verify it is healthy by checking `curl -fsS http://127.0.0.1:4773/api/discover` and confirm `"ok":true`.
-5. Tell me the repo path, whether it is running as a background service or foreground process, and which agents were discovered.
+3. Start the bridge (`npm run bridge` or `node bridge/server.mjs`) in the background (or set up a user service such as `systemd --user` on Linux / `launchd` on macOS if I want it to auto-start on login) so it stays running on `http://127.0.0.1:4773`. On first start it generates a 256-bit bearer auth token at `~/.config/browse-plus-agent/bridge.token` (mode `0600`).
+4. Verify it is healthy by checking `curl -fsS -H "Authorization: Bearer $(cat ~/.config/browse-plus-agent/bridge.token)" http://127.0.0.1:4773/api/discover` and confirm `"ok":true`.
+5. Tell me the repo path, whether it is running as a background service or foreground process, which agents were discovered, and remind me to paste the token from `~/.config/browse-plus-agent/bridge.token` into Extension Settings → Local Bridge Token.
 ````
 
 ### Option 2: Manual installation (without an agent)
@@ -187,21 +188,26 @@ Install and start the Browse Plus Agent local bridge on this machine:
 
    ```text
    Browse Plus Agent Bridge listening on http://127.0.0.1:4773
+   Bridge auth token (created): /home/<user>/.config/browse-plus-agent/bridge.token
+   Run `cat /home/<user>/.config/browse-plus-agent/bridge.token` and paste it into Extension Settings -> Local Bridge Token.
    ```
+
+   You can also override the token via `BPA_BRIDGE_TOKEN`, rotate it with `node bridge/server.mjs --rotate-token`, or pin a single extension ID with `BPA_ALLOWED_EXTENSION_ID`. Upstream Ollama/llama.cpp URLs are pinned to loopback (`BPA_OLLAMA_URL`, `BPA_LLAMACPP_URL`).
 
 4. **Verify it is running:**
 
    In another terminal, run:
 
    ```bash
-   curl -fsS http://127.0.0.1:4773/api/discover
+   curl -fsS -H "Authorization: Bearer $(cat ~/.config/browse-plus-agent/bridge.token)" http://127.0.0.1:4773/api/discover
    ```
 
    A JSON response starting with `{"ok":true,...}` confirms the bridge is ready.
 
 5. **Connect in the extension:**
 
-   Open the Browse Plus Agent Side Panel → click **⚙** (Settings) → click
+   Open the Browse Plus Agent Side Panel → click **⚙** (Settings) → paste the
+   token into **Local Bridge Token** → click **Save settings** → click
    **Scan & Auto-Configure**. (If you changed the port, update **Local Bridge URL**
    in Settings first.)
 
@@ -258,10 +264,10 @@ The toolbar also has:
 
 Settings are stored with `chrome.storage.sync`, so they follow your Chrome profile.
 
-> **Custom T3 host?** `content_scripts.matches` and `host_permissions` list
-> `127.0.0.1`, `localhost` and `app.t3.codes`. If you serve T3 Code from another
-> origin (for example a Tailscale IP), add that origin to both lists in
-> `manifest.json` and reload the extension.
+> **Custom T3 host?** Embedded mode dynamically registers `content.js` and an
+> extension-scoped framing rule for whichever **Embedded Web UI URL** you
+> configure in Settings (supported by `host_permissions`), so no manifest edits
+> are required for Tailscale or custom local origins.
 
 ---
 
@@ -381,19 +387,29 @@ GitHub release. `dist/` and `*.zip` are git-ignored.
 
 ---
 
-## Permissions and privacy
+## Permissions, privacy, and security
 
 | Permission | Why |
 | --- | --- |
-| `sidePanel` | Host the T3 Code UI in Chrome's Side Panel. |
-| `tabs` | Read the active tab's title and URL. |
-| `storage` | Sync settings and pass the active tab to the content script. |
-| `host_permissions` | Reach the T3 Code server on the allowed origins. |
+| `sidePanel` | Host the Native Chat and Embedded Web UI inside Chrome's Side Panel. |
+| `tabs` | Read the active tab's title and URL, focus agent-opened tabs, and navigate tabs when confirmed by the user. |
+| `storage` | Store preferences (`chrome.storage.sync`), local-only secrets/profile (`chrome.storage.local`), and ephemeral chat/run state (`chrome.storage.session`). |
+| `cookies` | Temporarily set `SameSite=None; Secure` on `t3_session*` cookies for the configured T3 origin **only while Embedded Web UI mode is open**, restoring original cookie attributes automatically on close or mode switch. |
+| `scripting` | Dynamically register `content.js` in Embedded mode, extract opt-in **Live Page Snapshots** (`+Page`), and execute user-confirmed Direct API / Ollama browser tools (`click_element`, `fill_field`, `scroll_page`). |
+| `declarativeNetRequestWithHostAccess` | Dynamically remove frame-blocking headers **only** for subframes initiated by this extension (`initiatorDomains: [extensionId]`) targeting the configured T3 origin while Embedded mode is active. No headers are altered browser-wide and `Origin` headers are never stripped. |
+| `host_permissions` (`http://*/*`, `https://*/*`, loopback, `app.t3.codes`) | Reach configured local backends (bridge, T3 Code, Ollama, llama.cpp, OpenCode Serve), configured Direct LLM APIs (OpenAI / Anthropic / Gemini / custom OpenAI-compatible base URL), and inspect/script active tabs when opted in or confirmed. |
 
-- No analytics, telemetry or third-party requests.
-- Tab metadata stays in `chrome.storage.local` and is overwritten on each change.
-- The only network traffic is loading the T3 Code URL you configure.
-- Page content is never read by the extension: only the tab title and URL.
+### Privacy & data handling
+
+- **No analytics or extension telemetry.** Network traffic goes strictly to the backends you configure (local bridge on `127.0.0.1:4773`, local Ollama/llama.cpp/OpenCode Serve/T3 Code, or Direct API providers if you enter an API key).
+- **Tab metadata & opt-in Live Page Snapshot:** By default (`includePageContext: false`), only the sanitized active tab title and URL are attached. When you explicitly enable **Live Page Snapshot** (`+Page` in the composer or in Settings), the extension reads visible page text, headings, selected text, visible buttons, and visible form controls (redacting passwords, OTPs, payment fields, and secret/token-named inputs) and sends that snapshot to whichever model/backend you chose (including cloud APIs if selected).
+- **Explicit per-message Personal Details (`+Profile`):** Saved form-fill details are disabled by default, stored locally only (`chrome.storage.local`, never synced), and **never** auto-attached based on page content. They are sent only when you explicitly click `+Profile` for a specific message (automatically resetting to OFF after sending).
+- **Per-action confirmation for browser tools:** When using built-in browser tools (Direct API or Ollama), `navigate_tab`, `click_element`, and `fill_field` pause for explicit **Allow / Deny** confirmation in the Side Panel before executing; `get_active_page` also pauses for confirmation whenever **Live Page Snapshot** (`+Page`) is OFF.
+- **Local unencrypted secret storage:** Direct API keys and the Local Bridge Token are stored **unencrypted** in `chrome.storage.local` (Chrome's extension-isolated local storage, never synced to your Google account). Saved secrets are never projected back into the Settings DOM after saving.
+- **Chat history retention:** By default, chat history is **ephemeral** (`chrome.storage.session`, cleared when the panel/browser closes). You can opt into 24-hour persistence in Settings and clear history anytime.
+- **Local Bridge security (`bridge/server.mjs`):** Bound strictly to `127.0.0.1`, requires `Authorization: Bearer <token>` on every endpoint, validates `Host` (blocks DNS rebinding), denies non-extension `Origin`s (no `*` CORS), enforces `Content-Type: application/json` on `POST`, ignores request-supplied `cwd` and upstream URLs (SSRF prevention), and isolates/validates CLI arguments (`--` separators and dash-leading prompt/arg rejection).
+- **Multi-user host note (`/proc` argv visibility):** When running CLI agents through the local bridge, CLIs that document stdin prompt input (`claude`, `codex`, `hermes`) receive prompts over `stdin`. CLIs without a documented stdin prompt interface (`opencode`, `pi`, `omp`, `agy`, `gemini`) receive prompts as command-line arguments, which may be visible via `/proc` to other local users on shared/multi-user hosts that do not mount `/proc` with `hidepid`.
+- **Direct Ollama without the bridge:** Because the extension never strips `Origin` headers globally, direct browser requests to Ollama (`:11434`) require setting `OLLAMA_ORIGINS="chrome-extension://<your-extension-id>"` (or routing through the authenticated local bridge).
 
 ---
 
@@ -421,9 +437,10 @@ error; in that case use a T3 Code deployment that allows being framed, or serve
 it without those headers.
 
 **Content script does not run**
-It is injected only on `127.0.0.1`, `localhost` and `app.t3.codes`. Add your
-custom origin to both `host_permissions` and `content_scripts.matches` in
-`manifest.json`, then reload the extension.
+In Embedded Web UI mode, `content.js` is dynamically registered for your
+configured **Embedded Web UI URL** and only runs inside the Side Panel's own
+iframe matching that exact origin. Verify you are in Embedded Web UI mode and
+that the URL in Settings matches the exact protocol, host, and port.
 
 **OpenCode ignores the tag**
 Confirm the skill is at

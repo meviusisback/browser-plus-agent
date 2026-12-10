@@ -14,7 +14,7 @@
  * restarts and T3 Code loading after the event happened.
  */
 
-import { ACTIVE_TAB_KEY, DEFAULTS, T3_KNOWN_ORIGINS, isT3Url } from "./lib/config.js";
+import { ACTIVE_TAB_KEY, DEFAULTS, isT3Url } from "./lib/config.js";
 
 /** Schemes that are browser internals and never useful as context. */
 const INTERNAL_URL = /^(chrome|edge|about|brave|opera|vivaldi|devtools|chrome-extension|moz-extension|view-source):/i;
@@ -24,6 +24,9 @@ const BLANK_TAB_URL = /^(about:blank|(chrome|edge|brave|opera|vivaldi):\/\/(newt
 
 /** Session storage key so active agent-run state survives MV3 service-worker restarts. */
 const AGENT_RUN_KEY = "browsePlusAgentRun";
+const UPGRADED_COOKIES_KEY = "upgradedT3Cookies";
+const EMBED_DNR_RULE_ID = 1001;
+const EMBED_CONTENT_SCRIPT_ID = "t3-embed-content";
 const sessionStorageArea = chrome.storage.session || chrome.storage.local;
 const SELF_EXT_PREFIX = chrome.runtime.getURL("");
 
@@ -32,6 +35,8 @@ const DEBOUNCE_MS = 150;
 
 let settings = { ...DEFAULTS };
 let debounceTimer = 0;
+let restoringCookies = false;
+const embedPanelPorts = new Set();
 
 // ---------------------------------------------------------------------------
 // Side panel behaviour
@@ -56,17 +61,114 @@ async function loadSettings() {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "sync") return;
+  const prevT3Url = settings.t3Url;
+  const prevMode = settings.mode;
   for (const [key, { newValue }] of Object.entries(changes)) {
     if (key in DEFAULTS) settings[key] = newValue;
   }
-  if (changes.t3Url) {
-    syncT3Cookies(settings.t3Url).catch(() => {});
+  if (changes.mode || changes.t3Url) {
+    syncEmbedEnvironment({ previousT3Url: prevT3Url, previousMode: prevMode }).catch(() => {});
   }
 });
 
 // ---------------------------------------------------------------------------
-// T3 Code iframe cookie sync (SameSite=None; Secure on trustworthy origins)
+// Scoped Embedded Web UI support (extension-only DNR, dynamic content script,
+// and temporary T3 session cookie upgrade with automatic restore)
 // ---------------------------------------------------------------------------
+
+function isEmbedSessionActive() {
+  return settings.mode === "embed" && embedPanelPorts.size > 0;
+}
+
+/**
+ * Dynamically install a framing rule ONLY while Embedded Web UI mode is active,
+ * strictly scoped to:
+ *  - requests initiated by this extension's own pages (`initiatorDomains: [id]`)
+ *  - the exact configured `t3Url` origin (`|<origin>/`)
+ *  - `sub_frame` resource type
+ * Never affects regular web pages or unrelated localhost ports.
+ */
+async function syncEmbedDnrRules() {
+  if (!chrome.declarativeNetRequest?.updateDynamicRules) return;
+  const removeRuleIds = [EMBED_DNR_RULE_ID];
+  const addRules = [];
+
+  if (settings.mode === "embed") {
+    try {
+      const parsed = new URL(settings.t3Url || DEFAULTS.t3Url);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        addRules.push({
+          id: EMBED_DNR_RULE_ID,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            responseHeaders: [
+              { header: "x-frame-options", operation: "remove" },
+              { header: "content-security-policy", operation: "remove" },
+            ],
+          },
+          condition: {
+            urlFilter: `|${parsed.origin}/`,
+            initiatorDomains: [chrome.runtime.id],
+            resourceTypes: ["sub_frame"],
+          },
+        });
+      }
+    } catch {
+      /* invalid t3Url: install no rule */
+    }
+  }
+
+  try {
+    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+  } catch (error) {
+    console.warn("[Browse Plus Agent] Could not update dynamic DNR rules:", error);
+  }
+}
+
+/**
+ * Dynamically register content.js ONLY when Embedded Web UI mode is enabled,
+ * scoped to the configured T3 origin's scheme + hostname (and further verified
+ * inside content.js against exact origin + extension ancestorOrigins).
+ */
+async function syncEmbedContentScript() {
+  if (!chrome.scripting?.registerContentScripts) return;
+  try {
+    await chrome.scripting.unregisterContentScripts({ ids: [EMBED_CONTENT_SCRIPT_ID] });
+  } catch {
+    /* not registered yet */
+  }
+
+  if (settings.mode !== "embed") return;
+
+  try {
+    const parsed = new URL(settings.t3Url || DEFAULTS.t3Url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+    const matchPattern = `${parsed.protocol}//${parsed.hostname}/*`;
+    await chrome.scripting.registerContentScripts([
+      {
+        id: EMBED_CONTENT_SCRIPT_ID,
+        matches: [matchPattern],
+        js: ["content.js"],
+        allFrames: true,
+        runAt: "document_idle",
+        persistAcrossSessions: false,
+      },
+    ]);
+  } catch (error) {
+    console.warn("[Browse Plus Agent] Could not register embed content script:", error);
+  }
+}
+
+async function syncEmbedEnvironment({ previousT3Url, previousMode } = {}) {
+  await Promise.all([syncEmbedDnrRules(), syncEmbedContentScript()]);
+  if (settings.mode !== "embed" || (previousT3Url && previousT3Url !== settings.t3Url)) {
+    await restoreT3Cookies();
+  }
+  if (isEmbedSessionActive() && (previousMode !== "embed" || previousT3Url !== settings.t3Url)) {
+    await syncT3Cookies(settings.t3Url);
+  }
+}
 
 /**
  * Chromium treats https:// and loopback origins (127.0.0.1, localhost, ::1)
@@ -89,46 +191,120 @@ function isTrustworthyUrl(rawUrl) {
   }
 }
 
-function cookieMatchesT3Host(cookie) {
-  const cookieHost = String(cookie?.domain || "").replace(/^\./, "").toLowerCase();
-  if (!cookieHost) return false;
-
-  const hosts = new Set(["127.0.0.1", "localhost", "app.t3.codes"]);
+function configuredT3Hostname() {
   try {
-    hosts.add(new URL(settings.t3Url).hostname.toLowerCase());
+    return new URL(settings.t3Url || DEFAULTS.t3Url).hostname.toLowerCase();
   } catch {
-    /* ignore invalid configured URL */
+    return "";
   }
-  return hosts.has(cookieHost);
 }
 
+function cookieMatchesT3Host(cookie) {
+  const cookieHost = String(cookie?.domain || "").replace(/^\./, "").toLowerCase();
+  const targetHost = configuredT3Hostname();
+  return Boolean(cookieHost && targetHost && cookieHost === targetHost);
+}
+
+/** Strictly match only T3 session cookies, never unrelated cookies on the host. */
 function isT3AuthCookie(cookie) {
   if (!cookie || !cookie.name) return false;
-  if (/^t3_session/i.test(cookie.name)) return true;
-  const cookieHost = String(cookie.domain || "").replace(/^\./, "").toLowerCase();
-  return cookieHost === "app.t3.codes";
+  return /^t3_session/i.test(cookie.name);
+}
+
+function cookieRecordKey(cookie) {
+  return `${cookie.storeId || "0"}|${cookie.domain || ""}|${cookie.path || "/"}|${cookie.name}`;
 }
 
 function buildCookieUrl(cookie, fallbackOrigin) {
   const path = cookie.path && cookie.path.startsWith("/") ? cookie.path : "/";
+  const configuredHost = configuredT3Hostname();
+  if (!configuredHost) return "";
+
+  let fallbackParsed = null;
   if (fallbackOrigin) {
     try {
-      return new URL(path, fallbackOrigin).href;
+      const parsed = new URL(fallbackOrigin);
+      if (parsed.hostname.toLowerCase() === configuredHost) {
+        fallbackParsed = parsed;
+      }
     } catch {
-      /* fall through */
+      /* ignore invalid fallback */
     }
   }
-  const host = String(cookie.domain || "").replace(/^\./, "");
-  const protocol = cookie.secure || host === "app.t3.codes" ? "https:" : "http:";
-  return `${protocol}//${host}${path}`;
+
+  const cookieHost = String(cookie.domain || "").replace(/^\./, "").toLowerCase();
+  const host = cookieHost || fallbackParsed?.hostname.toLowerCase() || "";
+  if (!host || host !== configuredHost) return "";
+
+  const protocol =
+    fallbackParsed?.protocol === "https:" || fallbackParsed?.protocol === "http:"
+      ? fallbackParsed.protocol
+      : cookie.secure || host === "app.t3.codes"
+        ? "https:"
+        : "http:";
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  try {
+    const parsed = new URL(`${protocol}//${formattedHost}${path}`);
+    if (parsed.hostname.toLowerCase() !== configuredHost) return "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
+async function getSavedCookieOriginals() {
+  try {
+    const stored = await chrome.storage.local.get(UPGRADED_COOKIES_KEY);
+    return stored?.[UPGRADED_COOKIES_KEY] || {};
+  } catch {
+    return {};
+  }
+}
+
+async function setSavedCookieOriginals(map) {
+  try {
+    if (!map || Object.keys(map).length === 0) {
+      await chrome.storage.local.remove(UPGRADED_COOKIES_KEY);
+    } else {
+      await chrome.storage.local.set({ [UPGRADED_COOKIES_KEY]: map });
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 async function upgradeCookieForIframe(cookie, fallbackOrigin) {
   if (!chrome.cookies) return false;
+  if (!isEmbedSessionActive()) return false;
+  if (!cookieMatchesT3Host(cookie) || !isT3AuthCookie(cookie)) return false;
   if (cookie.sameSite === "no_restriction" && cookie.secure) return false;
 
   const targetUrl = buildCookieUrl(cookie, fallbackOrigin);
-  if (!isTrustworthyUrl(targetUrl)) return false;
+  if (!targetUrl || !isTrustworthyUrl(targetUrl)) return false;
+  try {
+    if (new URL(targetUrl).hostname.toLowerCase() !== configuredT3Hostname()) return false;
+  } catch {
+    return false;
+  }
+
+  const originals = await getSavedCookieOriginals();
+  const key = cookieRecordKey(cookie);
+  if (!originals[key]) {
+    originals[key] = {
+      url: targetUrl,
+      name: cookie.name,
+      domain: cookie.domain,
+      hostOnly: Boolean(cookie.hostOnly),
+      path: cookie.path || "/",
+      secure: Boolean(cookie.secure),
+      httpOnly: Boolean(cookie.httpOnly),
+      sameSite: cookie.sameSite || "lax",
+      session: Boolean(cookie.session),
+      expirationDate: typeof cookie.expirationDate === "number" ? cookie.expirationDate : null,
+      storeId: cookie.storeId,
+    };
+    await setSavedCookieOriginals(originals);
+  }
 
   const details = {
     url: targetUrl,
@@ -155,44 +331,125 @@ async function upgradeCookieForIframe(cookie, fallbackOrigin) {
   }
 }
 
+async function restoreT3Cookies() {
+  if (!chrome.cookies) return { ok: false, restored: 0 };
+  const originals = await getSavedCookieOriginals();
+  const entries = Object.entries(originals);
+  if (entries.length === 0) return { ok: true, restored: 0 };
+
+  restoringCookies = true;
+  let restored = 0;
+  try {
+    for (const [, rec] of entries) {
+      let current = null;
+      try {
+        current = await chrome.cookies.get({ url: rec.url, name: rec.name, storeId: rec.storeId });
+      } catch {
+        continue;
+      }
+      if (!current) continue;
+
+      const restoreSameSite = rec.sameSite || "lax";
+      const restoreSecure = restoreSameSite === "no_restriction" ? true : Boolean(rec.secure);
+      const details = {
+        url: rec.url,
+        name: current.name,
+        value: current.value,
+        path: current.path || rec.path || "/",
+        secure: restoreSecure,
+        httpOnly: Boolean(current.httpOnly),
+        sameSite: restoreSameSite,
+        storeId: current.storeId || rec.storeId,
+      };
+      if (!current.hostOnly) details.domain = current.domain;
+      if (!current.session && typeof current.expirationDate === "number") {
+        details.expirationDate = current.expirationDate;
+      }
+
+      try {
+        await chrome.cookies.set(details);
+        restored += 1;
+      } catch (error) {
+        console.warn("[Browse Plus Agent] Could not restore cookie:", rec.name, error);
+      }
+    }
+    await setSavedCookieOriginals({});
+  } finally {
+    restoringCookies = false;
+  }
+
+  return { ok: true, restored };
+}
+
 async function syncT3Cookies(explicitUrl) {
   if (!chrome.cookies) return { ok: false, upgraded: 0 };
+  if (!isEmbedSessionActive()) return { ok: true, upgraded: 0 };
 
-  const urls = Array.from(new Set([explicitUrl || settings.t3Url, ...T3_KNOWN_ORIGINS].filter(Boolean)));
+  const configuredHost = configuredT3Hostname();
+  const targetUrl = explicitUrl || settings.t3Url;
+  if (!configuredHost || !targetUrl || !isTrustworthyUrl(targetUrl)) return { ok: true, upgraded: 0 };
+  try {
+    if (new URL(targetUrl).hostname.toLowerCase() !== configuredHost) {
+      return { ok: true, upgraded: 0 };
+    }
+  } catch {
+    return { ok: true, upgraded: 0 };
+  }
+
   let upgraded = 0;
+  let cookies = [];
+  try {
+    cookies = await chrome.cookies.getAll({ url: targetUrl });
+  } catch {
+    return { ok: false, upgraded: 0 };
+  }
 
-  for (const url of urls) {
-    if (!isTrustworthyUrl(url)) continue;
-    let cookies = [];
-    try {
-      cookies = await chrome.cookies.getAll({ url });
-    } catch {
-      continue;
-    }
-    for (const cookie of cookies) {
-      if (!isT3AuthCookie(cookie)) continue;
-      if (await upgradeCookieForIframe(cookie, url)) upgraded += 1;
-    }
+  for (const cookie of cookies) {
+    if (!cookieMatchesT3Host(cookie) || !isT3AuthCookie(cookie)) continue;
+    if (await upgradeCookieForIframe(cookie, targetUrl)) upgraded += 1;
   }
 
   return { ok: true, upgraded };
 }
 
 chrome.cookies?.onChanged.addListener(({ removed, cookie }) => {
-  if (removed) return;
+  if (removed || restoringCookies) return;
+  if (!isEmbedSessionActive()) return;
   if (!cookieMatchesT3Host(cookie) || !isT3AuthCookie(cookie)) return;
   if (cookie.sameSite === "no_restriction" && cookie.secure) return;
 
   let fallbackOrigin = "";
   try {
-    const configured = new URL(settings.t3Url);
-    if (configured.hostname.toLowerCase() === String(cookie.domain || "").replace(/^\./, "").toLowerCase()) {
-      fallbackOrigin = configured.origin;
-    }
+    fallbackOrigin = new URL(settings.t3Url || DEFAULTS.t3Url).origin;
   } catch {
-    /* ignore */
+    return;
   }
   upgradeCookieForIframe(cookie, fallbackOrigin).catch(() => {});
+});
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "embed-panel") return;
+  if (port.sender?.id !== chrome.runtime.id || port.sender?.tab) {
+    port.disconnect();
+    return;
+  }
+  embedPanelPorts.add(port);
+  loadSettings()
+    .then(async () => {
+      if (settings.mode === "embed") {
+        await syncEmbedDnrRules();
+        await syncEmbedContentScript();
+        await syncT3Cookies(settings.t3Url);
+      }
+    })
+    .catch(() => {});
+
+  port.onDisconnect.addListener(() => {
+    embedPanelPorts.delete(port);
+    if (embedPanelPorts.size === 0) {
+      restoreT3Cookies().catch(() => {});
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -377,8 +634,10 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 });
 
 chrome.runtime.onInstalled.addListener((details) => {
-  loadSettings().then(() => {
-    syncT3Cookies().catch(() => {});
+  loadSettings().then(async () => {
+    await syncEmbedDnrRules();
+    await syncEmbedContentScript();
+    if (!isEmbedSessionActive()) await restoreT3Cookies();
     schedule("installed");
   });
   if (details?.reason === "install") {
@@ -387,21 +646,36 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  loadSettings().then(() => {
-    syncT3Cookies().catch(() => {});
+  loadSettings().then(async () => {
+    await syncEmbedDnrRules();
+    await syncEmbedContentScript();
+    if (!isEmbedSessionActive()) await restoreT3Cookies();
     schedule("startup");
   });
 });
 
 /**
- * Messages from the side panel:
+ * Messages from the extension's own pages (side panel / options):
  *  - PUBLISH_ACTIVE_TAB: manual "Insert tab now" (bypasses autoSync)
  *  - GET_ACTIVE_TAB:    snapshot for UI/debugging
- *  - SYNC_T3_COOKIES:   ensure T3 session cookies work inside the side panel iframe
+ *  - SYNC_T3_COOKIES:   temporarily adjust T3 session cookies while embed iframe is open
+ *  - RESTORE_T3_COOKIES: restore original cookie attributes when leaving embed mode
  */
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Only accept privileged runtime messages from this extension's own pages (never content scripts).
+  if (sender?.id !== chrome.runtime.id || sender?.tab) {
+    return false;
+  }
+
   if (message?.type === "SYNC_T3_COOKIES") {
     syncT3Cookies(message.url)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
+  if (message?.type === "RESTORE_T3_COOKIES") {
+    restoreT3Cookies()
       .then(sendResponse)
       .catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
@@ -462,6 +736,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 // Live page snapshot extractor (runs in active tab on send)
 // ---------------------------------------------------------------------------
 
+/** Shared sensitive-field patterns reused by both extractTabContext and fill_field. */
+const SENSITIVE_AUTOCOMPLETE_SOURCE =
+  "(?:^|\\s)(?:current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)(?:\\s|$)";
+const SENSITIVE_FIELD_NAME_SOURCE =
+  "\\b(password|passwd|passcode|secret|api[_ -]?key|token|ssn|cvv|cvc|card[_ -]?number)\\b";
+
 async function extractTabContext(requestedTabId, { compact = false } = {}) {
   let tab = null;
   if (typeof requestedTabId === "number") {
@@ -479,9 +759,11 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
 
   const results = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    args: [maxText, maxFields],
-    func: (MAX_TEXT, MAX_FIELDS) => {
+    args: [maxText, maxFields, SENSITIVE_AUTOCOMPLETE_SOURCE, SENSITIVE_FIELD_NAME_SOURCE],
+    func: (MAX_TEXT, MAX_FIELDS, acSource, nameSource) => {
       const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
+      const sensitiveAcRe = new RegExp(acSource);
+      const sensitiveNameRe = new RegExp(nameSource, "i");
 
       const selection = collapse(window.getSelection?.()?.toString()).slice(0, 1000);
 
@@ -512,8 +794,14 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
         }
         label = label || collapse(el.getAttribute("aria-label") || el.placeholder || el.name || el.innerText);
 
+        const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+        const sensitiveField =
+          type === "password" ||
+          sensitiveAcRe.test(ac) ||
+          sensitiveNameRe.test(`${el.name || ""} ${el.id || ""} ${label}`);
+
         let value = "";
-        if (type === "password") {
+        if (sensitiveField) {
           value = el.value ? "[redacted]" : "";
         } else if (type === "checkbox" || type === "radio") {
           value = el.checked ? "checked" : "unchecked";
@@ -737,8 +1025,11 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
     const value = String(args.value ?? "");
     const res = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      args: [selector, labelQuery, value],
-      func: (sel, lbl, val) => {
+      args: [selector, labelQuery, value, SENSITIVE_AUTOCOMPLETE_SOURCE, SENSITIVE_FIELD_NAME_SOURCE],
+      func: (sel, lbl, val, acSource, nameSource) => {
+        const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
+        const sensitiveAcRe = new RegExp(acSource);
+        const sensitiveNameRe = new RegExp(nameSource, "i");
         const isVis = (el) => {
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
@@ -769,8 +1060,30 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
           }
         }
         if (!target) return { ok: false, error: "Matching visible form field not found." };
-        if (target.type === "password") {
-          return { ok: false, error: "Refusing to auto-fill password fields without manual entry." };
+        let targetLabel = "";
+        if (target.id) {
+          const l = document.querySelector(`label[for="${CSS.escape(target.id)}"]`);
+          if (l) targetLabel = collapse(l.innerText);
+        }
+        if (!targetLabel) {
+          const parentLabel = target.closest("label");
+          if (parentLabel) targetLabel = collapse(parentLabel.innerText);
+        }
+        const labelContext = [
+          target.name || "",
+          target.id || "",
+          targetLabel,
+          target.getAttribute("aria-label") || "",
+          target.placeholder || "",
+        ].join(" ");
+        const ac = String(target.getAttribute("autocomplete") || "").toLowerCase();
+        if (
+          target.type === "password" ||
+          target.type === "hidden" ||
+          sensitiveAcRe.test(ac) ||
+          sensitiveNameRe.test(labelContext)
+        ) {
+          return { ok: false, error: "Refusing to auto-fill sensitive password/payment fields." };
         }
         target.scrollIntoView({ block: "center", behavior: "instant" });
         target.focus();
@@ -837,5 +1150,9 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
   return { ok: false, error: `Unknown browser tool: ${toolName}` };
 }
 
-// Restore settings and ensure T3 cookies work in the side panel as soon as the worker wakes up.
-loadSettings().then(() => syncT3Cookies().catch(() => {}));
+// Restore settings and sync extension-scoped embed rules when the worker wakes up.
+loadSettings().then(async () => {
+  await syncEmbedDnrRules();
+  await syncEmbedContentScript();
+  if (!isEmbedSessionActive()) await restoreT3Cookies();
+});

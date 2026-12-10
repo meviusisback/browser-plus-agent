@@ -16,6 +16,8 @@
   "use strict";
 
   const DEFAULTS = {
+    mode: "native",
+    t3Url: "http://127.0.0.1:3773",
     autoSync: true,
     tagTemplate: '[Active Tab: "{title}" ({url})]',
   };
@@ -23,7 +25,7 @@
   const ACTIVE_TAB_KEY = "activeTab";
 
   /** Generic fallback when the user changed the template after injecting an old tag. */
-  const GENERIC_TAG_PATTERN = /^\[Active Tab:[\s\S]*?\]\s*\n?/;
+  const GENERIC_TAG_PATTERN = /^\[Active Tab:[^\n]*?\][ \t]*\n?/;
 
   const PROMPT_SELECTORS = [
     "textarea",
@@ -60,12 +62,33 @@
   // Bootstrap
   // -------------------------------------------------------------------------
 
+  function isTrustedSidePanelEmbed(configuredT3Url) {
+    // Only run inside a direct iframe hosted by THIS extension's side panel.
+    if (window.top === window.self) return false;
+    const extOrigin = chrome.runtime.getURL("").replace(/\/$/, "");
+    const ancestors = window.location.ancestorOrigins;
+    if (!ancestors || ancestors.length !== 1 || ancestors[0] !== extOrigin) {
+      return false;
+    }
+    try {
+      const targetOrigin = new URL(configuredT3Url || DEFAULTS.t3Url).origin;
+      return window.location.origin === targetOrigin;
+    } catch {
+      return false;
+    }
+  }
+
   async function init() {
     try {
       const stored = await chrome.storage.sync.get(DEFAULTS);
       state.settings = { ...DEFAULTS, ...stored };
     } catch (error) {
       console.warn("[Browse Plus Agent] Could not read settings:", error);
+      return;
+    }
+
+    if (state.settings.mode !== "embed" || !isTrustedSidePanelEmbed(state.settings.t3Url)) {
+      return;
     }
 
     // Track human input (capture phase sees events from every composer).
@@ -76,10 +99,8 @@
     chrome.storage.onChanged.addListener(onStorageChanged);
     chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
-    // When running inside the side panel iframe, start on a fresh thread once.
-    if (window.top !== window.self) {
-      maybeStartNewThread();
-    }
+    // Start on a fresh projectless thread once inside the side panel iframe.
+    maybeStartNewThread();
 
     // Catch up when T3 Code loads after the tab event already happened.
     try {
@@ -353,24 +374,53 @@
   // Injection
   // -------------------------------------------------------------------------
 
-  function formatTag(tab) {
-    const title = String(tab.title || "")
+  /**
+   * Neutralize control characters, quotes, brackets, and parentheses so a
+   * page title cannot inject a fake "(...)" URL group or break out of the tag.
+   */
+  function sanitizeTabTitle(rawTitle) {
+    return String(rawTitle ?? "")
+      .replace(/[\u0000-\u001F\u007F]/g, " ")
+      .replace(/["()[\]\\]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, MAX_TITLE_LENGTH);
-    const url = String(tab.url || "").trim();
-    const template = state.settings.tagTemplate || DEFAULTS.tagTemplate;
-    return String(template)
+  }
+
+  function sanitizeTabUrl(rawUrl) {
+    const raw = String(rawUrl ?? "").replace(/[\u0000-\u0020\u007F]+/g, "").trim();
+    if (!raw) return "";
+    let normalized;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      normalized = parsed.href;
+    } catch {
+      return "";
+    }
+    return normalized
+      .replaceAll('"', "%22")
+      .replaceAll("(", "%28")
+      .replaceAll(")", "%29")
+      .replaceAll("[", "%5B")
+      .replaceAll("]", "%5D");
+  }
+
+  function formatTag(tab) {
+    const title = sanitizeTabTitle(tab.title);
+    const url = sanitizeTabUrl(tab.url);
+    const template = String(state.settings.tagTemplate || DEFAULTS.tagTemplate).replace(/[\r\n]+/g, " ");
+    return template
       .replaceAll("{title}", title)
       .replaceAll("{url}", url);
   }
 
   function tagPattern() {
-    const template = state.settings.tagTemplate || DEFAULTS.tagTemplate;
+    const template = String(state.settings.tagTemplate || DEFAULTS.tagTemplate).replace(/[\r\n]+/g, " ");
     const escaped = escapeRegExp(template)
-      .replace(/\\\{title\\\}/g, "[\\s\\S]*?")
-      .replace(/\\\{url\\\}/g, "[\\s\\S]*?");
-    return new RegExp(`^${escaped}\\s*\\n?`);
+      .replace(/\\\{title\\\}/g, "[^\\n]*?")
+      .replace(/\\\{url\\\}/g, "[^\\n]*?");
+    return new RegExp(`^${escaped}[ \\t]*\\n?`);
   }
 
   function inject(prompt, tab) {

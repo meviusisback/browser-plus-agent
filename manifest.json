@@ -12,15 +12,6 @@
     "scripting",
     "declarativeNetRequestWithHostAccess"
   ],
-  "declarative_net_request": {
-    "rule_resources": [
-      {
-        "id": "allow_t3_iframe",
-        "enabled": true,
-        "path": "rules.json"
-      }
-    ]
-  },
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
@@ -47,18 +38,6 @@
     "page": "options.html",
     "open_in_tab": true
   },
-  "content_scripts": [
-    {
-      "matches": [
-        "http://127.0.0.1/*",
-        "http://localhost/*",
-        "https://app.t3.codes/*"
-      ],
-      "js": ["content.js"],
-      "all_frames": true,
-      "run_at": "document_idle"
-    }
-  ],
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

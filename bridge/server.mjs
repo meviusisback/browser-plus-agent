@@ -18,7 +18,7 @@
 import http from "node:http";
 import net from "node:net";
 import { execFile, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -26,6 +26,82 @@ import crypto from "node:crypto";
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || process.env.BPA_BRIDGE_PORT || 4773);
 const HOME = os.homedir();
+const ALLOWED_EXTENSION_ID = String(process.env.BPA_ALLOWED_EXTENSION_ID || "").trim();
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function validateLoopbackUrl(raw, fallback) {
+  const candidate = String(raw || "").trim() || fallback;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Invalid loopback URL: ${candidate}`);
+  }
+  if (parsed.protocol !== "http:" || !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(`Upstream URL must use http:// on loopback (127.0.0.1 / localhost): ${candidate}`);
+  }
+  parsed.username = "";
+  parsed.password = "";
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.href.replace(/\/$/, "");
+}
+
+/** Pinned loopback upstream URLs (never taken from HTTP request bodies). */
+const OLLAMA_BASE_URL = validateLoopbackUrl(process.env.BPA_OLLAMA_URL, "http://127.0.0.1:11434");
+const LLAMACPP_BASE_URL = validateLoopbackUrl(process.env.BPA_LLAMACPP_URL, "http://127.0.0.1:8080");
+
+const ALLOWED_HTTP_HOSTS = new Set([
+  `127.0.0.1:${PORT}`,
+  `localhost:${PORT}`,
+  `[::1]:${PORT}`,
+  ...(PORT === 80 ? ["127.0.0.1", "localhost", "[::1]"] : []),
+]);
+
+function loadOrCreateBridgeToken() {
+  const envToken = String(process.env.BPA_BRIDGE_TOKEN || "").trim();
+  if (envToken) {
+    if (envToken.length < 16) {
+      throw new Error("BPA_BRIDGE_TOKEN must be at least 16 characters.");
+    }
+    return { token: envToken, source: "env", file: null };
+  }
+
+  const tokenFile =
+    String(process.env.BPA_BRIDGE_TOKEN_FILE || "").trim() ||
+    path.join(HOME, ".config", "browse-plus-agent", "bridge.token");
+  const rotate = process.argv.includes("--rotate-token");
+
+  if (!rotate && existsSync(tokenFile)) {
+    try {
+      const existing = readFileSync(tokenFile, "utf8").trim();
+      if (existing.length >= 16) {
+        try {
+          chmodSync(tokenFile, 0o600);
+        } catch {
+          /* ignore on platforms without POSIX chmod */
+        }
+        return { token: existing, source: "file", file: tokenFile };
+      }
+    } catch {
+      /* regenerate below */
+    }
+  }
+
+  const token = crypto.randomBytes(32).toString("hex");
+  mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
+  writeFileSync(tokenFile, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    chmodSync(tokenFile, 0o600);
+  } catch {
+    /* ignore */
+  }
+  return { token, source: rotate ? "rotated" : "created", file: tokenFile };
+}
+
+const BRIDGE_AUTH = loadOrCreateBridgeToken();
+const BRIDGE_TOKEN_BUF = Buffer.from(BRIDGE_AUTH.token, "utf8");
 
 /** Extra binary directories that non-login shells / desktop launchers often omit from PATH. */
 const EXTRA_BIN_DIRS = [
@@ -98,17 +174,17 @@ function stopOpenCodeServer() {
   }
 }
 
-async function unloadOllamaModel(model, ollamaUrl) {
+async function unloadOllamaModel(model) {
   if (!model) return;
-  const baseUrl = (ollamaUrl || "http://127.0.0.1:11434").replace(/\/$/, "");
-  await fetch(`${baseUrl}/api/generate`, {
+  await fetch(`${OLLAMA_BASE_URL}/api/generate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ model, prompt: "", keep_alive: 0 }),
+    redirect: "manual",
   }).catch(() => {});
 }
 
-async function cooldownPreviousAgent(nextAgentId, nextModel = "", nextOllamaUrl = "") {
+async function cooldownPreviousAgent(nextAgentId, nextModel = "") {
   const prev = currentWarmed;
   if (!prev.agentId) return;
 
@@ -119,9 +195,9 @@ async function cooldownPreviousAgent(nextAgentId, nextModel = "", nextOllamaUrl 
   if (
     prev.agentId === "ollama" &&
     prev.model &&
-    (nextAgentId !== "ollama" || prev.model !== nextModel || prev.ollamaUrl !== nextOllamaUrl)
+    (nextAgentId !== "ollama" || prev.model !== nextModel)
   ) {
-    await unloadOllamaModel(prev.model, prev.ollamaUrl);
+    await unloadOllamaModel(prev.model);
   }
 }
 
@@ -199,10 +275,8 @@ async function ensureOpenCodeServer() {
   return opencodeServerBoot;
 }
 
-async function warmupAgent({ agentId, model, ollamaUrl, llamaCppUrl }) {
+async function warmupAgent({ agentId, model }) {
   const nextAgentId = String(agentId || "").trim();
-  const baseUrl = (ollamaUrl || "http://127.0.0.1:11434").replace(/\/$/, "");
-  const llamaBaseUrl = (llamaCppUrl || "http://127.0.0.1:8080").replace(/\/$/, "");
 
   // Always make sure browse relay is alive if browse is installed.
   const relay = await probeHttp("http://127.0.0.1:19988/status", 500);
@@ -225,9 +299,9 @@ async function warmupAgent({ agentId, model, ollamaUrl, llamaCppUrl }) {
   }
 
   if (nextAgentId === "ollama") {
-    let targetModel = model || "";
+    let targetModel = String(model || "").trim();
     if (!targetModel) {
-      const tags = await probeHttp(`${baseUrl}/api/tags`, 1200);
+      const tags = await probeHttp(`${OLLAMA_BASE_URL}/api/tags`, 1200);
       if (tags.reachable) {
         try {
           targetModel = JSON.parse(tags.text)?.models?.[0]?.name || "";
@@ -236,22 +310,23 @@ async function warmupAgent({ agentId, model, ollamaUrl, llamaCppUrl }) {
         }
       }
     }
-    await cooldownPreviousAgent("ollama", targetModel, baseUrl);
+    await cooldownPreviousAgent("ollama", targetModel);
     if (targetModel) {
-      fetch(`${baseUrl}/api/generate`, {
+      fetch(`${OLLAMA_BASE_URL}/api/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: targetModel, prompt: "", keep_alive: "10m" }),
+        redirect: "manual",
       }).catch(() => {});
     }
-    currentWarmed = { agentId: "ollama", model: targetModel, ollamaUrl: baseUrl };
+    currentWarmed = { agentId: "ollama", model: targetModel, ollamaUrl: OLLAMA_BASE_URL };
     return { ok: true, agentId: "ollama", warm: Boolean(targetModel), model: targetModel };
   }
 
   if (nextAgentId === "llamacpp") {
-    await cooldownPreviousAgent("llamacpp", model || "", "");
-    const probe = await probeHttp(`${llamaBaseUrl}/v1/models`, 1200);
-    let targetModel = model || "";
+    await cooldownPreviousAgent("llamacpp", model || "");
+    const probe = await probeHttp(`${LLAMACPP_BASE_URL}/v1/models`, 1200);
+    let targetModel = String(model || "").trim();
     if (!targetModel && probe.reachable) {
       try {
         const parsed = JSON.parse(probe.text);
@@ -264,8 +339,8 @@ async function warmupAgent({ agentId, model, ollamaUrl, llamaCppUrl }) {
     return { ok: true, agentId: "llamacpp", warm: probe.reachable, model: targetModel, mode: "server" };
   }
 
-  await cooldownPreviousAgent(nextAgentId, model || "", "");
-  currentWarmed = { agentId: nextAgentId, model: model || "", ollamaUrl: "" };
+  await cooldownPreviousAgent(nextAgentId, model || "");
+  currentWarmed = { agentId: nextAgentId, model: String(model || "").trim(), ollamaUrl: "" };
   return { ok: true, agentId: nextAgentId, warm: true, mode: "relay" };
 }
 
@@ -452,9 +527,9 @@ async function probeHttp(url, timeoutMs = 1500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
+    const res = await fetch(url, { signal: controller.signal, cache: "no-store", redirect: "manual" });
     const text = await res.text().catch(() => "");
-    return { reachable: true, status: res.status, text };
+    return { reachable: res.status >= 200 && res.status < 500, status: res.status, text };
   } catch {
     return { reachable: false, status: 0, text: "" };
   } finally {
@@ -650,8 +725,8 @@ async function discoverAll() {
     agyModels,
   ] = await Promise.all([
     discoverBrowse(),
-    probeHttp("http://127.0.0.1:11434/api/tags", 1200),
-    probeHttp("http://127.0.0.1:8080/v1/models", 1200),
+    probeHttp(`${OLLAMA_BASE_URL}/api/tags`, 1200),
+    probeHttp(`${LLAMACPP_BASE_URL}/v1/models`, 1200),
     probeHttp("http://127.0.0.1:3773/api/auth/session", 1200),
     probeHttp("http://127.0.0.1:4096/global/health", 1200),
     probeHttp("http://127.0.0.1:9119/", 1200),
@@ -821,8 +896,55 @@ async function getDiscovery({ force = false } = {}) {
   return discoverCache.promise;
 }
 
-function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useOpenCodeServer = false }) {
+const ALLOWED_BROWSE_AGENTS = new Set(AGENT_DEFS.map((d) => d.browseKey).filter(Boolean));
+const SAFE_MODEL_RE = /^[A-Za-z0-9._:/@#+-]+$/;
+const SAFE_SESSION_RE = /^[A-Za-z0-9_.:-]+$/;
+
+function validateCliArgs(agentId, { message, sessionId, model, reasoning }) {
+  const cleanMessage = String(message ?? "");
+  if (!cleanMessage.trim()) {
+    throw new Error("Prompt cannot be empty.");
+  }
+  if (cleanMessage.includes("\0")) {
+    throw new Error("Prompt contains invalid null byte.");
+  }
+  if (cleanMessage.trimStart().startsWith("-")) {
+    throw new Error("Prompts cannot start with '-'. Add leading text before dashes or flags.");
+  }
+
+  const cleanModel = String(model || "").trim();
+  if (cleanModel) {
+    if (cleanModel.startsWith("-") || !SAFE_MODEL_RE.test(cleanModel)) {
+      throw new Error("Invalid model identifier.");
+    }
+  }
+
+  const cleanSessionId = String(sessionId || "").trim();
+  if (cleanSessionId) {
+    if (cleanSessionId.startsWith("-") || !SAFE_SESSION_RE.test(cleanSessionId)) {
+      throw new Error("Invalid session identifier.");
+    }
+  }
+
   const effort = String(reasoning || "").trim().toLowerCase();
+  if (effort) {
+    const allowedLevels = REASONING_LEVELS[agentId] || [];
+    if (!allowedLevels.includes(effort)) {
+      throw new Error(`Invalid reasoning level "${effort}" for ${agentId}.`);
+    }
+  }
+
+  return {
+    message: cleanMessage,
+    model: cleanModel,
+    sessionId: cleanSessionId,
+    effort,
+  };
+}
+
+function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useOpenCodeServer = false }) {
+  const safe = validateCliArgs(agentId, { message, sessionId, model, reasoning });
+  const { effort } = safe;
   switch (agentId) {
     case "opencode": {
       const bin = findBinary(["opencode"]);
@@ -834,55 +956,57 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
         args.push("--standalone");
       }
       args.push("--format", "json");
-      if (sessionId && sessionId.startsWith("ses")) {
-        args.push("--session", sessionId);
+      if (safe.sessionId && safe.sessionId.startsWith("ses")) {
+        args.push("--session", safe.sessionId);
       }
-      if (model) {
-        const isLocalProvider = /^(ollama|llamacpp|llama-cpp|lmstudio)\//i.test(model);
-        const modelArg = effort && !model.includes("#") && !isLocalProvider ? `${model}#${effort}` : model;
+      if (safe.model) {
+        const isLocalProvider = /^(ollama|llamacpp|llama-cpp|lmstudio)\//i.test(safe.model);
+        const modelArg =
+          effort && !safe.model.includes("#") && !isLocalProvider ? `${safe.model}#${effort}` : safe.model;
         args.push("--model", modelArg);
       }
-      args.push(message);
+      args.push("--", safe.message);
       return { bin, args, mode: "opencode-json", sessionMode: "discovered" };
     }
     case "hermes": {
       const bin = findBinary(["hermes"]);
       if (!bin) throw new Error("Hermes CLI not found on this machine.");
-      const args = ["chat", "-q", message, "--oneshot", "-Q"];
-      if (sessionId) args.push("--resume", sessionId);
-      if (model) args.push("-m", model);
+      // Pass prompt over stdin (`--query-file -`) so it stays out of process argv.
+      const args = ["chat", "--query-file", "-", "--oneshot", "-Q"];
+      if (safe.sessionId) args.push("--resume", safe.sessionId);
+      if (safe.model) args.push("-m", safe.model);
       if (effort) args.push("--reasoning", effort === "max" ? "high" : effort);
-      return { bin, args, mode: "text", sessionMode: "discovered" };
+      return { bin, args, stdin: safe.message, mode: "text", sessionMode: "discovered" };
     }
     case "pi": {
       const bin = findBinary(["pi"]);
       if (!bin) throw new Error("Pi CLI not found on this machine.");
       const args = ["--print"];
-      if (sessionId) args.push("--continue");
-      if (model) args.push("--model", model);
+      if (safe.sessionId) args.push("--continue");
+      if (safe.model) args.push("--model", safe.model);
       if (effort) args.push("--thinking", effort);
-      args.push(message);
+      args.push("--", safe.message);
       return { bin, args, mode: "text", sessionMode: "boolean" };
     }
     case "omp": {
       const bin = findBinary(["omp"]);
       if (!bin) throw new Error("OMP CLI not found on this machine.");
       const args = ["-p"];
-      if (sessionId) args.push("-c");
-      if (model) args.push(`--model=${model}`);
+      if (safe.sessionId) args.push("-c");
+      if (safe.model) args.push(`--model=${safe.model}`);
       if (effort) args.push(`--thinking=${effort}`);
-      args.push(message);
+      args.push("--", safe.message);
       return { bin, args, mode: "text", sessionMode: "boolean" };
     }
     case "claude": {
       const bin = findBinary(["claude"]);
       if (!bin) throw new Error("Claude Code CLI not found on this machine.");
+      // `-p` reads the prompt from piped stdin so it stays out of process argv.
       const args = ["-p", "--output-format", "stream-json", "--verbose"];
-      if (sessionId) args.push("--resume", sessionId);
-      if (model) args.push("--model", model);
+      if (safe.sessionId) args.push("--resume", safe.sessionId);
+      if (safe.model) args.push("--model", safe.model);
       if (effort) args.push("--effort", effort === "max" ? "high" : effort);
-      args.push(message);
-      return { bin, args, mode: "claude-stream-json", sessionMode: "discovered" };
+      return { bin, args, stdin: safe.message, mode: "claude-stream-json", sessionMode: "discovered" };
     }
     case "codex": {
       const bin = findBinary(["codex"]);
@@ -890,25 +1014,27 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       const reasoningOpt = effort
         ? ["-c", `model_reasoning_effort=${effort === "max" ? "high" : effort}`]
         : [];
-      const args = sessionId
-        ? ["exec", "resume", "--last", ...reasoningOpt, message]
-        : ["exec", "--skip-git-repo-check", ...reasoningOpt, ...(model ? ["-m", model] : []), message];
-      return { bin, args, mode: "text", sessionMode: "boolean" };
+      // `-` reads the prompt from stdin (documented for both `exec` and `exec resume`).
+      const args = safe.sessionId
+        ? ["exec", "resume", "--last", ...reasoningOpt, "-"]
+        : ["exec", "--skip-git-repo-check", ...reasoningOpt, ...(safe.model ? ["-m", safe.model] : []), "-"];
+      return { bin, args, stdin: safe.message, mode: "text", sessionMode: "boolean" };
     }
     case "agy": {
       const bin = findBinary(["agy"]);
       if (!bin) throw new Error("Antigravity CLI (`agy`) not found on this machine.");
-      const args = ["-p", message, "--output-format", "text", "--mode", "auto"];
-      if (sessionId) args.push("--continue");
-      if (model) args.push("--model", model);
+      // Run under agy's own approval gate, never an auto-approval mode (`--mode auto`).
+      const args = ["-p", safe.message, "--output-format", "text"];
+      if (safe.sessionId) args.push("--continue");
+      if (safe.model) args.push("--model", safe.model);
       if (effort) args.push("--effort", effort);
       return { bin, args, mode: "text", sessionMode: "boolean" };
     }
     case "gemini": {
       const bin = findBinary(["gemini"]);
       if (!bin) throw new Error("Gemini CLI not found on this machine.");
-      const args = ["-p", message];
-      if (model) args.push("-m", model);
+      const args = ["-p", safe.message];
+      if (safe.model) args.push("-m", safe.model);
       return { bin, args, mode: "text", sessionMode: "none" };
     }
     default:
@@ -918,11 +1044,10 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
 
 async function handleOllamaChat(req, res, body) {
   const requestId = body.requestId || crypto.randomUUID();
-  const baseUrl = (body.ollamaUrl || "http://127.0.0.1:11434").replace(/\/$/, "");
-  let model = body.model;
+  let model = String(body.model || "").trim();
 
   if (!model) {
-    const tags = await probeHttp(`${baseUrl}/api/tags`, 2000);
+    const tags = await probeHttp(`${OLLAMA_BASE_URL}/api/tags`, 2000);
     if (tags.reachable) {
       try {
         model = JSON.parse(tags.text)?.models?.[0]?.name || "";
@@ -951,11 +1076,12 @@ async function handleOllamaChat(req, res, body) {
       ? body.history
       : [{ role: "user", content: body.message }];
 
-    const upstream = await fetch(`${baseUrl}/api/chat`, {
+    const upstream = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model, messages, stream: true }),
       signal: controller.signal,
+      redirect: "manual",
     });
 
     if (!upstream.ok || !upstream.body) {
@@ -998,11 +1124,10 @@ async function handleOllamaChat(req, res, body) {
 
 async function handleLlamaCppChat(req, res, body) {
   const requestId = body.requestId || crypto.randomUUID();
-  const baseUrl = (body.llamaCppUrl || "http://127.0.0.1:8080").replace(/\/$/, "");
-  let model = body.model || "";
+  let model = String(body.model || "").trim();
 
   if (!model) {
-    const modelsProbe = await probeHttp(`${baseUrl}/v1/models`, 2000);
+    const modelsProbe = await probeHttp(`${LLAMACPP_BASE_URL}/v1/models`, 2000);
     if (modelsProbe.reachable) {
       try {
         const parsed = JSON.parse(modelsProbe.text);
@@ -1031,17 +1156,18 @@ async function handleLlamaCppChat(req, res, body) {
     const payload = { messages, stream: true };
     if (model) payload.model = model;
 
-    const upstream = await fetch(`${baseUrl}/v1/chat/completions`, {
+    const upstream = await fetch(`${LLAMACPP_BASE_URL}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
       signal: controller.signal,
+      redirect: "manual",
     }).catch((err) => {
       if (err?.name === "AbortError") throw err;
       const code = err?.cause?.code || err?.code || "";
       if (code === "ECONNREFUSED" || /fetch failed/i.test(String(err?.message || ""))) {
         throw new Error(
-          `Cannot reach llama.cpp server at ${baseUrl}. Start \`llama-server -m <model.gguf> --port 8080\` or update the URL in Settings.`,
+          `Cannot reach llama.cpp server at ${LLAMACPP_BASE_URL}. Start \`llama-server -m <model.gguf> --port 8080\` or set BPA_LLAMACPP_URL.`,
         );
       }
       throw err;
@@ -1130,16 +1256,22 @@ async function handleChat(req, res, body) {
     return;
   }
 
-  const cwd = body.cwd && existsSync(body.cwd) ? body.cwd : HOME;
+  // Never accept cwd from HTTP request bodies.
+  const cwd = HOME;
   const childEnv = useOpenCodeServer
     ? { ...RUNTIME_ENV, OPENCODE_PASSWORD: OPENCODE_BRIDGE_PASSWORD }
     : RUNTIME_ENV;
+  const hasStdin = typeof spec.stdin === "string";
   const child = spawn(spec.bin, spec.args, {
     cwd,
     env: childEnv,
     detached: process.platform !== "win32",
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
   });
+  if (hasStdin && child.stdin) {
+    child.stdin.on("error", () => {});
+    child.stdin.end(spec.stdin);
+  }
 
   const killProcessTree = () => {
     if (!child.pid || child.exitCode !== null) return;
@@ -1198,10 +1330,21 @@ async function handleChat(req, res, body) {
   if (agentId === "opencode" && !discoveredSessionId.startsWith("ses")) {
     discoveredSessionId = "";
   }
+  const MAX_STDERR_CHARS = 256 * 1024;
+  const MAX_LINE_BUFFER_CHARS = 1024 * 1024;
   let emittedAnyText = false;
   let lastEmittedEndedWithSpace = true;
   let lineBuffer = "";
+  let skippingOversizedLine = false;
   let stderrText = "";
+
+  function appendStderr(text) {
+    if (!text) return;
+    stderrText += text;
+    if (stderrText.length > MAX_STDERR_CHARS) {
+      stderrText = stderrText.slice(-MAX_STDERR_CHARS);
+    }
+  }
 
   function processJsonLine(line) {
     if (!line.trim()) return;
@@ -1241,7 +1384,7 @@ async function handleChat(req, res, body) {
           }
         } else if (ev.type === "error") {
           const msg = ev.error?.data?.message || ev.error?.message || ev.message;
-          if (msg) stderrText += (stderrText ? "\n" : "") + String(msg);
+          if (msg) appendStderr((stderrText ? "\n" : "") + String(msg));
         }
       }
     } catch {
@@ -1252,11 +1395,25 @@ async function handleChat(req, res, body) {
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     if (spec.mode === "claude-stream-json" || spec.mode === "opencode-json") {
-      lineBuffer += chunk;
+      let data = chunk;
+      if (skippingOversizedLine) {
+        const nlIdx = data.indexOf("\n");
+        if (nlIdx === -1) return;
+        skippingOversizedLine = false;
+        data = data.slice(nlIdx + 1);
+        if (!data) return;
+      }
+      lineBuffer += data;
       const lines = lineBuffer.split("\n");
       lineBuffer = lines.pop() || "";
       for (const line of lines) {
-        processJsonLine(line);
+        if (line.length <= MAX_LINE_BUFFER_CHARS) {
+          processJsonLine(line);
+        }
+      }
+      if (lineBuffer.length > MAX_LINE_BUFFER_CHARS) {
+        lineBuffer = "";
+        skippingOversizedLine = true;
       }
       return;
     }
@@ -1267,7 +1424,7 @@ async function handleChat(req, res, body) {
 
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => {
-    stderrText += chunk;
+    appendStderr(chunk);
   });
 
   child.on("error", (error) => {
@@ -1278,12 +1435,12 @@ async function handleChat(req, res, body) {
 
   child.on("close", (code) => {
     activeRuns.delete(requestId);
-    if ((spec.mode === "claude-stream-json" || spec.mode === "opencode-json") && lineBuffer.trim()) {
+    if ((spec.mode === "claude-stream-json" || spec.mode === "opencode-json") && !skippingOversizedLine && lineBuffer.trim()) {
       processJsonLine(lineBuffer);
       lineBuffer = "";
     }
     if (code !== 0 && !emittedAnyText) {
-      const detail = stripAnsi(stderrText).trim().slice(0, 500) || `${agentId} exited with code ${code}`;
+      const detail = stripAnsi(stderrText).trim().slice(-500) || `${agentId} exited with code ${code}`;
       sendSse(res, "error", { message: detail });
     } else {
       sendSse(res, "done", { sessionId: discoveredSessionId, exitCode: code ?? 0 });
@@ -1296,53 +1453,138 @@ async function handleChat(req, res, body) {
 // HTTP server & routing
 // ---------------------------------------------------------------------------
 
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (ALLOWED_EXTENSION_ID) {
+    return origin === `chrome-extension://${ALLOWED_EXTENSION_ID}`;
+  }
+  return /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+}
+
+function isAllowedHost(req) {
+  const host = String(req.headers.host || "").trim().toLowerCase();
+  return ALLOWED_HTTP_HOSTS.has(host);
+}
+
+function verifyBearerToken(req) {
+  const auth = String(req.headers.authorization || "");
+  const match = /^Bearer\s+(\S+)$/i.exec(auth);
+  if (!match) return false;
+  const presented = Buffer.from(match[1], "utf8");
+  if (presented.length !== BRIDGE_TOKEN_BUF.length) return false;
+  return crypto.timingSafeEqual(presented, BRIDGE_TOKEN_BUF);
+}
+
 function corsHeaders(req) {
   const origin = req.headers.origin || "";
-  const allowed =
-    origin.startsWith("chrome-extension://") ||
-    origin.startsWith("http://127.0.0.1") ||
-    origin.startsWith("http://localhost");
+  if (!isAllowedOrigin(origin)) {
+    return { Vary: "Origin" };
+  }
   return {
-    "Access-Control-Allow-Origin": allowed ? origin : "*",
+    "Access-Control-Allow-Origin": origin,
+    Vary: "Origin",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
   };
 }
 
-function sendJson(req, res, status, payload) {
+function sendJson(req, res, status, payload, extraHeaders = {}) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     ...corsHeaders(req),
+    ...extraHeaders,
   });
   res.end(JSON.stringify(payload));
 }
 
+function createHttpError(status, message) {
+  const err = new Error(message);
+  err.statusCode = status;
+  return err;
+}
+
 function readJsonBody(req) {
+  const contentType = String(req.headers["content-type"] || "");
+  if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
+    return Promise.reject(createHttpError(415, "Content-Type must be application/json."));
+  }
+
   return new Promise((resolve, reject) => {
     let raw = "";
+    let settled = false;
     req.setEncoding("utf8");
     req.on("data", (chunk) => {
+      if (settled) return;
       raw += chunk;
-      if (raw.length > 2 * 1024 * 1024) reject(new Error("Request body too large"));
-    });
-    req.on("end", () => {
-      if (!raw.trim()) return resolve({});
-      try {
-        resolve(JSON.parse(raw));
-      } catch (error) {
-        reject(new Error("Invalid JSON body"));
+      if (raw.length > 2 * 1024 * 1024) {
+        settled = true;
+        reject(createHttpError(413, "Request body too large"));
+        req.destroy();
       }
     });
-    req.on("error", reject);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      if (!raw.trim()) return resolve({});
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return reject(createHttpError(400, "JSON body must be an object"));
+        }
+        resolve(parsed);
+      } catch {
+        reject(createHttpError(400, "Invalid JSON body"));
+      }
+    });
+    req.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
   });
 }
 
 const server = http.createServer(async (req, res) => {
+  // 1. Strict Host header validation (defends against DNS rebinding).
+  if (!isAllowedHost(req)) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "Forbidden host." }));
+    return;
+  }
+
+  // 2. Strict Origin validation (deny-by-default; never allow web pages).
+  const origin = req.headers.origin;
+  if (origin !== undefined && !isAllowedOrigin(origin)) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", Vary: "Origin" });
+    res.end(JSON.stringify({ ok: false, error: "Forbidden origin." }));
+    return;
+  }
+
+  // Defense-in-depth against browser cross-site / no-cors fetches lacking an allowed Origin.
+  const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (fetchSite && fetchSite !== "none" && !isAllowedOrigin(origin || "")) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", Vary: "Origin" });
+    res.end(JSON.stringify({ ok: false, error: "Forbidden cross-site request." }));
+    return;
+  }
+
   const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
 
   if (req.method === "OPTIONS") {
     res.writeHead(204, corsHeaders(req));
     res.end();
+    return;
+  }
+
+  // 3. Require valid Bearer token on every endpoint.
+  if (!verifyBearerToken(req)) {
+    sendJson(
+      req,
+      res,
+      401,
+      { ok: false, error: "Unauthorized: valid Bearer token required." },
+      { "WWW-Authenticate": 'Bearer realm="browse-plus-bridge"' },
+    );
     return;
   }
 
@@ -1382,9 +1624,15 @@ const server = http.createServer(async (req, res) => {
         });
         return;
       }
-      const args = body.agent
-        ? ["install", "-a", String(body.agent), "--no-open", "--no-wait"]
-        : ["install", "-y", "--no-open", "--no-wait"];
+      let args = ["install", "-y", "--no-open", "--no-wait"];
+      if (body.agent !== undefined && body.agent !== null && String(body.agent).trim() !== "") {
+        const agentKey = String(body.agent).trim();
+        if (!ALLOWED_BROWSE_AGENTS.has(agentKey)) {
+          sendJson(req, res, 400, { ok: false, error: `Unsupported browse agent: ${agentKey}` });
+          return;
+        }
+        args = ["install", "-a", agentKey, "--no-open", "--no-wait"];
+      }
       const result = await execAsync(bin, args, { timeout: 15000 });
       const browse = await discoverBrowse();
       sendJson(req, res, result.ok ? 200 : 500, {
@@ -1415,12 +1663,19 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(req, res, 404, { ok: false, error: "Not found" });
   } catch (error) {
-    sendJson(req, res, 500, { ok: false, error: error.message || String(error) });
+    const status = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+    sendJson(req, res, status, { ok: false, error: error.message || String(error) });
   }
 });
 
 server.listen(PORT, HOST, () => {
   console.log(`Browse Plus Agent Bridge listening on http://${HOST}:${PORT}`);
+  if (BRIDGE_AUTH.file) {
+    console.log(`Bridge auth token (${BRIDGE_AUTH.source}): ${BRIDGE_AUTH.file}`);
+    console.log(`Run \`cat ${BRIDGE_AUTH.file}\` and paste it into Extension Settings -> Local Bridge Token.`);
+  } else {
+    console.log(`Bridge auth token: loaded from BPA_BRIDGE_TOKEN`);
+  }
   console.log(`Endpoints: GET /api/discover, POST /api/warmup, POST /api/chat, POST /api/browse/configure`);
   // Background warm discovery cache on bridge startup.
   getDiscovery().catch(() => {});

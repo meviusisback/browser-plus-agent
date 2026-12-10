@@ -12,22 +12,25 @@
 import {
   AGENT_CATALOG,
   API_KEYS_KEY,
+  BRIDGE_TOKEN_KEY,
   DEFAULTS,
   PROFILE_DEFAULTS,
   USER_PROFILE_KEY,
   formatTag,
   normalizeT3Url,
+  sameOrigin,
 } from "./lib/config.js";
 
 const BRIDGE_ONBOARDING_DISMISSED_KEY = "bridgeOnboardingDismissed";
+const LAST_SESSION_KEY = "lastChatSession";
 
 const AGENT_SETUP_PROMPT = `Install and start the Browse Plus Agent local bridge on this machine:
 
 1. Check that Node.js 18+ is installed (\`node -v\`). If missing or older than 18, install or switch to Node.js 18+.
 2. Locate the \`browse-plus-agent\` / \`browser-plus-agent\` repository on disk (or clone \`https://github.com/meviusisback/browser-plus-agent.git\` into a permanent folder if it is not cloned yet). No \`npm install\` is needed — the bridge has zero dependencies.
-3. Start the bridge (\`npm run bridge\` or \`node bridge/server.mjs\`) in the background (or set up a user service such as \`systemd --user\` on Linux / \`launchd\` on macOS if I want it to auto-start on login) so it stays running on \`http://127.0.0.1:4773\`.
-4. Verify it is healthy by checking \`curl -fsS http://127.0.0.1:4773/api/discover\` and confirm \`"ok":true\`.
-5. Tell me the repo path, whether it is running as a background service or foreground process, and which agents were discovered.`;
+3. Start the bridge (\`npm run bridge\` or \`node bridge/server.mjs\`) in the background (or set up a user service such as \`systemd --user\` on Linux / \`launchd\` on macOS if I want it to auto-start on login) so it stays running on \`http://127.0.0.1:4773\`. It creates a bearer auth token at \`~/.config/browse-plus-agent/bridge.token\`.
+4. Verify it is healthy by checking \`curl -fsS -H "Authorization: Bearer $(cat ~/.config/browse-plus-agent/bridge.token)" http://127.0.0.1:4773/api/discover\` and confirm \`"ok":true\`.
+5. Tell me the repo path, whether it is running as a background service or foreground process, which agents were discovered, and remind me to paste the token from \`~/.config/browse-plus-agent/bridge.token\` into Extension Settings -> Local Bridge Token.`;
 
 const SYSTEMD_UNIT_TEMPLATE = `[Unit]
 Description=Browse Plus Agent Local Bridge
@@ -95,6 +98,7 @@ const ui = {
   anthropicKey: document.getElementById("anthropicKey"),
   geminiKey: document.getElementById("geminiKey"),
   saveKeysBtn: document.getElementById("saveKeysBtn"),
+  clearKeysBtn: document.getElementById("clearKeysBtn"),
   keysStatus: document.getElementById("keysStatus"),
   // Personal details for form autofill (stored locally)
   profileEnabled: document.getElementById("profileEnabled"),
@@ -117,6 +121,8 @@ const ui = {
   // Form
   form: document.getElementById("settingsForm"),
   bridgeUrl: document.getElementById("bridgeUrl"),
+  bridgeToken: document.getElementById("bridgeToken"),
+  clearBridgeTokenBtn: document.getElementById("clearBridgeTokenBtn"),
   t3Url: document.getElementById("t3Url"),
   ollamaUrl: document.getElementById("ollamaUrl"),
   llamaCppUrl: document.getElementById("llamaCppUrl"),
@@ -124,15 +130,20 @@ const ui = {
   tagTemplate: document.getElementById("tagTemplate"),
   autoSync: document.getElementById("autoSync"),
   includePageContext: document.getElementById("includePageContext"),
+  persistChatHistory: document.getElementById("persistChatHistory"),
   conciseMode: document.getElementById("conciseMode"),
   previewTag: document.getElementById("previewTag"),
   status: document.getElementById("status"),
   testConnection: document.getElementById("testConnection"),
+  clearHistoryBtn: document.getElementById("clearHistoryBtn"),
   resetDefaults: document.getElementById("resetDefaults"),
 };
 
 let settings = { ...DEFAULTS };
+let savedBridgeUrl = DEFAULTS.bridgeUrl;
+let savedOpenAiBaseUrl = DEFAULTS.openaiBaseUrl;
 let apiKeys = {};
+let bridgeToken = "";
 let userProfile = { ...PROFILE_DEFAULTS };
 let lastScan = null;
 let renderedAgents = [];
@@ -142,12 +153,16 @@ init();
 async function init() {
   try {
     settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
+    savedBridgeUrl = settings.bridgeUrl || DEFAULTS.bridgeUrl;
+    savedOpenAiBaseUrl = settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl;
     const local = await chrome.storage.local.get([
       API_KEYS_KEY,
+      BRIDGE_TOKEN_KEY,
       USER_PROFILE_KEY,
       BRIDGE_ONBOARDING_DISMISSED_KEY,
     ]);
     apiKeys = local[API_KEYS_KEY] || {};
+    bridgeToken = String(local[BRIDGE_TOKEN_KEY] || "").trim();
     userProfile = { ...PROFILE_DEFAULTS, ...(local[USER_PROFILE_KEY] || {}) };
     const isOnboardingParam = new URLSearchParams(location.search).get("onboarding") === "1";
     const dismissed = Boolean(local[BRIDGE_ONBOARDING_DISMISSED_KEY]);
@@ -162,6 +177,15 @@ async function init() {
   await scanAndAutoConfigure({ autoSave: false });
 }
 
+function hydrateSecretInput(inputEl, hasSaved, emptyPlaceholder) {
+  if (!inputEl) return;
+  // Never project stored plaintext secrets back into the DOM input value.
+  inputEl.value = "";
+  inputEl.placeholder = hasSaved
+    ? "Saved locally (leave blank to keep, or paste new value)"
+    : emptyPlaceholder;
+}
+
 function hydrateForm() {
   const isNative = settings.mode === "native";
   ui.radioNative.checked = isNative;
@@ -174,15 +198,16 @@ function hydrateForm() {
   document.documentElement.dataset.theme = settings.theme === "dark" ? "dark" : "light";
 
   ui.bridgeUrl.value = settings.bridgeUrl || DEFAULTS.bridgeUrl;
+  hydrateSecretInput(ui.bridgeToken, Boolean(bridgeToken), "Paste token from ~/.config/browse-plus-agent/bridge.token");
   ui.t3Url.value = settings.t3Url || DEFAULTS.t3Url;
   ui.ollamaUrl.value = settings.ollamaUrl || DEFAULTS.ollamaUrl;
   ui.llamaCppUrl.value = settings.llamaCppUrl || DEFAULTS.llamaCppUrl;
   ui.opencodeServeUrl.value = settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl;
   ui.openaiBaseUrl.value = settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl;
-  ui.openaiKey.value = apiKeys["openai-api"] || "";
-  ui.anthropicKey.value = apiKeys["anthropic-api"] || "";
-  ui.geminiKey.value = apiKeys["gemini-api"] || "";
-  ui.profileEnabled.checked = userProfile.enabled !== false;
+  hydrateSecretInput(ui.openaiKey, Boolean(apiKeys["openai-api"]), "sk-... (OpenAI, OpenRouter, Groq)");
+  hydrateSecretInput(ui.anthropicKey, Boolean(apiKeys["anthropic-api"]), "sk-ant-...");
+  hydrateSecretInput(ui.geminiKey, Boolean(apiKeys["gemini-api"]), "AIza...");
+  ui.profileEnabled.checked = Boolean(userProfile.enabled);
   for (const [key, id] of Object.entries(PROFILE_INPUTS)) {
     const el = document.getElementById(id);
     if (el) el.value = userProfile[key] || "";
@@ -190,6 +215,7 @@ function hydrateForm() {
   ui.tagTemplate.value = settings.tagTemplate || DEFAULTS.tagTemplate;
   ui.autoSync.checked = Boolean(settings.autoSync);
   ui.includePageContext.checked = Boolean(settings.includePageContext);
+  if (ui.persistChatHistory) ui.persistChatHistory.checked = Boolean(settings.persistChatHistory);
   ui.conciseMode.checked = Boolean(settings.conciseMode);
   renderFavouriteSelect(renderedAgents.length > 0 ? renderedAgents : AGENT_CATALOG);
   renderPreview();
@@ -216,6 +242,12 @@ function bindEvents() {
       settings.favouriteAgent = changes.favouriteAgent.newValue || "";
       shouldRefreshAgents = true;
     }
+    if (changes.bridgeUrl) {
+      savedBridgeUrl = changes.bridgeUrl.newValue || DEFAULTS.bridgeUrl;
+    }
+    if (changes.openaiBaseUrl) {
+      savedOpenAiBaseUrl = changes.openaiBaseUrl.newValue || DEFAULTS.openaiBaseUrl;
+    }
     if (shouldRefreshAgents && renderedAgents.length > 0) {
       renderAgentList(renderedAgents);
     }
@@ -239,12 +271,15 @@ function bindEvents() {
   ui.scanBtn.addEventListener("click", () => scanAndAutoConfigure({ autoSave: true }));
   ui.configureBrowseBtn.addEventListener("click", onConfigureBrowse);
   ui.saveKeysBtn.addEventListener("click", onSaveApiKeys);
+  ui.clearKeysBtn?.addEventListener("click", onClearApiKeys);
   ui.saveProfileBtn.addEventListener("click", onSaveProfile);
   ui.clearProfileBtn.addEventListener("click", onClearProfile);
+  ui.clearBridgeTokenBtn?.addEventListener("click", onClearBridgeToken);
 
   ui.tagTemplate.addEventListener("input", renderPreview);
   ui.form.addEventListener("submit", onSave);
   ui.testConnection.addEventListener("click", onTestConnection);
+  ui.clearHistoryBtn?.addEventListener("click", onClearChatHistory);
   ui.resetDefaults.addEventListener("click", onResetDefaults);
 
   document.querySelectorAll("[data-copy]").forEach((btn) => {
@@ -339,6 +374,19 @@ function bindOnboardingEvents() {
   });
 }
 
+function confirmOriginChange(fieldLabel, secretLabel, previousUrl, nextUrl) {
+  if (sameOrigin(previousUrl, nextUrl)) return true;
+  let newOrigin = nextUrl;
+  try {
+    newOrigin = new URL(nextUrl).origin;
+  } catch {
+    /* keep raw string */
+  }
+  return window.confirm(
+    `${fieldLabel} origin will change to ${newOrigin}.\n\nYour locally stored ${secretLabel} will be sent to ${newOrigin}. Continue saving?`,
+  );
+}
+
 async function onSaveApiKeys() {
   let openaiBaseUrl;
   try {
@@ -348,20 +396,65 @@ async function onSaveApiKeys() {
     return;
   }
 
+  if (!confirmOriginChange("OpenAI-Compatible Base URL", "OpenAI API key", savedOpenAiBaseUrl, openaiBaseUrl)) {
+    setStatus(ui.keysStatus, "Save cancelled.", "info");
+    return;
+  }
+
+  const nextOpenAi = ui.openaiKey.value.trim();
+  const nextAnthropic = ui.anthropicKey.value.trim();
+  const nextGemini = ui.geminiKey.value.trim();
+
   apiKeys = {
-    "openai-api": ui.openaiKey.value.trim(),
-    "anthropic-api": ui.anthropicKey.value.trim(),
-    "gemini-api": ui.geminiKey.value.trim(),
+    "openai-api": nextOpenAi || apiKeys["openai-api"] || "",
+    "anthropic-api": nextAnthropic || apiKeys["anthropic-api"] || "",
+    "gemini-api": nextGemini || apiKeys["gemini-api"] || "",
   };
 
   try {
     await chrome.storage.local.set({ [API_KEYS_KEY]: apiKeys });
     settings.openaiBaseUrl = openaiBaseUrl;
+    savedOpenAiBaseUrl = openaiBaseUrl;
     await chrome.storage.sync.set({ openaiBaseUrl });
-    setStatus(ui.keysStatus, "API keys saved locally (never synced).");
+    hydrateForm();
+    setStatus(ui.keysStatus, "API keys saved locally (unencrypted, never synced).");
     await scanAndAutoConfigure({ autoSave: false });
   } catch (error) {
     setStatus(ui.keysStatus, `Save failed: ${error.message || error}`, "error");
+  }
+}
+
+async function onClearApiKeys() {
+  apiKeys = { "openai-api": "", "anthropic-api": "", "gemini-api": "" };
+  try {
+    await chrome.storage.local.remove(API_KEYS_KEY);
+    hydrateForm();
+    setStatus(ui.keysStatus, "All saved API keys cleared.", "info");
+    await scanAndAutoConfigure({ autoSave: false });
+  } catch (error) {
+    setStatus(ui.keysStatus, `Clear failed: ${error.message || error}`, "error");
+  }
+}
+
+async function onClearBridgeToken() {
+  bridgeToken = "";
+  try {
+    await chrome.storage.local.remove(BRIDGE_TOKEN_KEY);
+    hydrateForm();
+    setStatus(ui.status, "Local Bridge Token cleared.", "info");
+    await scanAndAutoConfigure({ autoSave: false });
+  } catch (error) {
+    setStatus(ui.status, `Clear failed: ${error.message || error}`, "error");
+  }
+}
+
+async function onClearChatHistory() {
+  try {
+    await chrome.storage.local.remove(LAST_SESSION_KEY);
+    await chrome.storage.session?.remove(LAST_SESSION_KEY);
+    setStatus(ui.status, "Saved chat history cleared.", "info");
+  } catch (error) {
+    setStatus(ui.status, `Clear failed: ${error.message || error}`, "error");
   }
 }
 
@@ -413,6 +506,34 @@ async function setMode(mode) {
 // Auto-discovery & Auto-configuration
 // ---------------------------------------------------------------------------
 
+function bridgeHeaders(extra = {}) {
+  const headers = { ...extra };
+  const token = (ui.bridgeToken?.value.trim() || bridgeToken || "").trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+async function fetchBridgeJson(url, timeoutMs = 2000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      cache: "no-store",
+      headers: bridgeHeaders(),
+      signal: controller.signal,
+    });
+    if (res.status === 401) {
+      return { ok: false, unauthorized: true };
+    }
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function scanAndAutoConfigure({ autoSave = false } = {}) {
   ui.scanBtn.disabled = true;
   setStatus(ui.scanStatus, "Scanning local machine and services…", "info");
@@ -422,7 +543,7 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
   const ollamaUrl = (ui.ollamaUrl.value.trim() || settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
   const llamaCppUrl = (ui.llamaCppUrl.value.trim() || settings.llamaCppUrl || DEFAULTS.llamaCppUrl).replace(/\/$/, "");
 
-  const bridgeData = await fetchJson(`${bridgeUrl}/api/discover`, 3000);
+  const bridgeData = await fetchBridgeJson(`${bridgeUrl}/api/discover`, 3000);
 
   if (bridgeData?.ok) {
     ui.bridgeNotice.hidden = true;
@@ -491,9 +612,10 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
     );
   } else {
     // Fallback without bridge: probe local HTTP servers directly from the browser.
+    const authRequired = Boolean(bridgeData?.unauthorized);
     ui.bridgeNotice.hidden = false;
     if (ui.onboardingBridgeBadge) {
-      ui.onboardingBridgeBadge.textContent = "Bridge offline";
+      ui.onboardingBridgeBadge.textContent = authRequired ? "Token required" : "Bridge offline";
       ui.onboardingBridgeBadge.className = "badge is-warn";
     }
     const [t3Up, ollamaData, llamaCppData, relayUp] = await Promise.all([
@@ -581,8 +703,10 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
 
     setStatus(
       ui.scanStatus,
-      "Bridge offline — probed local HTTP services only. Run `npm run bridge` for full auto-discovery.",
-      "info",
+      authRequired
+        ? "Bridge is running, but rejected authentication (401). Paste the token from ~/.config/browse-plus-agent/bridge.token (or BPA_BRIDGE_TOKEN) into Local Bridge Token below and click Save settings."
+        : "Bridge offline — probed local HTTP services only. Run `npm run bridge` for full auto-discovery.",
+      authRequired ? "error" : "info",
     );
   }
 
@@ -860,7 +984,7 @@ async function onConfigureBrowse() {
   try {
     const res = await fetch(`${bridgeUrl}/api/browse/configure`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: bridgeHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({}),
     });
     const data = await res.json();
@@ -911,11 +1035,25 @@ async function onSave(event) {
     return;
   }
 
+  if (!confirmOriginChange("Local Bridge URL", "Local Bridge Token", savedBridgeUrl, bridgeUrl)) {
+    setStatus(ui.status, "Save cancelled.", "info");
+    return;
+  }
+
   const autoSync = ui.autoSync.checked;
   const includePageContext = ui.includePageContext.checked;
+  const persistChatHistory = Boolean(ui.persistChatHistory?.checked);
   const conciseMode = ui.conciseMode.checked;
+  const enteredBridgeToken = ui.bridgeToken?.value.trim() || "";
 
   try {
+    if (enteredBridgeToken) {
+      bridgeToken = enteredBridgeToken;
+      await chrome.storage.local.set({ [BRIDGE_TOKEN_KEY]: bridgeToken });
+    }
+    if (!persistChatHistory) {
+      await chrome.storage.local.remove(LAST_SESSION_KEY).catch(() => {});
+    }
     settings = {
       ...settings,
       bridgeUrl,
@@ -926,6 +1064,7 @@ async function onSave(event) {
       tagTemplate,
       autoSync,
       includePageContext,
+      persistChatHistory,
       conciseMode,
     };
     await chrome.storage.sync.set({
@@ -937,10 +1076,15 @@ async function onSave(event) {
       tagTemplate,
       autoSync,
       includePageContext,
+      persistChatHistory,
       conciseMode,
     });
+    savedBridgeUrl = bridgeUrl;
     hydrateForm();
     setStatus(ui.status, "Settings saved.");
+    if (enteredBridgeToken) {
+      await scanAndAutoConfigure({ autoSave: false });
+    }
   } catch (error) {
     setStatus(ui.status, `Save failed: ${error.message || error}`, "error");
   }

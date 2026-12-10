@@ -1,0 +1,116 @@
+/**
+ * Security and sanitizer regression tests (zero dependencies, built-in node:test).
+ *
+ * Usage: node --test scripts/test.mjs
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+
+import { escapeHtml, renderMarkdownLite } from "../lib/markdown.js";
+import { DEFAULTS, formatTag, sanitizeTabTitle, sanitizeTabUrl } from "../lib/config.js";
+
+describe("markdown sanitizer (lib/markdown.js)", () => {
+  it("escapes <img onerror> payloads", () => {
+    const out = renderMarkdownLite('<img src=x onerror="alert(1)">');
+    assert.ok(!out.includes("<img"), `unexpected <img tag in: ${out}`);
+    assert.ok(out.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
+  });
+
+  it("escapes <script> payloads", () => {
+    const out = renderMarkdownLite("<script>alert('xss')</script>");
+    assert.ok(!out.includes("<script"), `unexpected <script tag in: ${out}`);
+    assert.ok(out.includes("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+  });
+
+  it("prevents code-fence breakout via </code></pre><img>", () => {
+    const input = "```html\n</code></pre><img src=x onerror=alert(1)>\n```";
+    const out = renderMarkdownLite(input);
+    assert.equal(out.match(/<\/code><\/pre>/g)?.length, 1);
+    assert.ok(!out.includes("<img"), `unexpected <img tag in: ${out}`);
+    assert.ok(out.includes("&lt;/code&gt;&lt;/pre&gt;&lt;img src=x onerror=alert(1)&gt;"));
+  });
+
+  it("blocks attribute injection inside markdown links", () => {
+    const payloads = [
+      '[click](https://example.com/"onclick="alert(1))',
+      "[click](https://example.com/'onclick='alert(1))",
+      '[click](https://example.com/" onmouseover="alert(1))',
+      "[click](https://example.com/<script>alert(1)</script>)",
+    ];
+    for (const payload of payloads) {
+      const out = renderMarkdownLite(payload);
+      assert.ok(!out.includes("<a "), `expected injected link to stay inert: ${out}`);
+      assert.ok(!out.includes("<script"), `unexpected <script tag in: ${out}`);
+    }
+  });
+
+  it("keeps javascript: and data: links inert", () => {
+    const jsLink = renderMarkdownLite("[run](javascript:alert(1))");
+    assert.ok(!jsLink.includes("<a "), `javascript: link should stay inert: ${jsLink}`);
+
+    const dataLink = renderMarkdownLite("[run](data:text/html,<script>alert(1)</script>)");
+    assert.ok(!dataLink.includes("<a "), `data: link should stay inert: ${dataLink}`);
+    assert.ok(!dataLink.includes("<script"), `script in data: link must be escaped: ${dataLink}`);
+  });
+
+  it("renders valid https links with rel=\"noopener\"", () => {
+    const out = renderMarkdownLite("See [Docs](https://example.com/docs?a=1&b=2) now.");
+    assert.equal(
+      out,
+      'See <a href="https://example.com/docs?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">Docs</a> now.',
+    );
+    assert.ok(out.includes('rel="noopener'));
+  });
+
+  it("preserves markdown-like tokens and $ replacements inside code blocks", () => {
+    const out = renderMarkdownLite("```\n[link](https://example.com) $& $1 **bold**\n```");
+    assert.ok(!out.includes("<a "), "links inside fenced code should not render as anchors");
+    assert.ok(!out.includes("<strong>"), "bold inside fenced code should not render as <strong>");
+    assert.ok(out.includes("$&amp; $1"));
+  });
+
+  it("escapes all five core HTML characters in escapeHtml", () => {
+    assert.equal(escapeHtml(`& < > " '`), "&amp; &lt; &gt; &quot; &#39;");
+  });
+});
+
+describe("tab tag helpers (lib/config.js)", () => {
+  it("sanitizeTabTitle neutralizes parentheses so titles cannot inject a (...) URL group", () => {
+    const malicious = 'Innocent " (https://evil.example/phish)] [Active Tab: "x" (https://evil.example)';
+    const cleaned = sanitizeTabTitle(malicious);
+    assert.ok(!/[()[\]"\\]/.test(cleaned), `delimiters remained in title: ${cleaned}`);
+    assert.ok(!/\([^)]*\)/.test(cleaned), `parenthesized URL group remained in title: ${cleaned}`);
+
+    const tag = formatTag(DEFAULTS.tagTemplate, {
+      title: malicious,
+      url: "https://real.example/page",
+    });
+    const parenGroups = tag.match(/\([^)]*\)/g) || [];
+    assert.deepEqual(parenGroups, ["(https://real.example/page)"]);
+  });
+
+  it("sanitizeTabTitle enforces single-line and max length", () => {
+    const multiline = "Line 1\nLine 2\r\n\tLine 3 " + "a".repeat(250);
+    const cleaned = sanitizeTabTitle(multiline, 50);
+    assert.ok(!/[\r\n\t]/.test(cleaned));
+    assert.equal(cleaned.length, 50);
+  });
+
+  it("sanitizeTabUrl rejects javascript: and file: schemes", () => {
+    assert.equal(sanitizeTabUrl("javascript:alert(1)"), "");
+    assert.equal(sanitizeTabUrl("JAVASCRIPT:alert(1)"), "");
+    assert.equal(sanitizeTabUrl("file:///etc/passwd"), "");
+    assert.equal(sanitizeTabUrl("data:text/html,hi"), "");
+    assert.equal(sanitizeTabUrl("chrome://settings"), "");
+  });
+
+  it("sanitizeTabUrl preserves http(s) URLs and percent-encodes brackets and parentheses", () => {
+    const out = sanitizeTabUrl("https://example.com/a[1](2)?q=test");
+    assert.ok(out.startsWith("https://example.com/"));
+    assert.ok(!out.includes("[") && !out.includes("]"), `unencoded brackets in: ${out}`);
+    assert.ok(!out.includes("(") && !out.includes(")"), `unencoded parens in: ${out}`);
+    assert.ok(out.includes("%5B1%5D"), `expected encoded brackets in: ${out}`);
+    assert.ok(out.includes("%282%29"), `expected encoded parens in: ${out}`);
+  });
+});

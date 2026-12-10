@@ -2295,3 +2295,70 @@ html[data-theme="light"] .send-btn.is-stop {
   box-shadow: var(--shadow-2);
   pointer-events: none;
 }
+
+/* --- Browser tool confirmation dialog (M1) ------------------------------- */
+
+.tool-confirm-bar[hidden] {
+  display: none;
+}
+
+.tool-confirm-bar {
+  flex: 0 0 auto;
+  margin: 0 10px 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-ring);
+  border-radius: var(--rounded-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.tool-confirm-origin {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-confirm-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 17px;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.tool-confirm-detail {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline-soft);
+  border-radius: var(--rounded-md);
+  background: var(--surface-subtle);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--ink-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 88px;
+  overflow: auto;
+}
+
+.tool-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}

@@ -4,6 +4,7 @@ node_modules/
 # Release artifacts
 dist/
 *.zip
+_metadata/
 
 # Logs and local env
 *.log
