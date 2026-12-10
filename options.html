@@ -508,6 +508,12 @@
           </div>
 
           <div class="field">
+            <label for="ollamaNumCtx">Ollama Context Length (<code>num_ctx</code>)</label>
+            <input class="input input-mono" type="number" id="ollamaNumCtx" name="ollamaNumCtx" min="2048" max="262144" step="1024" placeholder="16384" />
+            <p class="hint">Tokens reserved per Ollama request (default 16384; raise to 32768+ for long pages if VRAM allows).</p>
+          </div>
+
+          <div class="field">
             <label for="llamaCppUrl">Direct llama.cpp URL</label>
             <input class="input input-mono" type="url" id="llamaCppUrl" name="llamaCppUrl" placeholder="http://127.0.0.1:8080" spellcheck="false" autocomplete="off" required />
             <p class="hint"><code>llama-server</code> OpenAI-compatible endpoint (works without the bridge).</p>

@@ -121,8 +121,8 @@ restarts and reaches both the Native Chat UI and the Embedded Web UI iframe.
    `manifest.json`).
 6. Pin **Browse Plus Agent** from the extensions (puzzle) menu.
 7. Click the toolbar icon: the T3 Code Side Panel opens.
-8. If the panel says **T3 Code non è raggiungibile**, start `t3` and press
-   **Riprova** (the panel also retries automatically every 15 seconds).
+8. If the panel says **Web UI is unreachable**, start `t3` and press
+   **Retry** (the panel also retries automatically every 15 seconds).
 
 Icons are committed, but you can regenerate them at any time with
 `npm run icons`.
@@ -255,14 +255,14 @@ Open the extension options from the panel gear icon (or
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| **URL del server T3 Code** | `http://127.0.0.1:3773` | Also accepts a Tailscale IP or `https://app.t3.codes`. |
-| **Formato del tag iniettato** | `[Active Tab: "{title}" ({url})]` | Placeholders `{title}` and `{url}`. |
-| **Auto-sync attivo** | `true` | Default for the toolbar toggle. |
+| **Embedded Web UI URL** | `http://127.0.0.1:3773` | Also accepts a Tailscale IP or `https://app.t3.codes`. |
+| **Active tab context tag format** | `[Active Tab: "{title}" ({url})]` | Placeholders `{title}` and `{url}`. |
+| **Auto-attach active browser tab by default** | `true` | Default for the toolbar toggle. |
 
 The toolbar also has:
 
 - **Auto-sync** toggle: pause/resume automatic prompt updates.
-- **Inserisci scheda ora**: inject the current tab once.
+- **+ Tab**: inject the current tab once.
 - **⚙**: open options.
 - **⌃**: collapse the toolbar (a small handle brings it back).
 
@@ -323,7 +323,7 @@ The skill tells OpenCode to:
 ### 3. Use it
 
 1. Open the Side Panel on any page.
-2. Switch tabs (or click **Inserisci scheda ora**).
+2. Switch tabs (or click **+ Tab**).
 3. The prompt now starts with something like:
 
    ```
@@ -419,13 +419,13 @@ GitHub release. `dist/` and `*.zip` are git-ignored.
 
 ## Troubleshooting
 
-**"T3 Code non è raggiungibile"**
+**"Web UI is unreachable"**
 Start the server (`t3`), verify the port (`http://127.0.0.1:3773`), then press
-**Riprova**. For a remote server check the URL, firewall and Tailscale status.
+**Retry**. For a remote server check the URL, firewall and Tailscale status.
 
 **The tag does not appear in the prompt**
 Open a chat in T3 Code so the composer exists, check that Auto-sync is on, then
-try **Inserisci scheda ora**. If the panel reports "Prompt non trovato", T3 Code's
+try **+ Tab**. If the panel reports "Prompt not found in Web UI", T3 Code's
 composer markup may have changed: inspect the page and extend
 `PROMPT_SELECTORS` in `content.js`.
 

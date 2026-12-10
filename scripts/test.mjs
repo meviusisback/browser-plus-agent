@@ -9,10 +9,12 @@ import assert from "node:assert/strict";
 
 import { escapeHtml, renderMarkdownLite } from "../lib/markdown.js";
 import {
+  AGENT_CATALOG,
   DEFAULTS,
   agentSupportsProfiles,
   formatTag,
   getAgentProfileKind,
+  normalizeOllamaNumCtx,
   sanitizeTabTitle,
   sanitizeTabUrl,
 } from "../lib/config.js";
@@ -148,5 +150,20 @@ describe("agent profile/bot support (lib/config.js)", () => {
       assert.equal(agentSupportsProfiles(id), false, `expected ${id} not to support profiles/bots`);
       assert.equal(getAgentProfileKind(id), "");
     }
+  });
+});
+
+describe("local LLM config helpers (lib/config.js)", () => {
+  it("normalizeOllamaNumCtx clamps and defaults safely", () => {
+    assert.equal(normalizeOllamaNumCtx(undefined), DEFAULTS.ollamaNumCtx);
+    assert.equal(normalizeOllamaNumCtx("abc"), DEFAULTS.ollamaNumCtx);
+    assert.equal(normalizeOllamaNumCtx(512), 2048);
+    assert.equal(normalizeOllamaNumCtx(32768), 32768);
+    assert.equal(normalizeOllamaNumCtx(999999), 262144);
+  });
+
+  it("enables extension browser tools for llama.cpp", () => {
+    const llamacpp = AGENT_CATALOG.find((a) => a.id === "llamacpp");
+    assert.equal(llamacpp?.browseSupport, "extension");
   });
 });

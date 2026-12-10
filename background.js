@@ -756,11 +756,12 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
 
   const maxText = compact ? 1500 : 3500;
   const maxFields = compact ? 15 : 30;
+  const maxInteractive = compact ? 30 : 60;
 
   const results = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    args: [maxText, maxFields, SENSITIVE_AUTOCOMPLETE_SOURCE, SENSITIVE_FIELD_NAME_SOURCE],
-    func: (MAX_TEXT, MAX_FIELDS, acSource, nameSource) => {
+    args: [maxText, maxFields, maxInteractive, SENSITIVE_AUTOCOMPLETE_SOURCE, SENSITIVE_FIELD_NAME_SOURCE],
+    func: (MAX_TEXT, MAX_FIELDS, MAX_INTERACTIVE, acSource, nameSource) => {
       const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
       const sensitiveAcRe = new RegExp(acSource);
       const sensitiveNameRe = new RegExp(nameSource, "i");
@@ -832,7 +833,74 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
       const text = rawText.slice(0, MAX_TEXT);
       const truncated = rawText.length > MAX_TEXT;
 
-      return { selection, headings, fields, buttons, text, truncated };
+      for (const old of document.querySelectorAll("[data-bpa-idx]")) {
+        old.removeAttribute("data-bpa-idx");
+      }
+      const interactive = [];
+      const interactiveNodes = document.querySelectorAll(
+        'a[href], button, [role="button"], [role="link"], input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="textbox"], summary',
+      );
+      for (const el of interactiveNodes) {
+        if (interactive.length >= MAX_INTERACTIVE) break;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        const style = getComputedStyle(el);
+        if (style.visibility === "hidden" || style.display === "none") continue;
+
+        const tag = el.tagName.toLowerCase();
+        const type = tag === "input" ? (el.type || "text").toLowerCase() : tag;
+        let lbl = "";
+        if (el.id) {
+          const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+          if (l) lbl = collapse(l.innerText);
+        }
+        if (!lbl) {
+          const parentLbl = el.closest("label");
+          if (parentLbl) lbl = collapse(parentLbl.innerText);
+        }
+        lbl =
+          lbl ||
+          collapse(
+            el.getAttribute("aria-label") ||
+              el.placeholder ||
+              el.getAttribute("data-tooltip") ||
+              el.innerText ||
+              el.value ||
+              el.name,
+          );
+        if (!lbl && tag !== "input" && tag !== "textarea" && tag !== "select") continue;
+
+        const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+        const sensitive =
+          type === "password" ||
+          sensitiveAcRe.test(ac) ||
+          sensitiveNameRe.test(`${el.name || ""} ${el.id || ""} ${lbl}`);
+
+        let val = "";
+        if (tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable) {
+          if (sensitive) {
+            val = el.value ? "[redacted]" : "";
+          } else if (type === "checkbox" || type === "radio") {
+            val = el.checked ? "checked" : "unchecked";
+          } else if (tag === "select") {
+            val = collapse(el.options?.[el.selectedIndex]?.text || el.value);
+          } else {
+            val = collapse(el.isContentEditable ? el.textContent : el.value).slice(0, 80);
+          }
+        }
+
+        const idx = interactive.length + 1;
+        el.setAttribute("data-bpa-idx", String(idx));
+        const kind = tag === "input" ? `input:${type}` : tag;
+        interactive.push({
+          idx,
+          kind,
+          label: lbl.slice(0, 64),
+          value: val,
+        });
+      }
+
+      return { selection, headings, fields, buttons, interactive, text, truncated };
     },
   });
 
@@ -842,6 +910,14 @@ async function extractTabContext(requestedTabId, { compact = false } = {}) {
   const parts = [];
   if (snap.selection) parts.push(`Selected text: ${snap.selection}`);
   if (snap.headings?.length) parts.push(`Headings: ${snap.headings.join(" | ")}`);
+  if (snap.interactive?.length) {
+    const lines = snap.interactive.map((it) => {
+      const val = it.value ? ` = "${it.value}"` : "";
+      const lbl = it.label ? ` ${it.label}` : "";
+      return `[${it.idx}] <${it.kind}>${lbl}${val}`;
+    });
+    parts.push(`Interactive elements (pass index to click_element / fill_field):\n${lines.join("\n")}`);
+  }
   if (snap.fields?.length) {
     const lines = snap.fields.map((f) => {
       const id = f.label || f.name || f.type;
@@ -965,18 +1041,22 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
   }
 
   if (toolName === "click_element") {
+    const idx = Number.isInteger(Number(args.index)) && Number(args.index) > 0 ? Number(args.index) : 0;
     const selector = String(args.selector || "").trim();
     const textMatch = String(args.text || "").trim().toLowerCase();
     const res = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      args: [selector, textMatch],
-      func: (sel, txt) => {
+      args: [idx, selector, textMatch],
+      func: (indexArg, sel, txt) => {
         const isVis = (el) => {
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         };
         let target = null;
-        if (sel) {
+        if (indexArg > 0) {
+          target = document.querySelector(`[data-bpa-idx="${indexArg}"]`);
+        }
+        if (!target && sel) {
           const matches = Array.from(document.querySelectorAll(sel));
           target = matches.find(isVis) || matches[0] || null;
         }
@@ -1020,13 +1100,14 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
   }
 
   if (toolName === "fill_field") {
+    const idx = Number.isInteger(Number(args.index)) && Number(args.index) > 0 ? Number(args.index) : 0;
     const selector = String(args.selector || "").trim();
     const labelQuery = String(args.label || args.name || "").trim().toLowerCase();
     const value = String(args.value ?? "");
     const res = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      args: [selector, labelQuery, value, SENSITIVE_AUTOCOMPLETE_SOURCE, SENSITIVE_FIELD_NAME_SOURCE],
-      func: (sel, lbl, val, acSource, nameSource) => {
+      args: [idx, selector, labelQuery, value, SENSITIVE_AUTOCOMPLETE_SOURCE, SENSITIVE_FIELD_NAME_SOURCE],
+      func: (indexArg, sel, lbl, val, acSource, nameSource) => {
         const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
         const sensitiveAcRe = new RegExp(acSource);
         const sensitiveNameRe = new RegExp(nameSource, "i");
@@ -1035,7 +1116,10 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
           return r.width > 0 && r.height > 0;
         };
         let target = null;
-        if (sel) {
+        if (indexArg > 0) {
+          target = document.querySelector(`[data-bpa-idx="${indexArg}"]`);
+        }
+        if (!target && sel) {
           const matches = Array.from(document.querySelectorAll(sel));
           target = matches.find(isVis) || matches[0] || null;
         }

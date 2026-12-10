@@ -17,6 +17,7 @@ import {
   PROFILE_DEFAULTS,
   USER_PROFILE_KEY,
   formatTag,
+  normalizeOllamaNumCtx,
   normalizeT3Url,
   sameOrigin,
 } from "./lib/config.js";
@@ -125,6 +126,7 @@ const ui = {
   clearBridgeTokenBtn: document.getElementById("clearBridgeTokenBtn"),
   t3Url: document.getElementById("t3Url"),
   ollamaUrl: document.getElementById("ollamaUrl"),
+  ollamaNumCtx: document.getElementById("ollamaNumCtx"),
   llamaCppUrl: document.getElementById("llamaCppUrl"),
   opencodeServeUrl: document.getElementById("opencodeServeUrl"),
   tagTemplate: document.getElementById("tagTemplate"),
@@ -201,6 +203,7 @@ function hydrateForm() {
   hydrateSecretInput(ui.bridgeToken, Boolean(bridgeToken), "Paste token from ~/.config/browse-plus-agent/bridge.token");
   ui.t3Url.value = settings.t3Url || DEFAULTS.t3Url;
   ui.ollamaUrl.value = settings.ollamaUrl || DEFAULTS.ollamaUrl;
+  ui.ollamaNumCtx.value = String(normalizeOllamaNumCtx(settings.ollamaNumCtx));
   ui.llamaCppUrl.value = settings.llamaCppUrl || DEFAULTS.llamaCppUrl;
   ui.opencodeServeUrl.value = settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl;
   ui.openaiBaseUrl.value = settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl;
@@ -1056,11 +1059,14 @@ async function onSave(event) {
     if (!persistChatHistory) {
       await chrome.storage.local.remove(LAST_SESSION_KEY).catch(() => {});
     }
+    const ollamaNumCtx = normalizeOllamaNumCtx(ui.ollamaNumCtx.value);
+    ui.ollamaNumCtx.value = String(ollamaNumCtx);
     settings = {
       ...settings,
       bridgeUrl,
       t3Url,
       ollamaUrl,
+      ollamaNumCtx,
       llamaCppUrl,
       opencodeServeUrl,
       tagTemplate,
@@ -1073,6 +1079,7 @@ async function onSave(event) {
       bridgeUrl,
       t3Url,
       ollamaUrl,
+      ollamaNumCtx,
       llamaCppUrl,
       opencodeServeUrl,
       tagTemplate,

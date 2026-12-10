@@ -2091,7 +2091,10 @@ async function sendMessage() {
   renderMessages();
   saveLastSession();
 
-  const useDirectLlm = Boolean(AGENT_CATALOG.find((a) => a.id === agentId)?.directApi) || agentId === "ollama";
+  const useDirectLlm =
+    Boolean(AGENT_CATALOG.find((a) => a.id === agentId)?.directApi) ||
+    agentId === "ollama" ||
+    agentId === "llamacpp";
   if (useDirectLlm) {
     const resolvedModel =
       agentId === "ollama"
@@ -2099,11 +2102,15 @@ async function sendMessage() {
           state.ollamaModels[0] ||
           getAvailableChatAgents().find((a) => a.id === "ollama")?.models?.[0] ||
           ""
-        : savedAgent.model || "";
+        : agentId === "llamacpp"
+          ? savedAgent.model || state.llamaCppModels[0] || ""
+          : savedAgent.model || "";
     const resolvedBaseUrl =
       agentId === "ollama"
         ? state.settings.ollamaUrl || DEFAULTS.ollamaUrl
-        : state.settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl;
+        : agentId === "llamacpp"
+          ? state.settings.llamaCppUrl || DEFAULTS.llamaCppUrl
+          : state.settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl;
 
     state.abortController = new AbortController();
     try {
@@ -2112,6 +2119,7 @@ async function sendMessage() {
         apiKey: state.apiKeys?.[agentId] || "",
         baseUrl: resolvedBaseUrl,
         model: resolvedModel,
+        ollamaNumCtx: state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx,
         reasoning: state.settings.reasoningEffort || "",
         history: state.messages.slice(0, -1),
         finalPrompt,
@@ -2188,11 +2196,6 @@ async function sendMessage() {
     return;
   }
 
-  if (!state.bridgeOnline && agentId === "llamacpp" && state.llamaCppDirectOnline) {
-    await streamDirectLlamaCpp(finalPrompt, savedAgent.model, assistantMsg);
-    return;
-  }
-
   if (!state.bridgeOnline) {
     assistantMsg.streaming = false;
     assistantMsg.status = "";
@@ -2220,6 +2223,7 @@ async function sendMessage() {
         sessionId: state.sessionId,
         model: savedAgent.model || "",
         profile: activeProfile,
+        ollamaNumCtx: state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx,
         reasoning: getAgentReasoningLevels(agentId).includes(state.settings.reasoningEffort || "")
           ? state.settings.reasoningEffort || ""
           : "",
@@ -2301,77 +2305,6 @@ async function sendMessage() {
     assistantMsg.streaming = false;
     state.abortController = null;
     state.activeRequestId = "";
-    setStreaming(false);
-    renderMessages();
-    saveLastSession();
-  }
-}
-
-async function streamDirectLlamaCpp(finalPrompt, configuredModel, assistantMsg) {
-  const llamaCppUrl = (state.settings.llamaCppUrl || DEFAULTS.llamaCppUrl).replace(/\/$/, "");
-  const model = configuredModel || state.llamaCppModels[0] || "";
-
-  state.abortController = new AbortController();
-  try {
-    const history = state.messages.slice(0, -1).map((m, i, arr) => ({
-      role: m.role,
-      content: i === arr.length - 1 ? finalPrompt : m.text,
-    }));
-
-    const payload = { messages: history, stream: true };
-    if (model) payload.model = model;
-
-    const res = await fetch(`${llamaCppUrl}/v1/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: state.abortController.signal,
-    }).catch((err) => {
-      if (err?.name === "AbortError") throw err;
-      throw new Error(
-        `Cannot reach llama.cpp server at ${llamaCppUrl}. Start \`llama-server -m <model.gguf> --port 8080\` or update the URL in Settings.`,
-      );
-    });
-
-    if (!res.ok || !res.body) throw new Error(`llama.cpp returned HTTP ${res.status}`);
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (!dataStr || dataStr === "[DONE]") continue;
-        try {
-          const chunk = JSON.parse(dataStr);
-          const delta = chunk.choices?.[0]?.delta?.content;
-          if (delta) {
-            assistantMsg.status = "";
-            assistantMsg.text += delta;
-            renderMessages();
-          }
-        } catch {
-          /* skip */
-        }
-      }
-    }
-  } catch (error) {
-    if (error.name !== "AbortError") {
-      assistantMsg.isError = true;
-      assistantMsg.text = error.message || String(error);
-    }
-  } finally {
-    assistantMsg.streaming = false;
-    assistantMsg.status = "";
-    state.abortController = null;
     setStreaming(false);
     renderMessages();
     saveLastSession();

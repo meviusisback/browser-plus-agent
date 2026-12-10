@@ -460,7 +460,7 @@ const AGENT_DEFS = [
     description: "Local LLMs via llama-server OpenAI-compatible HTTP API",
     binaries: ["llama-server", "llama-cli"],
     browseKey: null,
-    browseSupport: "context-only",
+    browseSupport: "extension",
     mcpConfigPaths: [],
     supportsNativeChat: true,
     defaultHttpUrl: "http://127.0.0.1:8080",
@@ -1336,10 +1336,15 @@ async function handleOllamaChat(req, res, body) {
       ? body.history
       : [{ role: "user", content: body.message }];
 
+    const rawCtx = Number(body.ollamaNumCtx);
+    const numCtx = Number.isFinite(rawCtx) && rawCtx > 0
+      ? Math.max(2048, Math.min(262144, Math.round(rawCtx)))
+      : 16384;
+
     const upstream = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, messages, stream: true }),
+      body: JSON.stringify({ model, messages, stream: true, options: { num_ctx: numCtx } }),
       signal: controller.signal,
       redirect: "manual",
     });
