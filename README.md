@@ -23,6 +23,10 @@ It supports **two modes**, switchable anytime from Settings or the Side Panel to
 No frameworks, no bundler, no dependencies: plain HTML, CSS and modern JavaScript.
 Load it unpacked in Chrome/Vivaldi directly from this repository.
 
+<p align="center">
+  <img src="assets/screenshot.jpg" width="380" alt="Browse Plus Agent side panel" />
+</p>
+
 ---
 
 ## Quick Start (Native Multi-Agent Mode + Auto-Discovery)
