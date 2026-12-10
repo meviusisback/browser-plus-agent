@@ -22,8 +22,6 @@
     tagTemplate: '[Active Tab: "{title}" ({url})]',
   };
 
-  const ACTIVE_TAB_KEY = "activeTab";
-
   /** Generic fallback when the user changed the template after injecting an old tag. */
   const GENERIC_TAG_PATTERN = /^\[Active Tab:[^\n]*?\][ \t]*\n?/;
 
@@ -54,6 +52,8 @@
     lastUserInput: 0,
     /** True while we dispatch synthetic events, so they are not mistaken for user input. */
     selfDispatch: false,
+    /** Port to background service worker for active-tab push updates. */
+    bgPort: null,
   };
 
   init();
@@ -98,22 +98,54 @@
 
     chrome.storage.onChanged.addListener(onStorageChanged);
     chrome.runtime.onMessage.addListener(onRuntimeMessage);
+    connectBackgroundPort();
 
     // Start on a fresh projectless thread once inside the side panel iframe.
     maybeStartNewThread();
 
     // Catch up when T3 Code loads after the tab event already happened.
+    await requestCurrentActiveTab();
+  }
+
+  function connectBackgroundPort() {
+    if (state.bgPort) return;
     try {
-      const local = await chrome.storage.local.get(ACTIVE_TAB_KEY);
-      const tab = local[ACTIVE_TAB_KEY];
-      if (tab?.stamp && tab.stamp !== state.lastStamp) {
-        state.lastStamp = tab.stamp;
-        if (tab.force || state.settings.autoSync) {
-          queueInjection(tab, tab.force ? "manual" : tab.reason || "auto");
+      const port = chrome.runtime.connect({ name: "embed-content" });
+      state.bgPort = port;
+      port.onMessage.addListener((message) => {
+        if (message?.type === "INJECT_ACTIVE_TAB" && message.tab) {
+          handleIncomingTab(message.tab, Boolean(message.force));
         }
+      });
+      port.onDisconnect.addListener(() => {
+        if (state.bgPort === port) state.bgPort = null;
+        if (state.settings.mode === "embed") {
+          setTimeout(connectBackgroundPort, 1000);
+        }
+      });
+    } catch {
+      state.bgPort = null;
+    }
+  }
+
+  async function requestCurrentActiveTab() {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: "GET_ACTIVE_TAB" });
+      const tab = res?.tab;
+      if (tab?.url) {
+        handleIncomingTab(tab, Boolean(tab.force));
       }
     } catch (error) {
-      console.warn("[Browse Plus Agent] Could not read active tab:", error);
+      console.warn("[Browse Plus Agent] Could not request active tab:", error);
+    }
+  }
+
+  function handleIncomingTab(tab, force = false) {
+    if (!tab?.url) return;
+    if (tab.stamp && tab.stamp === state.lastStamp) return;
+    if (tab.stamp) state.lastStamp = tab.stamp;
+    if (force || tab.force || state.settings.autoSync) {
+      queueInjection(tab, force || tab.force ? "manual" : tab.reason || "auto");
     }
   }
 
@@ -180,8 +212,8 @@
           setTimeout(async () => {
             if (!state.settings.autoSync) return;
             try {
-              const local = await chrome.storage.local.get(ACTIVE_TAB_KEY);
-              const tab = local[ACTIVE_TAB_KEY];
+              const res = await chrome.runtime.sendMessage({ type: "GET_ACTIVE_TAB" });
+              const tab = res?.tab;
               if (tab?.url) queueInjection(tab, "auto");
             } catch {
               /* ignore */
@@ -211,26 +243,15 @@
   }
 
   function onStorageChanged(changes, area) {
-    if (area === "sync") {
-      for (const [key, { newValue }] of Object.entries(changes)) {
-        if (key in DEFAULTS) state.settings[key] = newValue;
-      }
-      return;
-    }
-
-    if (area !== "local" || !changes[ACTIVE_TAB_KEY]) return;
-    const tab = changes[ACTIVE_TAB_KEY].newValue;
-    if (!tab?.stamp || tab.stamp === state.lastStamp) return;
-
-    state.lastStamp = tab.stamp;
-    if (tab.force || state.settings.autoSync) {
-      queueInjection(tab, tab.force ? "manual" : tab.reason || "auto");
+    if (area !== "sync") return;
+    for (const [key, { newValue }] of Object.entries(changes)) {
+      if (key in DEFAULTS) state.settings[key] = newValue;
     }
   }
 
   function onRuntimeMessage(message) {
     if (message?.type === "INJECT_ACTIVE_TAB" && message.tab) {
-      queueInjection(message.tab, message.force ? "manual" : "auto");
+      handleIncomingTab(message.tab, Boolean(message.force));
     }
   }
 

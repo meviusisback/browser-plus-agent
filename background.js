@@ -38,6 +38,13 @@ let settings = { ...DEFAULTS };
 let debounceTimer = 0;
 let restoringCookies = false;
 const embedPanelPorts = new Set();
+const embedContentPorts = new Set();
+let latestPublishedTab = null;
+
+// Restrict chrome.storage.local (API keys, bridge token, user profile) to trusted extension contexts only.
+chrome.storage.local
+  ?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" })
+  .catch((error) => console.warn("[Browse Plus Agent] setAccessLevel failed:", error));
 
 // ---------------------------------------------------------------------------
 // Side panel behaviour
@@ -459,7 +466,44 @@ chrome.cookies?.onChanged.addListener(({ removed, cookie }) => {
   upgradeCookieForIframe(cookie, fallbackOrigin).catch(() => {});
 });
 
+function configuredT3Origin() {
+  try {
+    return new URL(settings.t3Url || DEFAULTS.t3Url).origin;
+  } catch {
+    return "";
+  }
+}
+
+function isTrustedEmbedContentSender(sender) {
+  if (sender?.id !== chrome.runtime.id) return false;
+  if (settings.mode !== "embed") return false;
+  const targetOrigin = configuredT3Origin();
+  if (!targetOrigin) return false;
+  const senderOrigin =
+    sender?.origin ||
+    (() => {
+      try {
+        return sender?.url ? new URL(sender.url).origin : "";
+      } catch {
+        return "";
+      }
+    })();
+  return senderOrigin === targetOrigin;
+}
+
 chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === "embed-content") {
+    if (!isTrustedEmbedContentSender(port.sender)) {
+      port.disconnect();
+      return;
+    }
+    embedContentPorts.add(port);
+    port.onDisconnect.addListener(() => {
+      embedContentPorts.delete(port);
+    });
+    return;
+  }
+
   if (port.name !== "embed-panel") return;
   if (port.sender?.id !== chrome.runtime.id || port.sender?.tab) {
     port.disconnect();
@@ -533,13 +577,40 @@ async function publishActiveTab(reason, force = false) {
     force: Boolean(force),
   };
 
-  // Channel 1: durable bus consumed by content.js.
+  // Channel 1: trusted local cache for extension pages (side panel).
+  latestPublishedTab = payload;
   await chrome.storage.local.set({ [ACTIVE_TAB_KEY]: payload });
 
   // Channel 2: best-effort live notification for the side panel.
   chrome.runtime.sendMessage({ type: "ACTIVE_TAB_CHANGED", tab: payload }).catch(() => {
     /* No listener (panel closed) is perfectly normal. */
   });
+
+  // Channel 3: direct delivery to the embed content script (since storage.local is trusted-only).
+  for (const port of embedContentPorts) {
+    try {
+      port.postMessage({ type: "INJECT_ACTIVE_TAB", tab: payload, force: Boolean(force) });
+    } catch {
+      embedContentPorts.delete(port);
+    }
+  }
+  if (settings.mode === "embed") {
+    const t3Origin = configuredT3Origin();
+    if (t3Origin) {
+      chrome.tabs
+        .query({ url: `${t3Origin}/*` })
+        .then((tabs) => {
+          for (const t of tabs) {
+            if (typeof t.id === "number") {
+              chrome.tabs
+                .sendMessage(t.id, { type: "INJECT_ACTIVE_TAB", tab: payload, force: Boolean(force) })
+                .catch(() => {});
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  }
 
   return { ok: true, tab: payload };
 }
@@ -709,6 +780,33 @@ chrome.runtime.onStartup.addListener(() => {
  *  - RESTORE_T3_COOKIES: restore original cookie attributes when leaving embed mode
  */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Allow the embed content script to read ONLY the active tab context (no privileged actions).
+  if (message?.type === "GET_ACTIVE_TAB" && isTrustedEmbedContentSender(sender)) {
+    (async () => {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (isInjectable(tab)) {
+        const current = {
+          tabId: tab.id,
+          title: tab.title || "",
+          url: tab.url || "",
+          stamp: Date.now(),
+          reason: "init",
+          force: false,
+        };
+        sendResponse({ tab: current, injectable: true });
+        return;
+      }
+      if (latestPublishedTab) {
+        sendResponse({ tab: latestPublishedTab, injectable: true });
+        return;
+      }
+      const stored = await chrome.storage.local.get(ACTIVE_TAB_KEY).catch(() => ({}));
+      const fallback = stored?.[ACTIVE_TAB_KEY] || null;
+      sendResponse({ tab: fallback, injectable: Boolean(fallback?.url) });
+    })().catch((error) => sendResponse({ tab: null, injectable: false, error: String(error) }));
+    return true;
+  }
+
   // Only accept privileged runtime messages from this extension's own pages (never content scripts).
   if (sender?.id !== chrome.runtime.id || sender?.tab) {
     return false;
