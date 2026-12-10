@@ -443,11 +443,17 @@ function bindEvents() {
 
   ui.retryBridge.addEventListener("click", () => probeNativeBackends({ forceRefresh: true }));
 
-  ui.toolConfirmAllow?.addEventListener("click", () => resolveToolConfirmation(true));
+  ui.toolConfirmAllow?.addEventListener("click", async () => {
+    await ensureTabHostPermission(state.activeTab?.url);
+    resolveToolConfirmation(true);
+  });
   ui.toolConfirmDeny?.addEventListener("click", () => resolveToolConfirmation(false, "Action denied by user."));
 
   ui.pageContextToggle.addEventListener("click", async () => {
     const next = !state.settings.includePageContext;
+    if (next && state.activeTab?.url) {
+      await ensureTabHostPermission(state.activeTab.url);
+    }
     state.settings.includePageContext = next;
     await chrome.storage.sync.set({ includePageContext: next });
     renderTabContext();
@@ -2532,6 +2538,25 @@ function bindTooltips() {
   });
   document.addEventListener("focusout", hide);
   document.addEventListener("pointerdown", hide);
+}
+
+async function ensureTabHostPermission(rawUrl) {
+  if (!rawUrl || !chrome.permissions?.contains || !chrome.permissions?.request) return true;
+  let pattern = "";
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    pattern = `${parsed.origin}/*`;
+  } catch {
+    return false;
+  }
+  try {
+    const has = await chrome.permissions.contains({ origins: [pattern] });
+    if (has) return true;
+    return await chrome.permissions.request({ origins: [pattern] });
+  } catch {
+    return false;
+  }
 }
 
 function toast(message, isError = false) {

@@ -381,6 +381,25 @@ function bindOnboardingEvents() {
   });
 }
 
+async function ensureOriginPermission(rawUrl) {
+  if (!chrome.permissions?.contains || !chrome.permissions?.request) return true;
+  let pattern = "";
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    pattern = `${parsed.origin}/*`;
+  } catch {
+    return false;
+  }
+  try {
+    const has = await chrome.permissions.contains({ origins: [pattern] });
+    if (has) return true;
+    return await chrome.permissions.request({ origins: [pattern] });
+  } catch {
+    return false;
+  }
+}
+
 function confirmOriginChange(fieldLabel, secretLabel, previousUrl, nextUrl) {
   if (!sameOrigin(previousUrl, nextUrl)) {
     let newOrigin = nextUrl;
@@ -418,6 +437,8 @@ async function onSaveApiKeys() {
     setStatus(ui.keysStatus, "Save cancelled.", "info");
     return;
   }
+
+  await ensureOriginPermission(openaiBaseUrl);
 
   const nextOpenAi = ui.openaiKey.value.trim();
   const nextAnthropic = ui.anthropicKey.value.trim();
@@ -1085,6 +1106,10 @@ async function onSave(event) {
   if (!confirmOriginChange("Local Bridge URL", "Local Bridge Token", savedBridgeUrl, bridgeUrl)) {
     setStatus(ui.status, "Save cancelled.", "info");
     return;
+  }
+
+  for (const endpointUrl of [bridgeUrl, t3Url, ollamaUrl, llamaCppUrl, opencodeServeUrl]) {
+    await ensureOriginPermission(endpointUrl);
   }
 
   const autoSync = ui.autoSync.checked;
