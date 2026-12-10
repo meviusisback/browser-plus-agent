@@ -8,7 +8,14 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import { escapeHtml, renderMarkdownLite } from "../lib/markdown.js";
-import { DEFAULTS, formatTag, sanitizeTabTitle, sanitizeTabUrl } from "../lib/config.js";
+import {
+  DEFAULTS,
+  agentSupportsProfiles,
+  formatTag,
+  getAgentProfileKind,
+  sanitizeTabTitle,
+  sanitizeTabUrl,
+} from "../lib/config.js";
 
 describe("markdown sanitizer (lib/markdown.js)", () => {
   it("escapes <img onerror> payloads", () => {
@@ -112,5 +119,34 @@ describe("tab tag helpers (lib/config.js)", () => {
     assert.ok(!out.includes("(") && !out.includes(")"), `unencoded parens in: ${out}`);
     assert.ok(out.includes("%5B1%5D"), `expected encoded brackets in: ${out}`);
     assert.ok(out.includes("%282%29"), `expected encoded parens in: ${out}`);
+  });
+});
+
+describe("agent profile/bot support (lib/config.js)", () => {
+  it("identifies agents that support multiple profiles or bots", () => {
+    for (const id of ["opencode", "hermes", "omp", "claude", "codex", "agy"]) {
+      assert.equal(agentSupportsProfiles(id), true, `expected ${id} to support profiles/bots`);
+      assert.ok(
+        ["profile", "agent"].includes(getAgentProfileKind(id)),
+        `expected valid profileKind for ${id}`,
+      );
+    }
+  });
+
+  it("keeps all other agents unchanged (no profile/bot support)", () => {
+    for (const id of [
+      "openai-api",
+      "anthropic-api",
+      "gemini-api",
+      "pi",
+      "gemini",
+      "ollama",
+      "llamacpp",
+      "t3",
+      "orca",
+    ]) {
+      assert.equal(agentSupportsProfiles(id), false, `expected ${id} not to support profiles/bots`);
+      assert.equal(getAgentProfileKind(id), "");
+    }
   });
 });

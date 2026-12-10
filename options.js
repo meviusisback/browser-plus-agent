@@ -560,10 +560,12 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
     for (const agent of bridgeData.agents || []) {
       const prev = nextConfigured[agent.id] || {};
       nextConfigured[agent.id] = {
+        ...prev,
         enabled: prev.enabled !== undefined ? prev.enabled : Boolean(agent.installed),
         model:
           prev.model ||
           ((agent.id === "ollama" || agent.id === "llamacpp") && agent.models?.[0] ? agent.models[0] : ""),
+        profile: prev.profile || "",
         name: agent.name,
         browseConfigured: Boolean(agent.browseConfigured),
         supportsNativeChat: Boolean(agent.supportsNativeChat),

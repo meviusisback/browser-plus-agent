@@ -16,8 +16,10 @@ import {
   DEFAULTS,
   PROFILE_DEFAULTS,
   USER_PROFILE_KEY,
+  agentSupportsProfiles,
   formatTag,
   formatUserProfile,
+  getAgentProfileKind,
 } from "./lib/config.js";
 import { runDirectChat } from "./lib/direct-llm.js";
 import { escapeHtml, renderMarkdownLite } from "./lib/markdown.js";
@@ -112,6 +114,15 @@ const ui = {
   agentIcon: document.getElementById("agentIcon"),
   agentLabel: document.getElementById("agentLabel"),
   agentMenu: document.getElementById("agentMenu"),
+  profileDropdown: document.getElementById("profileDropdown"),
+  profileTrigger: document.getElementById("profileTrigger"),
+  profileIcon: document.getElementById("profileIcon"),
+  profileLabel: document.getElementById("profileLabel"),
+  profileMenu: document.getElementById("profileMenu"),
+  profileMenuTitle: document.getElementById("profileMenuTitle"),
+  profileCustomInput: document.getElementById("profileCustomInput"),
+  profileApplyBtn: document.getElementById("profileApplyBtn"),
+  profileOptions: document.getElementById("profileOptions"),
   modelDropdown: document.getElementById("modelDropdown"),
   modelTrigger: document.getElementById("modelTrigger"),
   modelIcon: document.getElementById("modelIcon"),
@@ -159,6 +170,7 @@ const state = {
   ollamaDirectOnline: false,
   llamaCppDirectOnline: false,
   opencodeServeOnline: false,
+  opencodeServeAgents: [],
   ollamaModels: [],
   llamaCppModels: [],
   discoveredAgents: [],
@@ -225,7 +237,11 @@ async function init() {
         streaming: false,
         status: m.streaming ? (m.text ? "" : "Interrupted.") : m.status || "",
       }));
-      if (savedSession.sessionId && savedSession.agentId === state.settings.activeAgent) {
+      if (
+        savedSession.sessionId &&
+        savedSession.agentId === state.settings.activeAgent &&
+        (savedSession.profile || "") === getAgentProfile(state.settings.activeAgent)
+      ) {
         state.sessionId = savedSession.sessionId;
       }
     }
@@ -343,6 +359,26 @@ function bindEvents() {
     ui.modelTrigger.setAttribute("aria-expanded", String(open));
   });
 
+  ui.profileTrigger.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = ui.profileMenu.hidden;
+    closePopovers();
+    if (open) renderProfileMenu();
+    ui.profileMenu.hidden = !open;
+    ui.profileTrigger.setAttribute("aria-expanded", String(open));
+  });
+
+  ui.profileApplyBtn.addEventListener("click", () => applyProfileChoice(ui.profileCustomInput.value));
+  ui.profileCustomInput.addEventListener("input", () => {
+    renderProfileOptionsList(ui.profileCustomInput.value.trim());
+  });
+  ui.profileCustomInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      applyProfileChoice(ui.profileCustomInput.value);
+    }
+  });
+
   ui.modelApplyBtn.addEventListener("click", () => applyModelChoice(ui.modelCustomInput.value));
   ui.modelCustomInput.addEventListener("input", () => {
     renderModelOptionsList(ui.modelCustomInput.value.trim());
@@ -355,7 +391,11 @@ function bindEvents() {
   });
 
   document.addEventListener("click", (event) => {
-    if (!ui.agentDropdown.contains(event.target) && !ui.modelDropdown.contains(event.target)) {
+    if (
+      !ui.agentDropdown.contains(event.target) &&
+      !ui.profileDropdown.contains(event.target) &&
+      !ui.modelDropdown.contains(event.target)
+    ) {
       closePopovers();
     }
   });
@@ -782,11 +822,12 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   const opencodeUrl = (state.settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl).replace(/\/$/, "");
   const discoverUrl = `${bridgeUrl}/api/discover${forceRefresh ? "?refresh=1" : ""}`;
 
-  const [bridgeRes, ollamaRes, llamaCppRes, opencodeHealth] = await Promise.all([
+  const [bridgeRes, ollamaRes, llamaCppRes, opencodeHealth, opencodeAgentsRes] = await Promise.all([
     fetchBridgeJson(discoverUrl, 3000),
     fetchJson(`${ollamaUrl}/api/tags`, 1500),
     fetchJson(`${llamaCppUrl}/v1/models`, 1500),
     fetchJson(`${opencodeUrl}/global/health`, 1200),
+    fetchJson(`${opencodeUrl}/agent`, 1200),
   ]);
 
   state.bridgeAuthFailed = Boolean(bridgeRes?.unauthorized);
@@ -794,6 +835,15 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   state.ollamaDirectOnline = Boolean(ollamaRes && Array.isArray(ollamaRes.models));
   state.llamaCppDirectOnline = Boolean(llamaCppRes && (Array.isArray(llamaCppRes.data) || Array.isArray(llamaCppRes.models)));
   state.opencodeServeOnline = Boolean(opencodeHealth);
+  state.opencodeServeAgents = Array.isArray(opencodeAgentsRes)
+    ? opencodeAgentsRes
+        .filter((a) => a && (a.name || a.id) && a.mode !== "subagent")
+        .map((a) => ({
+          id: String(a.name || a.id).trim(),
+          label: String(a.name || a.id).trim(),
+          description: String(a.description || "").trim(),
+        }))
+    : [];
   state.ollamaModels = state.ollamaDirectOnline
     ? ollamaRes.models.map((m) => m.name).filter(Boolean)
     : [];
@@ -904,12 +954,18 @@ function getAvailableChatAgents() {
 function closePopovers() {
   ui.agentMenu.hidden = true;
   ui.agentTrigger.setAttribute("aria-expanded", "false");
+  ui.profileMenu.hidden = true;
+  ui.profileTrigger.setAttribute("aria-expanded", "false");
   ui.modelMenu.hidden = true;
   ui.modelTrigger.setAttribute("aria-expanded", "false");
 }
 
 function getAgentModel(agentId) {
   return state.settings.configuredAgents?.[agentId]?.model || "";
+}
+
+function getAgentProfile(agentId) {
+  return state.settings.configuredAgents?.[agentId]?.profile || "";
 }
 
 function flashTriggerPicked(el) {
@@ -988,6 +1044,8 @@ const BRAND_SVGS = {
   ollama: `<svg viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M7.905 1.09c.216.085.411.225.588.41.295.306.544.744.734 1.263.191.522.315 1.1.362 1.68a5.054 5.054 0 012.049-.636l.051-.004c.87-.07 1.73.087 2.48.474.101.053.2.11.297.17.05-.569.172-1.134.36-1.644.19-.52.439-.957.733-1.264a1.67 1.67 0 01.589-.41c.257-.1.53-.118.796-.042.401.114.745.368 1.016.737.248.337.434.769.561 1.287.23.934.27 2.163.115 3.645l.053.04.026.019c.757.576 1.284 1.397 1.563 2.35.435 1.487.216 3.155-.534 4.088l-.018.021.002.003c.417.762.67 1.567.724 2.4l.002.03c.064 1.065-.2 2.137-.814 3.19l-.007.01.01.024c.472 1.157.62 2.322.438 3.486l-.006.039a.651.651 0 01-.747.536.648.648 0 01-.54-.742c.167-1.033.01-2.069-.48-3.123a.643.643 0 01.04-.617l.004-.006c.604-.924.854-1.83.8-2.72-.046-.779-.325-1.544-.8-2.273a.644.644 0 01.18-.886l.009-.006c.243-.159.467-.565.58-1.12a4.229 4.229 0 00-.095-1.974c-.205-.7-.58-1.284-1.105-1.683-.595-.454-1.383-.673-2.38-.61a.653.653 0 01-.632-.371c-.314-.665-.772-1.141-1.343-1.436a3.288 3.288 0 00-1.772-.332c-1.245.099-2.343.801-2.67 1.686a.652.652 0 01-.61.425c-1.067.002-1.893.252-2.497.703-.522.39-.878.935-1.066 1.588a4.07 4.07 0 00-.068 1.886c.112.558.331 1.02.582 1.269l.008.007c.212.207.257.53.109.785-.36.622-.629 1.549-.673 2.44-.05 1.018.186 1.902.719 2.536l.016.019a.643.643 0 01.095.69c-.576 1.236-.753 2.252-.562 3.052a.652.652 0 01-1.269.298c-.243-1.018-.078-2.184.473-3.498l.014-.035-.008-.012a4.339 4.339 0 01-.598-1.309l-.005-.019a5.764 5.764 0 01-.177-1.785c.044-.91.278-1.842.622-2.59l.012-.026-.002-.002c-.293-.418-.51-.953-.63-1.545l-.005-.024a5.352 5.352 0 01.093-2.49c.262-.915.777-1.701 1.536-2.269.06-.045.123-.09.186-.132-.159-1.493-.119-2.73.112-3.67.127-.518.314-.95.562-1.287.27-.368.614-.622 1.015-.737.266-.076.54-.059.797.042zm4.116 9.09c.936 0 1.8.313 2.446.855.63.527 1.005 1.235 1.005 1.94 0 .888-.406 1.58-1.133 2.022-.62.375-1.451.557-2.403.557-1.009 0-1.871-.259-2.493-.734-.617-.47-.963-1.13-.963-1.845 0-.707.398-1.417 1.056-1.946.668-.537 1.55-.849 2.485-.849zm0 .896a3.07 3.07 0 00-1.916.65c-.461.37-.722.835-.722 1.25 0 .428.21.829.61 1.134.455.347 1.124.548 1.943.548.799 0 1.473-.147 1.932-.426.463-.28.7-.686.7-1.257 0-.423-.246-.89-.683-1.256-.484-.405-1.14-.643-1.864-.643zm.662 1.21l.004.004c.12.151.095.37-.056.49l-.292.23v.446a.375.375 0 01-.376.373.375.375 0 01-.376-.373v-.46l-.271-.218a.347.347 0 01-.052-.49.353.353 0 01.494-.051l.215.172.22-.174a.353.353 0 01.49.051zm-5.04-1.919c.478 0 .867.39.867.871a.87.87 0 01-.868.871.87.87 0 01-.867-.87.87.87 0 01.867-.872zm8.706 0c.48 0 .868.39.868.871a.87.87 0 01-.868.871.87.87 0 01-.867-.87.87.87 0 01.867-.872zM7.44 2.3l-.003.002a.659.659 0 00-.285.238l-.005.006c-.138.189-.258.467-.348.832-.17.692-.216 1.631-.124 2.782.43-.128.899-.208 1.404-.237l.01-.001.019-.034c.046-.082.095-.161.148-.239.123-.771.022-1.692-.253-2.444-.134-.364-.297-.65-.453-.813a.628.628 0 00-.107-.09L7.44 2.3zm9.174.04l-.002.001a.628.628 0 00-.107.09c-.156.163-.32.45-.453.814-.29.794-.387 1.776-.23 2.572l.058.097.008.014h.03a5.184 5.184 0 011.466.212c.086-1.124.038-2.043-.128-2.722-.09-.365-.21-.643-.349-.832l-.004-.006a.659.659 0 00-.285-.239h-.004z"/></svg>`,
   llamacpp: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M8 10.5 11 13l-3 2.5"/><path d="M13 15.5h3.5"/></svg>`,
   model: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 9.4 6.6 13.8 8 9.4 9.4 8 13.8 6.6 9.4 2.2 8l4.4-1.4L8 2.2Z"/></svg>`,
+  profile: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5.2" r="2.6"/><path d="M3 13.5c.6-2.3 2.5-3.6 5-3.6s4.4 1.3 5 3.6"/></svg>`,
+  bot: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4.5" width="11" height="8.5" rx="2.5"/><path d="M8 2v2.5"/><circle cx="6" cy="8.5" r="0.8" fill="currentColor" stroke="none"/><circle cx="10" cy="8.5" r="0.8" fill="currentColor" stroke="none"/></svg>`,
 };
 
 function getAgentLogoSvg(agentId) {
@@ -1099,6 +1157,127 @@ function getAgentReasoningLevels(agentId) {
     return discovered.reasoningLevels;
   }
   return catalog?.reasoningLevels || [];
+}
+
+function getAgentProfiles(agentId) {
+  const discovered = state.discoveredAgents.find((a) => a.id === agentId);
+  let profiles = Array.isArray(discovered?.profiles) ? discovered.profiles : [];
+  if (agentId === "opencode" && profiles.length === 0 && Array.isArray(state.opencodeServeAgents)) {
+    profiles = state.opencodeServeAgents;
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const item of profiles) {
+    const id = typeof item === "string" ? item.trim() : String(item?.id || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    normalized.push({
+      id,
+      label: (typeof item === "object" && item?.label ? String(item.label).trim() : "") || id,
+      description: typeof item === "object" && item?.description ? String(item.description).trim() : "",
+    });
+  }
+  return {
+    profiles: normalized,
+    defaultLabel: String(discovered?.defaultProfileLabel || "").trim() || "Default",
+  };
+}
+
+async function applyProfileChoice(rawProfile) {
+  const agentId = getEffectiveActiveAgentId();
+  if (!agentSupportsProfiles(agentId, state.discoveredAgents)) return;
+  const profile = String(rawProfile || "").trim();
+  const prev = state.settings.configuredAgents?.[agentId] || {};
+  const changed = (prev.profile || "") !== profile;
+  state.settings.configuredAgents = {
+    ...(state.settings.configuredAgents || {}),
+    [agentId]: { ...prev, profile },
+  };
+  if (changed) {
+    state.sessionId = "";
+    saveLastSession();
+  }
+  await chrome.storage.sync.set({ configuredAgents: state.settings.configuredAgents });
+  renderProfileMenu();
+  flashTriggerPicked(ui.profileTrigger);
+  closePopovers();
+  if (state.messages.length === 0) renderMessages();
+}
+
+function renderProfileOptionsList(filter = "") {
+  const agentId = getEffectiveActiveAgentId();
+  const currentProfile = getAgentProfile(agentId);
+  const kind = getAgentProfileKind(agentId, state.discoveredAgents);
+  const { profiles, defaultLabel } = getAgentProfiles(agentId);
+  const q = String(filter || "").toLowerCase();
+  const iconSvg = kind === "agent" ? BRAND_SVGS.bot : BRAND_SVGS.profile;
+
+  ui.profileOptions.innerHTML = "";
+
+  const makeOption = (value, label, rawTitle = "") => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isSelected = currentProfile === value;
+    btn.className = `agent-option${isSelected ? " is-selected" : ""}`;
+    if (rawTitle) btn.title = rawTitle;
+
+    const main = document.createElement("span");
+    main.className = "agent-option-main";
+
+    const icon = document.createElement("span");
+    icon.className = "trigger-icon";
+    icon.innerHTML = iconSvg;
+
+    const text = document.createElement("span");
+    text.textContent = label;
+
+    main.appendChild(icon);
+    main.appendChild(text);
+    btn.appendChild(main);
+
+    btn.addEventListener("click", () => applyProfileChoice(value));
+    return btn;
+  };
+
+  if (!q) {
+    ui.profileOptions.appendChild(makeOption("", defaultLabel, defaultLabel));
+  }
+  const filtered = q
+    ? profiles.filter((p) => p.id.toLowerCase().includes(q) || p.label.toLowerCase().includes(q))
+    : profiles;
+
+  for (const p of filtered) {
+    const title = p.description ? `${p.id} — ${p.description}` : p.id;
+    ui.profileOptions.appendChild(makeOption(p.id, p.label, title));
+  }
+}
+
+function renderProfileMenu() {
+  const agentId = getEffectiveActiveAgentId();
+  const kind = getAgentProfileKind(agentId, state.discoveredAgents);
+  const currentProfile = getAgentProfile(agentId);
+  const { profiles, defaultLabel } = getAgentProfiles(agentId);
+  if (!kind || (profiles.length === 0 && !currentProfile)) {
+    ui.profileDropdown.hidden = true;
+    ui.profileMenu.hidden = true;
+    ui.profileTrigger.setAttribute("aria-expanded", "false");
+    return;
+  }
+
+  ui.profileDropdown.hidden = false;
+  const isBot = kind === "agent";
+  const noun = isBot ? "Bot / Agent" : "Profile";
+  const matched = profiles.find((p) => p.id === currentProfile);
+  const displayLabel = currentProfile ? matched?.label || currentProfile : defaultLabel;
+
+  ui.profileIcon.innerHTML = isBot ? BRAND_SVGS.bot : BRAND_SVGS.profile;
+  ui.profileLabel.textContent = displayLabel;
+  ui.profileTrigger.title = currentProfile ? `${noun}: ${currentProfile}` : `Select ${noun.toLowerCase()}`;
+  ui.profileMenuTitle.textContent = noun;
+  ui.profileCustomInput.placeholder = isBot ? "Default or agent name..." : "Default or profile name...";
+  ui.profileCustomInput.value = currentProfile;
+
+  renderProfileOptionsList("");
 }
 
 function renderModelOptionsList(filter = "") {
@@ -1266,6 +1445,7 @@ function renderAgentSelect() {
       await chrome.storage.sync.set({ activeAgent: agent.id });
       saveLastSession();
       renderAgentSelect();
+      renderProfileMenu();
       renderModelMenu();
       flashTriggerPicked(ui.agentTrigger);
       flashTriggerPicked(ui.modelTrigger);
@@ -1276,6 +1456,7 @@ function renderAgentSelect() {
 
     ui.agentMenu.appendChild(item);
   }
+  renderProfileMenu();
   renderModelMenu();
 }
 
@@ -1877,6 +2058,9 @@ async function sendMessage() {
   const rawAgentName = getAvailableChatAgents().find((a) => a.id === agentId)?.name || agentId;
   const agentName = AGENT_SHORT_NAMES[agentId] || rawAgentName;
   const savedAgent = state.settings.configuredAgents?.[agentId] || {};
+  const activeProfile = agentSupportsProfiles(agentId, state.discoveredAgents)
+    ? savedAgent.profile || ""
+    : "";
   const modelShort = savedAgent.model ? formatModelShort(savedAgent.model) : "";
 
   const includeProfile = Boolean(state.attachProfile);
@@ -1973,6 +2157,7 @@ async function sendMessage() {
         providerId: "opencode-serve",
         baseUrl: state.settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl,
         model: savedAgent.model || "",
+        profile: activeProfile,
         finalPrompt,
         signal: state.abortController.signal,
         onDelta: (text) => {
@@ -2034,6 +2219,7 @@ async function sendMessage() {
         message: finalPrompt,
         sessionId: state.sessionId,
         model: savedAgent.model || "",
+        profile: activeProfile,
         reasoning: getAgentReasoningLevels(agentId).includes(state.settings.reasoningEffort || "")
           ? state.settings.reasoningEffort || ""
           : "",
@@ -2197,8 +2383,12 @@ function saveLastSession() {
     clearLastSession();
     return;
   }
+  const activeAgentId = getEffectiveActiveAgentId();
   const payload = {
-    agentId: getEffectiveActiveAgentId(),
+    agentId: activeAgentId,
+    profile: agentSupportsProfiles(activeAgentId, state.discoveredAgents)
+      ? getAgentProfile(activeAgentId)
+      : "",
     sessionId: state.sessionId || "",
     messages: state.messages.slice(-MAX_SAVED_MESSAGES).map((m) => ({
       role: m.role,

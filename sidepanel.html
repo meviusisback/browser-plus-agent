@@ -116,6 +116,40 @@
                   <div class="agent-menu" id="agentMenu" role="listbox" hidden></div>
                 </div>
 
+                <div class="profile-dropdown" id="profileDropdown" hidden>
+                  <button
+                    type="button"
+                    class="agent-trigger profile-trigger"
+                    id="profileTrigger"
+                    aria-haspopup="dialog"
+                    aria-expanded="false"
+                    title="Select profile or bot"
+                  >
+                    <span class="trigger-icon" id="profileIcon" aria-hidden="true"></span>
+                    <span class="agent-trigger-label" id="profileLabel">Default</span>
+                    <svg class="agent-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m4 6 4 4 4-4" />
+                    </svg>
+                  </button>
+                  <div class="model-menu profile-menu" id="profileMenu" role="dialog" aria-label="Profile or bot" hidden>
+                    <div class="menu-section">
+                      <span class="menu-title" id="profileMenuTitle">Profile</span>
+                      <div class="menu-input-row">
+                        <input
+                          type="text"
+                          id="profileCustomInput"
+                          class="menu-input"
+                          placeholder="Default or profile name..."
+                          spellcheck="false"
+                          autocomplete="off"
+                        />
+                        <button type="button" class="menu-apply-btn" id="profileApplyBtn">Set</button>
+                      </div>
+                      <div class="model-options" id="profileOptions"></div>
+                    </div>
+                  </div>
+                </div>
+
                 <div class="model-dropdown" id="modelDropdown">
                   <button
                     type="button"

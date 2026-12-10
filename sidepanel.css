@@ -18,6 +18,7 @@ body {
 .offline[hidden],
 .bridge-banner[hidden],
 .agent-menu[hidden],
+.profile-dropdown[hidden],
 .model-menu[hidden],
 #effortDivider[hidden],
 #effortSection[hidden],
@@ -218,9 +219,14 @@ body {
   min-width: 0;
 }
 
-.model-dropdown {
+.model-dropdown,
+.profile-dropdown {
   position: static;
   min-width: 0;
+}
+
+.profile-trigger {
+  max-width: 118px;
 }
 
 .model-trigger {

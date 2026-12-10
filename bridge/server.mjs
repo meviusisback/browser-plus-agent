@@ -361,6 +361,7 @@ const AGENT_DEFS = [
       path.join(HOME, ".config", "opencode", "opencode.jsonc"),
     ],
     supportsNativeChat: true,
+    profileKind: "agent",
     defaultHttpUrl: "http://127.0.0.1:4096",
   },
   {
@@ -372,6 +373,7 @@ const AGENT_DEFS = [
     browseSupport: "builtin+mcp",
     mcpConfigPaths: [path.join(HOME, ".hermes", "config.yaml")],
     supportsNativeChat: true,
+    profileKind: "profile",
     defaultHttpUrl: "http://127.0.0.1:9119",
   },
   {
@@ -393,6 +395,7 @@ const AGENT_DEFS = [
     browseSupport: "builtin+mcp",
     mcpConfigPaths: [path.join(HOME, ".omp", "agent", "mcp.json")],
     supportsNativeChat: true,
+    profileKind: "profile",
   },
   {
     id: "claude",
@@ -406,6 +409,7 @@ const AGENT_DEFS = [
       path.join(HOME, ".claude", "settings.json"),
     ],
     supportsNativeChat: true,
+    profileKind: "agent",
   },
   {
     id: "codex",
@@ -416,6 +420,7 @@ const AGENT_DEFS = [
     browseSupport: "mcp",
     mcpConfigPaths: [path.join(HOME, ".codex", "config.toml")],
     supportsNativeChat: true,
+    profileKind: "profile",
   },
   {
     id: "agy",
@@ -426,6 +431,7 @@ const AGENT_DEFS = [
     browseSupport: "mcp",
     mcpConfigPaths: [path.join(HOME, ".gemini", "config", "mcp_config.json")],
     supportsNativeChat: true,
+    profileKind: "agent",
   },
   {
     id: "gemini",
@@ -712,6 +718,214 @@ async function discoverAgyModels() {
     .filter(Boolean);
 }
 
+function readYamlScalar(text, key) {
+  const m = new RegExp(`^${key}\\s*:\\s*["']?([^"'\\r\\n#]+)["']?`, "m").exec(String(text || ""));
+  return m ? m[1].trim() : "";
+}
+
+async function discoverHermesProfiles(hermesDashboardUp = false) {
+  const profiles = [];
+  const seen = new Set();
+  let defaultLabel = "";
+
+  try {
+    const defaultCfg = fs.readFileSync(path.join(HOME, ".hermes", "config.yaml"), "utf8");
+    const name = readYamlScalar(defaultCfg, "profile_name");
+    if (name) defaultLabel = `${name} (default)`;
+  } catch {
+    /* ignore */
+  }
+
+  if (hermesDashboardUp) {
+    const apiRes = await probeHttp("http://127.0.0.1:9119/api/profiles", 1000);
+    if (apiRes.reachable) {
+      try {
+        const parsed = JSON.parse(apiRes.text);
+        const list = Array.isArray(parsed) ? parsed : parsed?.profiles || [];
+        for (const p of list) {
+          const id = String(p?.name || p?.id || "").trim();
+          if (!id || id === "default") {
+            if (p?.display_name || p?.profile_name) {
+              defaultLabel = `${p.display_name || p.profile_name} (default)`;
+            }
+            continue;
+          }
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const display = String(p?.display_name || p?.profile_name || "").trim();
+          profiles.push({
+            id,
+            label: display && display !== id ? `${display} (${id})` : id,
+            description: String(p?.description || "").trim(),
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  const profilesDir = path.join(HOME, ".hermes", "profiles");
+  try {
+    const entries = fs.readdirSync(profilesDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      const id = entry.name;
+      if (seen.has(id)) continue;
+      const dir = path.join(profilesDir, id);
+      const hasIdentity = ["config.yaml", ".env", "SOUL.md", "memories", "sessions"].some((f) =>
+        fs.existsSync(path.join(dir, f)),
+      );
+      if (!hasIdentity) continue;
+      seen.add(id);
+      let display = "";
+      try {
+        const cfg = fs.readFileSync(path.join(dir, "config.yaml"), "utf8");
+        display = readYamlScalar(cfg, "profile_name");
+      } catch {
+        /* ignore */
+      }
+      profiles.push({
+        id,
+        label: display && display !== id ? `${display} (${id})` : id,
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+
+  return { profiles, defaultLabel };
+}
+
+function discoverCodexProfiles() {
+  const cfgPath = path.join(HOME, ".codex", "config.toml");
+  try {
+    const text = fs.readFileSync(cfgPath, "utf8");
+    const seen = new Set();
+    const profiles = [];
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^\s*\[profiles\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\]/.exec(line);
+      if (!m) continue;
+      const id = (m[1] || m[2] || m[3] || "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      profiles.push({ id, label: id });
+    }
+    return profiles;
+  } catch {
+    return [];
+  }
+}
+
+function discoverOmpProfiles() {
+  const profilesDir = path.join(HOME, ".omp", "profiles");
+  try {
+    return fs
+      .readdirSync(profilesDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => ({ id: e.name, label: e.name }));
+  } catch {
+    return [];
+  }
+}
+
+async function discoverClaudeAgents() {
+  const bin = findBinary(["claude"]);
+  if (!bin) return [];
+  const res = await execAsync(bin, ["agents", "--json"], { timeout: 3500 });
+  if (!res.ok) return [];
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const list = Array.isArray(parsed) ? parsed : parsed?.agents || [];
+    const seen = new Set();
+    const agents = [];
+    for (const item of list) {
+      const id = typeof item === "string" ? item.trim() : String(item?.name || item?.id || "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      agents.push({
+        id,
+        label: id,
+        description: typeof item === "object" ? String(item?.description || "").trim() : "",
+      });
+    }
+    return agents;
+  } catch {
+    return [];
+  }
+}
+
+async function discoverAgyAgents() {
+  const bin = findBinary(["agy"]);
+  if (!bin) return [];
+  const res = await execAsync(bin, ["agent"], { timeout: 3500 });
+  if (!res.ok) return [];
+  const seen = new Set();
+  const agents = [];
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^error:/i.test(line) || /^NAME\b/i.test(line) || /^[-=]+$/.test(line)) continue;
+    const id = line.split(/\s+/)[0];
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    agents.push({ id, label: id });
+  }
+  return agents;
+}
+
+async function discoverOpenCodeAgents(opencodeServerUp = false) {
+  const seen = new Set();
+  const agents = [];
+
+  if (opencodeServerUp) {
+    const res = await probeHttp("http://127.0.0.1:4096/agent", 1200);
+    if (res.reachable) {
+      try {
+        const list = JSON.parse(res.text);
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            const id = String(item?.name || item?.id || "").trim();
+            if (!id || seen.has(id) || item?.mode === "subagent") continue;
+            seen.add(id);
+            agents.push({
+              id,
+              label: id,
+              description: String(item?.description || "").trim(),
+            });
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  for (const cfgPath of [
+    path.join(HOME, ".config", "opencode", "opencode.json"),
+    path.join(HOME, ".opencode", "opencode.json"),
+  ]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      const agentMap = parsed?.agent && typeof parsed.agent === "object" ? parsed.agent : null;
+      if (!agentMap) continue;
+      for (const [id, cfg] of Object.entries(agentMap)) {
+        const cleanId = String(id || "").trim();
+        if (!cleanId || seen.has(cleanId) || cfg?.mode === "subagent") continue;
+        seen.add(cleanId);
+        agents.push({
+          id: cleanId,
+          label: cleanId,
+          description: String(cfg?.description || "").trim(),
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return agents;
+}
+
 async function discoverAll() {
   const [
     browse,
@@ -723,6 +937,8 @@ async function discoverAll() {
     opencodeModels,
     piModels,
     agyModels,
+    claudeAgents,
+    agyAgents,
   ] = await Promise.all([
     discoverBrowse(),
     probeHttp(`${OLLAMA_BASE_URL}/api/tags`, 1200),
@@ -733,6 +949,13 @@ async function discoverAll() {
     discoverOpenCodeModels(),
     discoverPiModels(),
     discoverAgyModels(),
+    discoverClaudeAgents(),
+    discoverAgyAgents(),
+  ]);
+
+  const [hermesProfileInfo, opencodeAgents] = await Promise.all([
+    discoverHermesProfiles(hermesProbe.reachable),
+    discoverOpenCodeAgents(opencodeProbe.reachable),
   ]);
 
   let ollamaModels = [];
@@ -758,6 +981,8 @@ async function discoverAll() {
   const hermesModels = discoverHermesModels();
   const ompModels = discoverOmpModels();
   const codexModels = discoverCodexModels();
+  const codexProfiles = discoverCodexProfiles();
+  const ompProfiles = discoverOmpProfiles();
 
   const browseAgentSet = new Set(
     (browse.configuredAgents || []).map((a) => String(a.name || "").toLowerCase()),
@@ -770,6 +995,8 @@ async function discoverAll() {
     let running = false;
     let statusNote = installed ? "CLI ready" : "Not found on this machine";
     let models = [];
+    let profiles = [];
+    let defaultProfileLabel = "";
 
     if (def.id === "ollama") {
       running = ollamaProbe.reachable;
@@ -802,21 +1029,28 @@ async function discoverAll() {
     } else if (def.id === "opencode") {
       running = opencodeProbe.reachable;
       models = opencodeModels;
+      profiles = opencodeAgents;
       if (running) statusNote = "CLI + HTTP server running (:4096)";
     } else if (def.id === "pi") {
       models = piModels;
     } else if (def.id === "omp") {
       models = Array.from(new Set([...ompModels, ...piModels]));
+      profiles = ompProfiles;
     } else if (def.id === "hermes") {
       running = hermesProbe.reachable;
       models = hermesModels;
+      profiles = hermesProfileInfo.profiles;
+      defaultProfileLabel = hermesProfileInfo.defaultLabel;
       if (running) statusNote = "CLI + Dashboard running (:9119)";
     } else if (def.id === "claude") {
       models = ["sonnet", "opus", "haiku"];
+      profiles = claudeAgents;
     } else if (def.id === "codex") {
       models = codexModels;
+      profiles = codexProfiles;
     } else if (def.id === "agy") {
       models = agyModels;
+      profiles = agyAgents;
     } else if (def.id === "gemini") {
       models = ["gemini-2.5-pro", "gemini-2.5-flash"];
     } else if (def.id === "orca" && binaryPath) {
@@ -843,6 +1077,9 @@ async function discoverAll() {
       supportsEmbed: Boolean(def.supportsEmbed),
       defaultHttpUrl: def.defaultHttpUrl || null,
       models,
+      profileKind: def.profileKind || "",
+      profiles,
+      defaultProfileLabel,
       reasoningLevels: REASONING_LEVELS[def.id] || [],
     });
   }
@@ -897,10 +1134,12 @@ async function getDiscovery({ force = false } = {}) {
 }
 
 const ALLOWED_BROWSE_AGENTS = new Set(AGENT_DEFS.map((d) => d.browseKey).filter(Boolean));
+const PROFILE_SUPPORTED_AGENTS = new Set(AGENT_DEFS.filter((d) => d.profileKind).map((d) => d.id));
 const SAFE_MODEL_RE = /^[A-Za-z0-9._:/@#+-]+$/;
 const SAFE_SESSION_RE = /^[A-Za-z0-9_.:-]+$/;
+const SAFE_PROFILE_RE = /^[A-Za-z0-9_.:@/ -]+$/;
 
-function validateCliArgs(agentId, { message, sessionId, model, reasoning }) {
+function validateCliArgs(agentId, { message, sessionId, model, reasoning, profile }) {
   const cleanMessage = String(message ?? "");
   if (!cleanMessage.trim()) {
     throw new Error("Prompt cannot be empty.");
@@ -926,6 +1165,16 @@ function validateCliArgs(agentId, { message, sessionId, model, reasoning }) {
     }
   }
 
+  const cleanProfile = String(profile || "").trim();
+  if (cleanProfile) {
+    if (!PROFILE_SUPPORTED_AGENTS.has(agentId)) {
+      throw new Error(`Agent "${agentId}" does not support profiles or bots.`);
+    }
+    if (cleanProfile.startsWith("-") || !SAFE_PROFILE_RE.test(cleanProfile)) {
+      throw new Error("Invalid profile or bot identifier.");
+    }
+  }
+
   const effort = String(reasoning || "").trim().toLowerCase();
   if (effort) {
     const allowedLevels = REASONING_LEVELS[agentId] || [];
@@ -938,12 +1187,13 @@ function validateCliArgs(agentId, { message, sessionId, model, reasoning }) {
     message: cleanMessage,
     model: cleanModel,
     sessionId: cleanSessionId,
+    profile: cleanProfile,
     effort,
   };
 }
 
-function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useOpenCodeServer = false }) {
-  const safe = validateCliArgs(agentId, { message, sessionId, model, reasoning });
+function buildAgentCommand(agentId, { message, sessionId, model, reasoning, profile, useOpenCodeServer = false }) {
+  const safe = validateCliArgs(agentId, { message, sessionId, model, reasoning, profile });
   const { effort } = safe;
   switch (agentId) {
     case "opencode": {
@@ -959,6 +1209,9 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       if (safe.sessionId && safe.sessionId.startsWith("ses")) {
         args.push("--session", safe.sessionId);
       }
+      if (safe.profile) {
+        args.push("--agent", safe.profile);
+      }
       if (safe.model) {
         const isLocalProvider = /^(ollama|llamacpp|llama-cpp|lmstudio)\//i.test(safe.model);
         const modelArg =
@@ -972,7 +1225,10 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       const bin = findBinary(["hermes"]);
       if (!bin) throw new Error("Hermes CLI not found on this machine.");
       // Pass prompt over stdin (`--query-file -`) so it stays out of process argv.
-      const args = ["chat", "--query-file", "-", "--oneshot", "-Q"];
+      // `--profile` must precede the `chat` subcommand.
+      const args = [];
+      if (safe.profile) args.push("--profile", safe.profile);
+      args.push("chat", "--query-file", "-", "--oneshot", "-Q");
       if (safe.sessionId) args.push("--resume", safe.sessionId);
       if (safe.model) args.push("-m", safe.model);
       if (effort) args.push("--reasoning", effort === "max" ? "high" : effort);
@@ -992,6 +1248,7 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       const bin = findBinary(["omp"]);
       if (!bin) throw new Error("OMP CLI not found on this machine.");
       const args = ["-p"];
+      if (safe.profile) args.push(`--profile=${safe.profile}`);
       if (safe.sessionId) args.push("-c");
       if (safe.model) args.push(`--model=${safe.model}`);
       if (effort) args.push(`--thinking=${effort}`);
@@ -1003,6 +1260,7 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       if (!bin) throw new Error("Claude Code CLI not found on this machine.");
       // `-p` reads the prompt from piped stdin so it stays out of process argv.
       const args = ["-p", "--output-format", "stream-json", "--verbose"];
+      if (safe.profile) args.push("--agent", safe.profile);
       if (safe.sessionId) args.push("--resume", safe.sessionId);
       if (safe.model) args.push("--model", safe.model);
       if (effort) args.push("--effort", effort === "max" ? "high" : effort);
@@ -1014,10 +1272,11 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       const reasoningOpt = effort
         ? ["-c", `model_reasoning_effort=${effort === "max" ? "high" : effort}`]
         : [];
+      const profileOpt = safe.profile ? ["-p", safe.profile] : [];
       // `-` reads the prompt from stdin (documented for both `exec` and `exec resume`).
       const args = safe.sessionId
-        ? ["exec", "resume", "--last", ...reasoningOpt, "-"]
-        : ["exec", "--skip-git-repo-check", ...reasoningOpt, ...(safe.model ? ["-m", safe.model] : []), "-"];
+        ? [...profileOpt, "exec", "resume", "--last", ...reasoningOpt, "-"]
+        : [...profileOpt, "exec", "--skip-git-repo-check", ...reasoningOpt, ...(safe.model ? ["-m", safe.model] : []), "-"];
       return { bin, args, stdin: safe.message, mode: "text", sessionMode: "boolean" };
     }
     case "agy": {
@@ -1025,6 +1284,7 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, useO
       if (!bin) throw new Error("Antigravity CLI (`agy`) not found on this machine.");
       // Run under agy's own approval gate, never an auto-approval mode (`--mode auto`).
       const args = ["-p", safe.message, "--output-format", "text"];
+      if (safe.profile) args.push("--agent", safe.profile);
       if (safe.sessionId) args.push("--continue");
       if (safe.model) args.push("--model", safe.model);
       if (effort) args.push("--effort", effort);
@@ -1248,6 +1508,7 @@ async function handleChat(req, res, body) {
       sessionId: body.sessionId || "",
       model: body.model || "",
       reasoning: body.reasoning || "",
+      profile: body.profile || "",
       useOpenCodeServer,
     });
   } catch (error) {
