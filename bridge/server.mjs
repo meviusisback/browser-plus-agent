@@ -18,6 +18,7 @@
 import http from "node:http";
 import net from "node:net";
 import { execFile, spawn } from "node:child_process";
+import * as fs from "node:fs";
 import {
   chmodSync,
   closeSync,
