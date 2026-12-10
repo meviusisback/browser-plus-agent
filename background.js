@@ -89,17 +89,27 @@ function isEmbedSessionActive() {
 }
 
 /**
- * Dynamically install a framing rule ONLY while Embedded Web UI mode is active,
+ * Install a session-scoped framing rule ONLY while Embedded Web UI mode is active,
  * strictly scoped to:
  *  - requests initiated by this extension's own pages (`initiatorDomains: [id]`)
  *  - the exact configured `t3Url` origin (`|<origin>/`)
  *  - `sub_frame` resource type
- * Never affects regular web pages or unrelated localhost ports.
+ *
+ * Uses `updateSessionRules` so the rule never persists across browser restarts.
+ * NOTE: Chrome DNR cannot surgically strip only `frame-ancestors` from a CSP
+ * header, so this removes the entire `content-security-policy` response header
+ * for the embedded sub_frame (strictly scoped to this extension's initiator).
  */
 async function syncEmbedDnrRules() {
-  if (!chrome.declarativeNetRequest?.updateDynamicRules) return;
+  const dnr = chrome.declarativeNetRequest;
+  if (!dnr) return;
   const removeRuleIds = [EMBED_DNR_RULE_ID];
   const addRules = [];
+
+  // Clean up any legacy persistent dynamic rule from earlier versions.
+  if (dnr.updateDynamicRules) {
+    await dnr.updateDynamicRules({ removeRuleIds }).catch(() => {});
+  }
 
   if (settings.mode === "embed") {
     try {
@@ -112,6 +122,7 @@ async function syncEmbedDnrRules() {
             type: "modifyHeaders",
             responseHeaders: [
               { header: "x-frame-options", operation: "remove" },
+              // Removes the full CSP header (DNR cannot strip only frame-ancestors).
               { header: "content-security-policy", operation: "remove" },
             ],
           },
@@ -127,10 +138,15 @@ async function syncEmbedDnrRules() {
     }
   }
 
+  const updateFn = dnr.updateSessionRules
+    ? dnr.updateSessionRules.bind(dnr)
+    : dnr.updateDynamicRules?.bind(dnr);
+  if (!updateFn) return;
+
   try {
-    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+    await updateFn({ removeRuleIds, addRules });
   } catch (error) {
-    console.warn("[Browse Plus Agent] Could not update dynamic DNR rules:", error);
+    console.warn("[Browse Plus Agent] Could not update session DNR rules:", error);
   }
 }
 
