@@ -10,6 +10,7 @@
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { inflateRawSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,6 +84,37 @@ for (const size of [16, 48, 128]) {
   }
 }
 
+// --- Verify any existing dist/*.zip matches current source tree (L2) -------
+const distDir = join(ROOT, "dist");
+if (existsSync(distDir)) {
+  const zips = readdirSync(distDir).filter((f) => f.endsWith(".zip"));
+  for (const zipName of zips) {
+    const zipPath = join(distDir, zipName);
+    try {
+      const archived = readZipEntries(readFileSync(zipPath));
+      for (const critical of ["manifest.json", "rules.json", "background.js", "content.js", "sidepanel.js", "options.js"]) {
+        const srcBuf = readFileSync(join(ROOT, critical));
+        const arcBuf = archived.get(critical);
+        if (!arcBuf) {
+          failures += 1;
+          console.error(`✗ dist/${zipName} is missing ${critical} (run "npm run package" or delete stale zip)`);
+        } else if (!srcBuf.equals(arcBuf)) {
+          failures += 1;
+          console.error(`✗ dist/${zipName} has stale ${critical} (run "npm run package" or delete stale zip)`);
+        }
+      }
+      const rulesArc = archived.get("rules.json");
+      if (rulesArc && rulesArc.toString("utf8").includes("modifyHeaders")) {
+        failures += 1;
+        console.error(`✗ dist/${zipName} rules.json contains static modifyHeaders rule`);
+      }
+    } catch (error) {
+      failures += 1;
+      console.error(`✗ dist/${zipName} could not be verified: ${error.message}`);
+    }
+  }
+}
+
 if (failures > 0) {
   console.error(`\n${failures} check(s) failed.`);
   process.exit(1);
@@ -110,4 +142,40 @@ function walk(directory) {
 
 function rel(absolute) {
   return relative(ROOT, absolute);
+}
+
+/** Minimal ZIP reader for verifying dist/*.zip against source files. */
+function readZipEntries(buf) {
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) throw new Error("Not a valid ZIP archive");
+
+  const entryCount = buf.readUInt16LE(eocdOffset + 10);
+  let pos = buf.readUInt32LE(eocdOffset + 16);
+  const entries = new Map();
+
+  for (let i = 0; i < entryCount; i += 1) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) throw new Error("Corrupt ZIP central directory");
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    const localNameLen = buf.readUInt16LE(localOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const raw = buf.subarray(dataStart, dataStart + compSize);
+    const data = method === 8 ? inflateRawSync(raw) : raw;
+    entries.set(name, data);
+  }
+  return entries;
 }
