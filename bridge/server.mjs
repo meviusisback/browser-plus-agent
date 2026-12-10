@@ -172,10 +172,12 @@ function buildChildEnv({ includeOpenCodePassword = false } = {}) {
 
 /** Track in-flight chat processes so the UI can abort them cleanly. */
 const activeRuns = new Map();
+const MAX_CONCURRENT_CHATS = Math.max(1, Number(process.env.BPA_MAX_CONCURRENT_CHATS || 4) || 4);
 
 /** Short-lived discovery cache so opening the panel responds immediately. */
-let discoverCache = { at: 0, promise: null, data: null };
+let discoverCache = { at: 0, promise: null, data: null, gen: 0 };
 const DISCOVER_TTL_MS = 8000;
+const MIN_FORCE_DISCOVER_INTERVAL_MS = 2000;
 
 /** Managed background OpenCode server for warm, zero-cold-start runs (ephemeral port + ephemeral auth). */
 let opencodeServerUrl = "";
@@ -1150,28 +1152,51 @@ function stripAnsi(text) {
 }
 
 function sendSse(res, event, data) {
-  if (res.writableEnded) return;
-  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  if (res.writableEnded || res.destroyed) return true;
+  return res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+async function sendSseWithBackpressure(res, event, data) {
+  if (sendSse(res, event, data)) return;
+  await new Promise((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      res.off("error", done);
+      resolve();
+    };
+    res.once("drain", done);
+    res.once("close", done);
+    res.once("error", done);
+  });
 }
 
 async function getDiscovery({ force = false } = {}) {
   const now = Date.now();
-  if (!force && discoverCache.data && now - discoverCache.at < DISCOVER_TTL_MS) {
-    return discoverCache.data;
+  if (discoverCache.promise) return discoverCache.promise;
+  if (discoverCache.data) {
+    const age = now - discoverCache.at;
+    if (!force && age < DISCOVER_TTL_MS) return discoverCache.data;
+    if (force && age < MIN_FORCE_DISCOVER_INTERVAL_MS) return discoverCache.data;
   }
-  if (!force && discoverCache.promise) return discoverCache.promise;
 
-  discoverCache.promise = discoverAll()
+  const gen = (discoverCache.gen || 0) + 1;
+  discoverCache.gen = gen;
+  const inflight = discoverAll()
     .then((data) => {
-      discoverCache = { at: Date.now(), promise: null, data };
+      if (discoverCache.gen === gen) {
+        discoverCache = { at: Date.now(), promise: null, data, gen };
+      }
       return data;
     })
     .catch((err) => {
-      discoverCache.promise = null;
+      if (discoverCache.gen === gen) {
+        discoverCache.promise = null;
+      }
       throw err;
     });
-
-  return discoverCache.promise;
+  discoverCache.promise = inflight;
+  return inflight;
 }
 
 const ALLOWED_BROWSE_AGENTS = new Set(AGENT_DEFS.map((d) => d.browseKey).filter(Boolean));
@@ -1409,7 +1434,7 @@ async function handleOllamaChat(req, res, body) {
         try {
           const chunk = JSON.parse(line);
           if (chunk.message?.content) {
-            sendSse(res, "delta", { text: chunk.message.content });
+            await sendSseWithBackpressure(res, "delta", { text: chunk.message.content });
           }
         } catch {
           /* skip partial line */
@@ -1501,7 +1526,7 @@ async function handleLlamaCppChat(req, res, body) {
         try {
           const chunk = JSON.parse(dataStr);
           const delta = chunk.choices?.[0]?.delta?.content;
-          if (delta) sendSse(res, "delta", { text: delta });
+          if (delta) await sendSseWithBackpressure(res, "delta", { text: delta });
         } catch {
           /* skip partial SSE line */
         }
@@ -1520,6 +1545,14 @@ async function handleLlamaCppChat(req, res, body) {
 }
 
 async function handleChat(req, res, body) {
+  if (activeRuns.size >= MAX_CONCURRENT_CHATS) {
+    sendJson(req, res, 429, {
+      ok: false,
+      error: `Too many concurrent chat requests (max ${MAX_CONCURRENT_CHATS}).`,
+    });
+    return;
+  }
+
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
@@ -1651,6 +1684,16 @@ async function handleChat(req, res, body) {
     }
   }
 
+  function writeChildSse(event, data) {
+    const ok = sendSse(res, event, data);
+    if (!ok && child.stdout && !child.stdout.isPaused()) {
+      child.stdout.pause();
+      res.once("drain", () => {
+        if (!child.stdout.destroyed) child.stdout.resume();
+      });
+    }
+  }
+
   function processJsonLine(line) {
     if (!line.trim()) return;
     try {
@@ -1661,14 +1704,14 @@ async function handleChat(req, res, body) {
           for (const block of ev.message.content) {
             if (block.type === "text" && block.text) {
               emittedAnyText = true;
-              sendSse(res, "delta", { text: block.text });
+              writeChildSse("delta", { text: block.text });
             } else if (block.type === "tool_use" && block.name) {
-              sendSse(res, "status", { text: `Using tool: ${block.name}` });
+              writeChildSse("status", { text: `Using tool: ${block.name}` });
             }
           }
         } else if (ev.type === "result" && ev.result && !emittedAnyText) {
           emittedAnyText = true;
-          sendSse(res, "delta", { text: String(ev.result) });
+          writeChildSse("delta", { text: String(ev.result) });
         }
       } else if (spec.mode === "opencode-json") {
         const sid = ev.sessionID || ev.part?.sessionID;
@@ -1681,11 +1724,11 @@ async function handleChat(req, res, body) {
             emittedAnyText && !lastEmittedEndedWithSpace && !/^\s/.test(chunkText) ? "\n\n" : "";
           emittedAnyText = true;
           lastEmittedEndedWithSpace = /\s$/.test(chunkText);
-          sendSse(res, "delta", { text: prefix + chunkText });
+          writeChildSse("delta", { text: prefix + chunkText });
         } else if (ev.type === "tool_use") {
           const toolName = ev.part?.tool || ev.part?.state?.title || ev.part?.name;
           if (toolName) {
-            sendSse(res, "status", { text: `Using tool: ${toolName}` });
+            writeChildSse("status", { text: `Using tool: ${toolName}` });
           }
         } else if (ev.type === "error") {
           const msg = ev.error?.data?.message || ev.error?.message || ev.message;
@@ -1724,7 +1767,7 @@ async function handleChat(req, res, body) {
     }
 
     emittedAnyText = true;
-    sendSse(res, "delta", { text: chunk });
+    writeChildSse("delta", { text: chunk });
   });
 
   child.stderr.setEncoding("utf8");
