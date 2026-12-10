@@ -191,6 +191,7 @@ const state = {
   activeRequestId: "",
   pendingToolConfirm: null,
   embedPort: null,
+  agentRunPort: null,
   probeTimer: 0,
   browsePollTimer: 0,
   runBrowsePollTimer: 0,
@@ -280,15 +281,22 @@ async function init() {
     }
   });
 
-  window.addEventListener("pagehide", () => {
+  const releasePanelLeases = () => {
     disconnectEmbedPort();
+    disconnectAgentRunPort();
+    if (state.streaming) {
+      chrome.runtime.sendMessage({ type: "AGENT_RUN_STATE", active: false }).catch(() => {});
+    }
     if (state.settings.mode === "embed") {
       chrome.runtime.sendMessage({ type: "RESTORE_T3_COOKIES" }).catch(() => {});
     }
     if (!state.settings.persistChatHistory) {
       clearLastSession();
     }
-  });
+  };
+
+  window.addEventListener("pagehide", releasePanelLeases);
+  window.addEventListener("beforeunload", releasePanelLeases);
 
   await applyMode();
 }
@@ -2384,6 +2392,31 @@ function abortActiveStream() {
   }
 }
 
+function connectAgentRunPort() {
+  if (state.agentRunPort) return;
+  try {
+    const port = chrome.runtime.connect({ name: "agent-run" });
+    state.agentRunPort = port;
+    port.onDisconnect.addListener(() => {
+      if (state.agentRunPort === port) state.agentRunPort = null;
+    });
+  } catch {
+    state.agentRunPort = null;
+  }
+}
+
+function disconnectAgentRunPort() {
+  const port = state.agentRunPort;
+  state.agentRunPort = null;
+  if (port) {
+    try {
+      port.disconnect();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 function setStreaming(streaming) {
   state.streaming = streaming;
   ui.sendBtn.textContent = streaming ? "Stop" : "Send";
@@ -2402,6 +2435,11 @@ function setStreaming(streaming) {
       .sendMessage({ type: "AGENT_RUN_STATE", active: Boolean(active) })
       .catch(() => {});
   };
+  if (streaming) {
+    connectAgentRunPort();
+  } else {
+    disconnectAgentRunPort();
+  }
   notifyRunState(streaming);
 
   if (streaming) {
@@ -2409,7 +2447,7 @@ function setStreaming(streaming) {
     state.runFocusedTabs.clear();
     state.runStartBrowseTabs = state.browseStatus ? snapshotBrowseTabs(state.browseStatus) : null;
     // Keep the service worker warm and refresh the active-run window for long multi-step runs.
-    state.agentRunHeartbeatTimer = setInterval(() => notifyRunState(true), 25_000);
+    state.agentRunHeartbeatTimer = setInterval(() => notifyRunState(true), 20_000);
     // Poll Browse relay tabs during the run so newly opened or reused background tabs are focused reliably.
     if (state.bridgeOnline) {
       state.runBrowsePollTimer = setInterval(() => {

@@ -48,6 +48,7 @@ let debounceTimer = 0;
 let restoringCookies = false;
 const embedPanelPorts = new Set();
 const embedContentPorts = new Set();
+const agentRunPorts = new Set();
 let latestPublishedTab = null;
 
 // Restrict chrome.storage.local (API keys, bridge token, user profile) to trusted extension contexts only.
@@ -541,6 +542,22 @@ chrome.runtime.onConnect.addListener((port) => {
     return;
   }
 
+  if (port.name === "agent-run") {
+    if (!isTrustedExtensionPage(port.sender)) {
+      port.disconnect();
+      return;
+    }
+    agentRunPorts.add(port);
+    setAgentRunState(true).catch(() => {});
+    port.onDisconnect.addListener(() => {
+      agentRunPorts.delete(port);
+      if (agentRunPorts.size === 0) {
+        setAgentRunState(false).catch(() => {});
+      }
+    });
+    return;
+  }
+
   if (port.name !== "embed-panel") return;
   if (!isTrustedExtensionPage(port.sender)) {
     port.disconnect();
@@ -672,13 +689,11 @@ async function setAgentRunState(active) {
   const now = Date.now();
   agentRunState = {
     active: Boolean(active),
-    until: active ? now + 180_000 : now + 5_000,
+    until: active ? now + 35_000 : 0,
   };
   agentRunLoaded = true;
   if (!active) {
-    for (const [id, ts] of pendingAgentTabs.entries()) {
-      if (now - ts > 60_000) pendingAgentTabs.delete(id);
-    }
+    pendingAgentTabs.clear();
   }
   await sessionStorageArea.set({ [AGENT_RUN_KEY]: agentRunState }).catch(() => {});
 }
@@ -695,7 +710,7 @@ async function isAgentRunActive() {
     }
     agentRunLoaded = true;
   }
-  return Date.now() <= (agentRunState.until || 0);
+  return Boolean(agentRunState.active) && Date.now() <= (agentRunState.until || 0);
 }
 
 function shouldIgnoreAgentTabUrl(targetUrl) {
