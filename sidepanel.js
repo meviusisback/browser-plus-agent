@@ -17,6 +17,7 @@ import {
   PROFILE_DEFAULTS,
   USER_PROFILE_KEY,
   agentSupportsProfiles,
+  buildBridgeHeaders,
   formatTag,
   formatToolActionSummary,
   formatUserProfile,
@@ -803,12 +804,8 @@ function renderTabContext() {
 // Native multi-agent backend mode
 // ---------------------------------------------------------------------------
 
-function bridgeHeaders(extra = {}) {
-  const headers = { ...extra };
-  if (state.bridgeToken) {
-    headers.Authorization = `Bearer ${state.bridgeToken}`;
-  }
-  return headers;
+function bridgeHeaders(targetUrl, extra = {}) {
+  return buildBridgeHeaders(targetUrl, state.bridgeToken, extra);
 }
 
 async function fetchBridgeJson(url, timeoutMs = 2000) {
@@ -817,7 +814,7 @@ async function fetchBridgeJson(url, timeoutMs = 2000) {
   try {
     const res = await fetch(url, {
       cache: "no-store",
-      headers: bridgeHeaders(),
+      headers: bridgeHeaders(url),
       signal: controller.signal,
     });
     if (res.status === 401) {
@@ -942,7 +939,7 @@ function warmupActiveAgent() {
   const model = agentId ? getAgentModel(agentId) : "";
   fetch(`${bridgeUrl}/api/warmup`, {
     method: "POST",
-    headers: bridgeHeaders({ "Content-Type": "application/json" }),
+    headers: bridgeHeaders(bridgeUrl, { "Content-Type": "application/json" }),
     body: JSON.stringify({ agentId, model }),
   }).catch(() => {});
 }
@@ -2209,7 +2206,7 @@ async function sendMessage() {
   try {
     const res = await fetch(`${bridgeUrl}/api/chat`, {
       method: "POST",
-      headers: bridgeHeaders({ "Content-Type": "application/json" }),
+      headers: bridgeHeaders(bridgeUrl, { "Content-Type": "application/json" }),
       body: JSON.stringify({
         requestId,
         agentId,
@@ -2351,7 +2348,7 @@ function abortActiveStream() {
     const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
     fetch(`${bridgeUrl}/api/chat/abort`, {
       method: "POST",
-      headers: bridgeHeaders({ "Content-Type": "application/json" }),
+      headers: bridgeHeaders(bridgeUrl, { "Content-Type": "application/json" }),
       body: JSON.stringify({ requestId: reqId }),
     }).catch(() => {});
   }

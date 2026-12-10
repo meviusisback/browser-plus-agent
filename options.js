@@ -16,7 +16,9 @@ import {
   DEFAULTS,
   PROFILE_DEFAULTS,
   USER_PROFILE_KEY,
+  buildBridgeHeaders,
   formatTag,
+  isPlaintextRemoteUrl,
   normalizeOllamaNumCtx,
   normalizeT3Url,
   sameOrigin,
@@ -380,16 +382,27 @@ function bindOnboardingEvents() {
 }
 
 function confirmOriginChange(fieldLabel, secretLabel, previousUrl, nextUrl) {
-  if (sameOrigin(previousUrl, nextUrl)) return true;
-  let newOrigin = nextUrl;
-  try {
-    newOrigin = new URL(nextUrl).origin;
-  } catch {
-    /* keep raw string */
+  if (!sameOrigin(previousUrl, nextUrl)) {
+    let newOrigin = nextUrl;
+    try {
+      newOrigin = new URL(nextUrl).origin;
+    } catch {
+      /* keep raw string */
+    }
+    const okOrigin = window.confirm(
+      `${fieldLabel} origin will change to ${newOrigin}.\n\nYour locally stored ${secretLabel} will be sent to ${newOrigin}. Continue?`,
+    );
+    if (!okOrigin) return false;
   }
-  return window.confirm(
-    `${fieldLabel} origin will change to ${newOrigin}.\n\nYour locally stored ${secretLabel} will be sent to ${newOrigin}. Continue saving?`,
-  );
+
+  if (isPlaintextRemoteUrl(nextUrl)) {
+    const okPlaintext = window.confirm(
+      `WARNING: ${fieldLabel} (${nextUrl}) uses unencrypted HTTP on a non-loopback host.\n\nSending ${secretLabel} over plaintext HTTP exposes it on the network. Use https:// for remote endpoints instead.\n\nContinue anyway?`,
+    );
+    if (!okPlaintext) return false;
+  }
+
+  return true;
 }
 
 async function onSaveApiKeys() {
@@ -511,11 +524,9 @@ async function setMode(mode) {
 // Auto-discovery & Auto-configuration
 // ---------------------------------------------------------------------------
 
-function bridgeHeaders(extra = {}) {
-  const headers = { ...extra };
+function bridgeHeaders(targetUrl, extra = {}) {
   const token = (ui.bridgeToken?.value.trim() || bridgeToken || "").trim();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  return headers;
+  return buildBridgeHeaders(targetUrl, token, extra);
 }
 
 async function fetchBridgeJson(url, timeoutMs = 2000) {
@@ -524,7 +535,7 @@ async function fetchBridgeJson(url, timeoutMs = 2000) {
   try {
     const res = await fetch(url, {
       cache: "no-store",
-      headers: bridgeHeaders(),
+      headers: bridgeHeaders(url),
       signal: controller.signal,
     });
     if (res.status === 401) {
@@ -547,6 +558,27 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
   const t3Url = (ui.t3Url.value.trim() || settings.t3Url || DEFAULTS.t3Url).replace(/\/$/, "");
   const ollamaUrl = (ui.ollamaUrl.value.trim() || settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
   const llamaCppUrl = (ui.llamaCppUrl.value.trim() || settings.llamaCppUrl || DEFAULTS.llamaCppUrl).replace(/\/$/, "");
+
+  const originChanged = !sameOrigin(savedBridgeUrl, bridgeUrl);
+  if (originChanged || isPlaintextRemoteUrl(bridgeUrl)) {
+    if (!autoSave) {
+      // Never silently send credentials to an unconfirmed or plaintext remote bridge during auto-scan.
+      ui.scanBtn.disabled = false;
+      setStatus(
+        ui.scanStatus,
+        isPlaintextRemoteUrl(bridgeUrl)
+          ? "Blocked automatic bridge scan: plaintext remote HTTP URL cannot receive the bridge token."
+          : "Bridge URL origin changed — save or click Scan & Auto-Configure to confirm.",
+        "info",
+      );
+      return;
+    }
+    if (!confirmOriginChange("Local Bridge URL", "Local Bridge Token", savedBridgeUrl, bridgeUrl)) {
+      ui.scanBtn.disabled = false;
+      setStatus(ui.scanStatus, "Scan cancelled.", "info");
+      return;
+    }
+  }
 
   const bridgeData = await fetchBridgeJson(`${bridgeUrl}/api/discover`, 3000);
 
@@ -988,10 +1020,18 @@ async function onConfigureBrowse() {
   setStatus(ui.browseActionStatus, "Running `browse install -y` for all detected agents…", "info");
 
   const bridgeUrl = (ui.bridgeUrl.value.trim() || settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  if (
+    (!sameOrigin(savedBridgeUrl, bridgeUrl) || isPlaintextRemoteUrl(bridgeUrl)) &&
+    !confirmOriginChange("Local Bridge URL", "Local Bridge Token", savedBridgeUrl, bridgeUrl)
+  ) {
+    ui.configureBrowseBtn.disabled = false;
+    setStatus(ui.browseActionStatus, "Configuration cancelled.", "info");
+    return;
+  }
   try {
     const res = await fetch(`${bridgeUrl}/api/browse/configure`, {
       method: "POST",
-      headers: bridgeHeaders({ "Content-Type": "application/json" }),
+      headers: bridgeHeaders(bridgeUrl, { "Content-Type": "application/json" }),
       body: JSON.stringify({}),
     });
     const data = await res.json();

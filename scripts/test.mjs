@@ -20,10 +20,13 @@ import {
   AGENT_CATALOG,
   DEFAULTS,
   agentSupportsProfiles,
+  buildBridgeHeaders,
   formatTag,
   formatToolActionSummary,
   getAgentProfileKind,
+  isLoopbackBridge,
   isLoopbackUrl,
+  isPlaintextRemoteUrl,
   normalizeOllamaNumCtx,
   sanitizeTabTitle,
   sanitizeTabUrl,
@@ -187,6 +190,23 @@ describe("loopback URL helper (lib/config.js)", () => {
     assert.equal(isLoopbackUrl("https://app.t3.codes"), false);
     assert.equal(isLoopbackUrl("http://192.168.1.10:3773"), false);
     assert.equal(isLoopbackUrl("file:///etc/passwd"), false);
+  });
+
+  it("attaches bridge Authorization only to loopback HTTP or HTTPS origins (L6)", () => {
+    assert.equal(isLoopbackBridge("http://127.0.0.1:4773"), true);
+    assert.equal(isLoopbackBridge("http://localhost:4773"), true);
+    assert.equal(isLoopbackBridge("http://[::1]:4773"), true);
+    assert.equal(isLoopbackBridge("https://bridge.example.com"), true);
+    assert.equal(isLoopbackBridge("http://192.168.1.10:4773"), false);
+    assert.equal(isPlaintextRemoteUrl("http://192.168.1.10:4773"), true);
+    assert.equal(isPlaintextRemoteUrl("http://127.0.0.1:4773"), false);
+    assert.equal(isPlaintextRemoteUrl("https://bridge.example.com"), false);
+
+    const remoteHeaders = buildBridgeHeaders("http://192.168.1.10:4773/api/discover", "secret-token");
+    assert.equal(remoteHeaders.Authorization, undefined);
+
+    const localHeaders = buildBridgeHeaders("http://127.0.0.1:4773/api/discover", "secret-token");
+    assert.equal(localHeaders.Authorization, "Bearer secret-token");
   });
 });
 
