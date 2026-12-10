@@ -33,6 +33,12 @@ import {
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import {
+  KNOWN_HERMES_PROVIDER_SLUGS,
+  discoverHermesModelsFull,
+  parseHermesConfigYaml,
+  splitHermesModelArg,
+} from "./hermes-models.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || process.env.BPA_BRIDGE_PORT || 4773);
@@ -772,21 +778,34 @@ async function discoverPiModels() {
   return out;
 }
 
-function discoverHermesModels() {
+const knownHermesProviders = new Set(KNOWN_HERMES_PROVIDER_SLUGS);
+
+function getKnownHermesProviders() {
   const cfgPath = path.join(HOME, ".hermes", "config.yaml");
-  if (!existsSync(cfgPath)) return [];
-  try {
-    const text = readFileSync(cfgPath, "utf8");
-    const found = [];
-    for (const match of text.matchAll(/^\s*(?:default|model):\s*["']?([^\s"'#]+)["']?/gm)) {
-      if (match[1] && match[1] !== "{}" && !match[1].endsWith(":")) {
-        found.push(match[1]);
+  if (existsSync(cfgPath)) {
+    try {
+      const parsed = parseHermesConfigYaml(readFileSync(cfgPath, "utf8"));
+      if (parsed.currentProvider) knownHermesProviders.add(parsed.currentProvider);
+      for (const slug of parsed.providers.keys()) {
+        knownHermesProviders.add(slug);
       }
+    } catch {
+      /* ignore */
     }
-    return Array.from(new Set(found));
-  } catch {
-    return [];
   }
+  return knownHermesProviders;
+}
+
+async function discoverHermesModels() {
+  const result = await discoverHermesModelsFull({
+    homeDir: HOME,
+    execAsync,
+    timeoutMs: 5000,
+  });
+  for (const slug of result.providers) {
+    knownHermesProviders.add(slug);
+  }
+  return result.models;
 }
 
 function discoverOmpModels() {
@@ -1054,6 +1073,7 @@ async function discoverAll() {
     opencodeModels,
     piModels,
     agyModels,
+    hermesModels,
     claudeAgents,
     agyAgents,
   ] = await Promise.all([
@@ -1066,6 +1086,7 @@ async function discoverAll() {
     discoverOpenCodeModels(),
     discoverPiModels(),
     discoverAgyModels(),
+    discoverHermesModels(),
     discoverClaudeAgents(),
     discoverAgyAgents(),
   ]);
@@ -1095,7 +1116,6 @@ async function discoverAll() {
     }
   }
 
-  const hermesModels = discoverHermesModels();
   const ompModels = discoverOmpModels();
   const codexModels = discoverCodexModels();
   const codexProfiles = discoverCodexProfiles();
@@ -1370,7 +1390,11 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
       if (safe.profile) args.push("--profile", safe.profile);
       args.push("chat", "--query-file", "-", "--oneshot", "-Q");
       if (safe.sessionId) args.push("--resume", safe.sessionId);
-      if (safe.model) args.push("-m", safe.model);
+      if (safe.model) {
+        const resolved = splitHermesModelArg(safe.model, getKnownHermesProviders());
+        if (resolved.provider) args.push("--provider", resolved.provider);
+        if (resolved.model) args.push("-m", resolved.model);
+      }
       if (effort) args.push("--reasoning", effort === "max" ? "high" : effort);
       return { bin, args, stdin: safe.message, mode: "text", sessionMode: "discovered" };
     }

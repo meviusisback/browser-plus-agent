@@ -34,6 +34,12 @@ import {
   sanitizeUntrustedBlock,
   wrapUntrustedPageSnapshot,
 } from "../lib/config.js";
+import {
+  KNOWN_HERMES_PROVIDER_SLUGS,
+  mergeHermesInventory,
+  parseHermesConfigYaml,
+  splitHermesModelArg,
+} from "../bridge/hermes-models.mjs";
 
 describe("markdown sanitizer (lib/markdown.js)", () => {
   it("escapes <img onerror> payloads", () => {
@@ -322,5 +328,111 @@ describe("bridge token rotation (L1)", () => {
       blocker.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Hermes model discovery & provider routing (bridge/hermes-models.mjs)", () => {
+  const sampleYaml = `
+model:
+  default: deepseek-v4.1-flash
+  provider: opencode-go
+providers:
+  custom:
+    request_timeout_seconds: 900
+  local-llama:
+    name: local-llama
+    model: Qwen3-8B-Q4_K_M.gguf
+  ollama:
+    name: Ollama
+    model: ling-131k
+stt:
+  local:
+    model: base
+  openai:
+    model: whisper-1
+image_gen:
+  provider: openai-codex
+  model: gpt-image-2-medium
+auxiliary:
+  compression:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+custom_providers:
+  - name: Amr-link.open-design.ai
+    base_url: https://amr-link.open-design.ai/v1
+    models:
+      claude-haiku-5.5:
+        context_length: 1000000
+      gpt-6-luna:
+        context_length: 1050000
+`;
+
+  it("parseHermesConfigYaml ignores stt, image_gen, and auxiliary sections", () => {
+    const parsed = parseHermesConfigYaml(sampleYaml);
+    assert.equal(parsed.currentProvider, "opencode-go");
+    assert.equal(parsed.currentModel, "deepseek-v4.1-flash");
+
+    const allModels = Array.from(parsed.providers.values()).flat();
+    assert.ok(!allModels.includes("base"), "stt.local.model should not be scraped");
+    assert.ok(!allModels.includes("whisper-1"), "stt.openai.model should not be scraped");
+    assert.ok(!allModels.includes("gpt-image-2-medium"), "image_gen.model should not be scraped");
+
+    assert.deepEqual(parsed.providers.get("opencode-go"), ["deepseek-v4.1-flash"]);
+    assert.deepEqual(parsed.providers.get("local-llama"), ["Qwen3-8B-Q4_K_M.gguf"]);
+    assert.deepEqual(parsed.providers.get("ollama"), ["ling-131k"]);
+    assert.deepEqual(parsed.providers.get("custom:amr-link.open-design.ai"), [
+      "claude-haiku-5.5",
+      "gpt-6-luna",
+    ]);
+  });
+
+  it("mergeHermesInventory prioritizes active provider and merges custom_providers models", () => {
+    const parsed = parseHermesConfigYaml(sampleYaml);
+    const inventory = {
+      current_provider: "opencode-go",
+      current_model: "deepseek-v4.1-flash",
+      providers: [
+        { slug: "ollama", is_current: false, models: ["gemma4:e2b", "ling-131k"] },
+        {
+          slug: "opencode-go",
+          is_current: true,
+          models: ["glm-5.3", "deepseek-v4.1-flash", "kimi-k3"],
+        },
+        { slug: "custom:amr-link.open-design.ai", is_current: false, models: ["deepseek-v4.1-flash"] },
+      ],
+    };
+    const merged = mergeHermesInventory(inventory, parsed);
+    assert.equal(merged.models[0], "opencode-go/deepseek-v4.1-flash");
+    assert.ok(merged.models.includes("opencode-go/glm-5.3"));
+    assert.ok(merged.models.includes("opencode-go/kimi-k3"));
+    assert.ok(merged.models.includes("ollama/gemma4:e2b"));
+    assert.ok(merged.models.includes("custom:amr-link.open-design.ai/claude-haiku-5.5"));
+    assert.ok(merged.models.includes("custom:amr-link.open-design.ai/gpt-6-luna"));
+    assert.ok(merged.models.includes("local-llama/Qwen3-8B-Q4_K_M.gguf"));
+    assert.ok(!merged.models.some((m) => m.includes("whisper-1") || m.includes("gpt-image-2-medium")));
+  });
+
+  it("splitHermesModelArg splits known provider prefixes and preserves bare/unknown models", () => {
+    const known = new Set([...KNOWN_HERMES_PROVIDER_SLUGS, "local-llama", "custom:amr-link.open-design.ai"]);
+    assert.deepEqual(splitHermesModelArg("opencode-go/glm-5.3", known), {
+      provider: "opencode-go",
+      model: "glm-5.3",
+    });
+    assert.deepEqual(splitHermesModelArg("commandcode/deepseek/deepseek-v4-pro", known), {
+      provider: "commandcode",
+      model: "deepseek/deepseek-v4-pro",
+    });
+    assert.deepEqual(splitHermesModelArg("custom:amr-link.open-design.ai/claude-haiku-5.5", known), {
+      provider: "custom:amr-link.open-design.ai",
+      model: "claude-haiku-5.5",
+    });
+    assert.deepEqual(splitHermesModelArg("glm-5.3", known), {
+      provider: "",
+      model: "glm-5.3",
+    });
+    assert.deepEqual(splitHermesModelArg("anthropic/claude-sonnet-4", known), {
+      provider: "",
+      model: "anthropic/claude-sonnet-4",
+    });
   });
 });

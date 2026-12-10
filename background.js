@@ -504,15 +504,22 @@ function configuredT3Origin() {
 }
 
 function isTrustedExtensionPage(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (typeof sender.url !== "string" || !sender.url.startsWith(SELF_EXT_PREFIX)) return false;
+  if (sender.tab && !(typeof sender.tab.url === "string" && sender.tab.url.startsWith(SELF_EXT_PREFIX))) {
+    return false;
+  }
   const extOrigin = new URL(SELF_EXT_PREFIX).origin;
-  return (
-    Boolean(sender) &&
-    sender.id === chrome.runtime.id &&
-    !sender.tab &&
-    sender.origin === extOrigin &&
-    typeof sender.url === "string" &&
-    sender.url.startsWith(SELF_EXT_PREFIX)
-  );
+  const senderOrigin =
+    sender.origin ||
+    (() => {
+      try {
+        return new URL(sender.url).origin;
+      } catch {
+        return "";
+      }
+    })();
+  return senderOrigin === extOrigin;
 }
 
 function isTrustedEmbedContentSender(sender) {
@@ -734,6 +741,7 @@ async function setAgentRunState(active) {
 }
 
 async function isAgentRunActive() {
+  if (agentRunPorts.size > 0) return true;
   if (!agentRunLoaded) {
     try {
       const stored = await sessionStorageArea.get(AGENT_RUN_KEY);
@@ -770,20 +778,22 @@ async function focusNewAgentTab(tab, { retry = true } = {}) {
   if (retry) {
     // Some extensions (e.g. Browse MCP) attach debugger / group / navigate right after
     // tabs.create(), which can race with or revert an immediate activation.
-    setTimeout(async () => {
-      try {
-        const current = await chrome.tabs.get(tab.id);
-        if (!current || current.active) return;
-        const url = current.pendingUrl || current.url || "";
-        if (shouldIgnoreAgentTabUrl(url)) return;
-        await chrome.tabs.update(current.id, { active: true });
-        if (typeof current.windowId === "number") {
-          await chrome.windows.update(current.windowId, { focused: true }).catch(() => {});
+    for (const delayMs of [250, 800]) {
+      setTimeout(async () => {
+        try {
+          const current = await chrome.tabs.get(tab.id);
+          if (!current || current.active) return;
+          const url = current.pendingUrl || current.url || "";
+          if (shouldIgnoreAgentTabUrl(url)) return;
+          await chrome.tabs.update(current.id, { active: true });
+          if (typeof current.windowId === "number") {
+            await chrome.windows.update(current.windowId, { focused: true }).catch(() => {});
+          }
+        } catch {
+          /* tab closed */
         }
-      } catch {
-        /* tab closed */
-      }
-    }, 250);
+      }, delayMs);
+    }
   }
 }
 
@@ -1215,6 +1225,18 @@ async function focusTab(tabId, url) {
   if (typeof tab.windowId === "number") {
     await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
   }
+  setTimeout(async () => {
+    try {
+      const current = await chrome.tabs.get(tab.id);
+      if (!current || current.active) return;
+      await chrome.tabs.update(current.id, { active: true });
+      if (typeof current.windowId === "number") {
+        await chrome.windows.update(current.windowId, { focused: true }).catch(() => {});
+      }
+    } catch {
+      /* tab closed */
+    }
+  }, 250);
   return { ok: true, tabId: tab.id };
 }
 

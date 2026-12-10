@@ -154,7 +154,6 @@ const ui = {
   tabContext: document.getElementById("tabContext"),
   tabDot: document.getElementById("tabDot"),
   tabContextText: document.getElementById("tabContextText"),
-  pageContextToggle: document.getElementById("pageContextToggle"),
   profileContextToggle: document.getElementById("profileContextToggle"),
   tabContextToggle: document.getElementById("tabContextToggle"),
   chatForm: document.getElementById("chatForm"),
@@ -199,6 +198,7 @@ const state = {
   runStartedAt: 0,
   runStartBrowseTabs: null,
   runFocusedTabs: new Set(),
+  runFocusingTabs: new Set(),
   toastTimer: 0,
   toolbarCollapsed: false,
 };
@@ -462,7 +462,8 @@ function bindEvents() {
   });
   ui.toolConfirmDeny?.addEventListener("click", () => resolveToolConfirmation(false, "Action denied by user."));
 
-  ui.pageContextToggle.addEventListener("click", async () => {
+  async function toggleFullPageContext() {
+    if (!state.attachTab || !state.activeTab?.url) return;
     const next = !state.settings.includePageContext;
     if (next && state.activeTab?.url) {
       await ensureTabHostPermission(state.activeTab.url);
@@ -470,7 +471,22 @@ function bindEvents() {
     state.settings.includePageContext = next;
     await chrome.storage.sync.set({ includePageContext: next });
     renderTabContext();
+    if (next) triggerTabPagePulse();
     toast(next ? "Live page text & forms included." : "URL & title only.");
+  }
+
+  ui.tabContext.addEventListener("click", (event) => {
+    if (event.target.closest("button")) return;
+    if (!state.attachTab || !state.activeTab?.url) return;
+    toggleFullPageContext();
+  });
+
+  ui.tabContext.addEventListener("keydown", (event) => {
+    if (event.target !== ui.tabContext) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    if (!state.attachTab || !state.activeTab?.url) return;
+    event.preventDefault();
+    toggleFullPageContext();
   });
 
   ui.profileContextToggle?.addEventListener("click", () => {
@@ -481,22 +497,6 @@ function bindEvents() {
         ? "Personal details will be attached to this next message only."
         : "Personal details detached.",
     );
-  });
-
-  ui.tabContextText.addEventListener("click", async () => {
-    const prevUrl = state.activeTab?.url || "";
-    await refreshActiveTab();
-    if (state.activeTab?.url) {
-      state.attachTab = true;
-      renderTabContext();
-      toast(
-        state.activeTab.url !== prevUrl
-          ? "Updated to current active tab."
-          : "Attached tab is already up to date.",
-      );
-    } else {
-      toast("Current tab cannot be attached (internal browser page).", true);
-    }
   });
 
   ui.tabContextToggle.addEventListener("click", async () => {
@@ -771,20 +771,29 @@ async function refreshActiveTab() {
   renderTabContext();
 }
 
+function triggerTabPagePulse() {
+  ui.tabContext.classList.remove("is-page-pulse");
+  void ui.tabContext.offsetWidth;
+  ui.tabContext.classList.add("is-page-pulse");
+}
+
+ui.tabContext?.addEventListener("animationend", (event) => {
+  if (event.target === ui.tabContext && event.animationName === "tabBloom") {
+    ui.tabContext.classList.remove("is-page-pulse");
+  }
+});
+
 function renderTabContext() {
   const attached = Boolean(state.attachTab && state.activeTab?.url);
   const includePage = Boolean(state.settings.includePageContext);
   const hasSavedProfile = Boolean(formatUserProfile(state.userProfile));
   ui.tabContext.classList.toggle("is-attached", attached);
+  ui.tabContext.classList.toggle("is-page-on", attached && includePage);
+  if (!attached || !includePage) {
+    ui.tabContext.classList.remove("is-page-pulse");
+  }
   ui.tabDot.hidden = !attached;
   ui.tabContextText.hidden = !attached;
-  ui.pageContextToggle.hidden = !attached;
-  ui.pageContextToggle.classList.toggle("is-on", includePage);
-  ui.pageContextToggle.textContent = includePage ? "Page" : "+Page";
-  ui.pageContextToggle.dataset.tooltip = includePage
-    ? "Live Page Snapshot is ON:\nSends this tab's visible text, headings, selection, and non-sensitive form controls to the selected model/backend (passwords & payment fields redacted).\n\nClick to send URL & title only."
-    : "Live Page Snapshot is OFF (default):\nSends only this tab's sanitized title and URL.\n\nClick to opt in to sending visible page text, selection, and form controls.";
-  ui.pageContextToggle.removeAttribute("title");
 
   if (ui.profileContextToggle) {
     ui.profileContextToggle.hidden = !hasSavedProfile;
@@ -805,14 +814,25 @@ function renderTabContext() {
     }
     const label = state.activeTab.title ? `${state.activeTab.title} · ${host}` : host;
     ui.tabContextText.textContent = label;
-    ui.tabContextText.dataset.tooltip = `${state.activeTab.url}\nClick to update to your current active tab`;
+    delete ui.tabContextText.dataset.tooltip;
     ui.tabContextText.removeAttribute("title");
+    ui.tabContext.setAttribute("role", "button");
+    ui.tabContext.setAttribute("tabindex", "0");
+    ui.tabContext.setAttribute("aria-pressed", String(includePage));
+    ui.tabContext.dataset.tooltip = includePage
+      ? `${state.activeTab.url}\n\nFull Page Snapshot is ON:\nSends visible text, headings, selection, and non-sensitive form controls.\n\nClick this tab to send URL & title only.`
+      : `${state.activeTab.url}\n\nURL & title only (default).\n\nClick this tab to send the full page text, selection, and form controls.`;
+    ui.tabContext.removeAttribute("title");
     ui.tabContextToggle.textContent = "×";
     ui.tabContextToggle.dataset.tooltip = "Detach active tab";
     ui.tabContextToggle.removeAttribute("title");
   } else {
     ui.tabContextText.textContent = "";
     delete ui.tabContextText.dataset.tooltip;
+    delete ui.tabContext.dataset.tooltip;
+    ui.tabContext.removeAttribute("role");
+    ui.tabContext.removeAttribute("tabindex");
+    ui.tabContext.removeAttribute("aria-pressed");
     ui.tabContextToggle.textContent = "Attach tab";
     ui.tabContextToggle.dataset.tooltip = "Attach active browser tab";
     ui.tabContextToggle.removeAttribute("title");
@@ -1504,6 +1524,25 @@ function snapshotBrowseTabs(browse) {
   return map;
 }
 
+function requestFocusRelayTab(t, key, sig) {
+  if (state.runFocusedTabs.has(sig) || state.runFocusingTabs.has(sig)) return;
+  state.runFocusingTabs.add(sig);
+  chrome.runtime
+    .sendMessage({ type: "FOCUS_TAB", tabId: t.id, url: t.url })
+    .then((res) => {
+      if (res?.ok) {
+        state.runFocusedTabs.add(sig);
+        if (state.runStartBrowseTabs && key) {
+          state.runStartBrowseTabs.set(key, { url: t.url || "", lastUsed: t.lastUsed || "" });
+        }
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      state.runFocusingTabs.delete(sig);
+    });
+}
+
 function maybeFocusNewRelayTab(browse, { finalCheck = false } = {}) {
   if (!state.streaming && !finalCheck) return;
   const tabs = Array.isArray(browse?.tabs) ? browse.tabs : [];
@@ -1516,9 +1555,7 @@ function maybeFocusNewRelayTab(browse, { finalCheck = false } = {}) {
       if (!Number.isFinite(usedAt) || usedAt < state.runStartedAt - 2000) continue;
       const key = String(t.id ?? t.url ?? "");
       const sig = `${key}|${t.url || ""}|${t.lastUsed || ""}`;
-      if (state.runFocusedTabs.has(sig)) continue;
-      state.runFocusedTabs.add(sig);
-      chrome.runtime.sendMessage({ type: "FOCUS_TAB", tabId: t.id, url: t.url }).catch(() => {});
+      requestFocusRelayTab(t, key, sig);
     }
     return;
   }
@@ -1535,10 +1572,7 @@ function maybeFocusNewRelayTab(browse, { finalCheck = false } = {}) {
     if (!isNew && !isUpdated) continue;
 
     const sig = `${key}|${t.url || ""}|${t.lastUsed || ""}`;
-    state.runStartBrowseTabs.set(key, { url: t.url || "", lastUsed: t.lastUsed || "" });
-    if (state.runFocusedTabs.has(sig)) continue;
-    state.runFocusedTabs.add(sig);
-    chrome.runtime.sendMessage({ type: "FOCUS_TAB", tabId: t.id, url: t.url }).catch(() => {});
+    requestFocusRelayTab(t, key, sig);
   }
 }
 
@@ -2088,6 +2122,9 @@ async function sendMessage() {
   const pageContextAllowed = Boolean(state.settings.includePageContext);
   state.attachProfile = false;
   renderTabContext();
+  if (pageContextAllowed && state.attachTab && state.activeTab?.url) {
+    triggerTabPagePulse();
+  }
 
   const finalPrompt = await buildOptimizedPrompt(rawPrompt, agentId, { includeProfile });
 
@@ -2459,6 +2496,7 @@ function setStreaming(streaming) {
   if (streaming) {
     state.runStartedAt = Date.now();
     state.runFocusedTabs.clear();
+    state.runFocusingTabs.clear();
     state.runStartBrowseTabs = state.browseStatus ? snapshotBrowseTabs(state.browseStatus) : null;
     // Keep the service worker warm and refresh the active-run window for long multi-step runs.
     state.agentRunHeartbeatTimer = setInterval(() => notifyRunState(true), 20_000);
