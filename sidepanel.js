@@ -1763,7 +1763,8 @@ function renderMessageActions(container, msg, index) {
   } else {
     container.appendChild(
       makeMsgActionButton("retry", "Retry", "Regenerate response", () => {
-        if (state.streaming) abortActiveStream();
+        const wasStreaming = state.streaming;
+        if (wasStreaming) abortActiveStream();
         let userIdx = index - 1;
         while (userIdx >= 0 && state.messages[userIdx]?.role !== "user") {
           userIdx -= 1;
@@ -1775,7 +1776,19 @@ function renderMessageActions(container, msg, index) {
         saveLastSession();
         renderMessages();
         ui.chatInput.value = prevPrompt;
-        sendMessage();
+        if (wasStreaming) {
+          // Wait a tick for the aborted run's finally block to clear state.streaming.
+          const waitForStop = (attempts = 0) => {
+            if (!state.streaming) {
+              sendMessage();
+            } else if (attempts < 20) {
+              setTimeout(() => waitForStop(attempts + 1), 25);
+            }
+          };
+          setTimeout(() => waitForStop(0), 25);
+        } else {
+          sendMessage();
+        }
       }),
     );
   }
