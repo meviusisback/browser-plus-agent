@@ -2547,6 +2547,7 @@ html[data-theme="light"] .send-btn.is-stop {
   font-size: 11.5px;
   line-height: 16px;
   white-space: pre-line;
+  overflow-wrap: anywhere;
   box-shadow: var(--shadow-2);
   pointer-events: none;
 }

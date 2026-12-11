@@ -1643,7 +1643,10 @@ function renderBrowsePill() {
   } else if (lentElsewhere.length > 0) {
     const sample = lentElsewhere
       .slice(0, 2)
-      .map((t) => t.title || t.url)
+      .map((t) => {
+        const label = t.title || t.url || "";
+        return label.length > 60 ? `${label.slice(0, 57)}…` : label;
+      })
       .filter(Boolean)
       .join(", ");
     ui.browsePill.textContent = "Browse";
