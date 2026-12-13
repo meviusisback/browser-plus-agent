@@ -26,6 +26,14 @@ import {
 } from "./lib/config.js";
 import { runDirectChat } from "./lib/direct-llm.js";
 import { escapeHtml, renderMarkdownLite } from "./lib/markdown.js";
+import {
+  ALLOWED_IMAGE_MIME_TYPES,
+  MAX_SCREENSHOT_ATTACHMENTS,
+  MAX_SCREENSHOT_DIMENSION,
+  OVERLAY_AGENTS_KEY,
+  PENDING_SCREENSHOT_KEY,
+  sanitizeScreenshotAttachment,
+} from "./lib/screenshot.js";
 
 const PROBE_TIMEOUT_MS = 2500;
 const PROBE_RETRY_MS = 15000;
@@ -34,6 +42,7 @@ const LAST_SESSION_KEY = "lastChatSession";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SAVED_MESSAGES = 100;
 const sessionStorageArea = chrome.storage.session || null;
+const overlayStorageArea = sessionStorageArea || chrome.storage.local;
 
 /** Active page interactions that agents can execute via `browse` MCP. */
 const BROWSE_ACTIONS = [
@@ -157,8 +166,14 @@ const ui = {
   profileContextToggle: document.getElementById("profileContextToggle"),
   tabContextToggle: document.getElementById("tabContextToggle"),
   chatForm: document.getElementById("chatForm"),
+  screenshotTray: document.getElementById("screenshotTray"),
+  captureScreenshotBtn: document.getElementById("captureScreenshotBtn"),
   chatInput: document.getElementById("chatInput"),
   sendBtn: document.getElementById("sendBtn"),
+  imageLightbox: document.getElementById("imageLightbox"),
+  imageLightboxImg: document.getElementById("imageLightboxImg"),
+  imageLightboxMeta: document.getElementById("imageLightboxMeta"),
+  imageLightboxClose: document.getElementById("imageLightboxClose"),
 };
 
 const state = {
@@ -201,6 +216,9 @@ const state = {
   runFocusingTabs: new Set(),
   toastTimer: 0,
   toolbarCollapsed: false,
+  pendingScreenshots: [],
+  capturingScreenshot: false,
+  handledCaptureIds: new Set(),
 };
 
 init();
@@ -240,6 +258,9 @@ async function init() {
     if (savedSession && Array.isArray(savedSession.messages) && savedSession.messages.length > 0) {
       state.messages = savedSession.messages.map((m) => ({
         ...m,
+        images: Array.isArray(m.images)
+          ? m.images.map((img) => sanitizeScreenshotAttachment(img)).filter(Boolean)
+          : undefined,
         streaming: false,
         status: m.streaming ? (m.text ? "" : "Interrupted.") : m.status || "",
       }));
@@ -299,6 +320,7 @@ async function init() {
   window.addEventListener("beforeunload", releasePanelLeases);
 
   await applyMode();
+  await consumePendingScreenshot();
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +456,8 @@ function bindEvents() {
   ui.newChat.addEventListener("click", () => {
     abortActiveStream();
     state.messages = [];
+    state.pendingScreenshots = [];
+    renderScreenshotTray();
     clearActiveSessionId();
     clearLastSession();
     ui.chatMessages.innerHTML = "";
@@ -531,6 +555,76 @@ function bindEvents() {
   });
 
   ui.chatInput.addEventListener("input", autoSizeInput);
+
+  ui.captureScreenshotBtn?.addEventListener("click", (event) => {
+    captureScreenshotFromTab({ full: Boolean(event.shiftKey) });
+  });
+
+  ui.chatInput.addEventListener("paste", async (event) => {
+    const items = Array.from(event.clipboardData?.items || []);
+    const imageItems = items.filter(
+      (item) => item.kind === "file" && ALLOWED_IMAGE_MIME_TYPES.has(String(item.type || "").toLowerCase()),
+    );
+    if (imageItems.length === 0) return;
+    event.preventDefault();
+    for (const item of imageItems) {
+      const file = item.getAsFile();
+      if (!file) continue;
+      const att = await imageFileToAttachment(file, "paste").catch(() => null);
+      if (!att) {
+        toast("Could not process pasted image.", true);
+        continue;
+      }
+      if (!addPendingScreenshot(att)) break;
+    }
+  });
+
+  ui.chatForm.addEventListener("dragover", (event) => {
+    if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    ui.chatForm.classList.add("is-dragover");
+  });
+
+  ui.chatForm.addEventListener("dragleave", (event) => {
+    if (event.relatedTarget && ui.chatForm.contains(event.relatedTarget)) return;
+    ui.chatForm.classList.remove("is-dragover");
+  });
+
+  ui.chatForm.addEventListener("drop", async (event) => {
+    ui.chatForm.classList.remove("is-dragover");
+    const files = Array.from(event.dataTransfer?.files || []);
+    const imageFiles = files.filter((f) =>
+      ALLOWED_IMAGE_MIME_TYPES.has(String(f.type || "").toLowerCase()),
+    );
+    if (imageFiles.length === 0) {
+      if (files.length > 0) {
+        event.preventDefault();
+        toast("Only PNG, JPEG, and WebP images are supported.", true);
+      }
+      return;
+    }
+    event.preventDefault();
+    for (const file of imageFiles) {
+      const att = await imageFileToAttachment(file, "drop").catch(() => null);
+      if (!att) {
+        toast(`Could not load ${file.name || "image"}.`, true);
+        continue;
+      }
+      if (!addPendingScreenshot(att)) break;
+    }
+  });
+
+  ui.imageLightboxClose?.addEventListener("click", closeImageLightbox);
+  ui.imageLightbox?.addEventListener("click", (event) => {
+    if (event.target === ui.imageLightbox) closeImageLightbox();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && ui.imageLightbox && !ui.imageLightbox.hidden) {
+      event.preventDefault();
+      closeImageLightbox();
+    }
+  });
 }
 
 function triggerBrowseAction(action) {
@@ -569,6 +663,7 @@ async function setMode(mode) {
   await chrome.storage.sync.set({ mode });
   renderToolbar();
   await applyMode();
+  await consumePendingScreenshot();
 }
 
 function renderToolbar() {
@@ -592,6 +687,7 @@ function applyTheme(theme) {
     ui.themeToggle.innerHTML = value === "dark" ? SUN_ICON_SVG : MOON_ICON_SVG;
     ui.themeToggle.title = value === "dark" ? "Switch to light mode" : "Switch to dark mode";
   }
+  syncOverlayAgentsMeta();
 }
 
 function connectEmbedPort() {
@@ -721,6 +817,12 @@ function onStorageChanged(changes, area) {
 }
 
 function onRuntimeMessage(message) {
+  if (message?.type === "SCREENSHOT_CAPTURED") {
+    overlayStorageArea.remove(PENDING_SCREENSHOT_KEY).catch(() => {});
+    handleCapturedScreenshotPayload(message.payload);
+    return;
+  }
+
   if (message?.type === "ACTIVE_TAB_CHANGED") {
     state.activeTab = message.tab || null;
     if (state.settings.autoSync) state.attachTab = true;
@@ -1511,6 +1613,7 @@ function renderAgentSelect() {
   }
   renderProfileMenu();
   renderModelMenu();
+  syncOverlayAgentsMeta();
 }
 
 function snapshotBrowseTabs(browse) {
@@ -1752,16 +1855,330 @@ function makeMsgActionButton(iconKey, label, title, onClick) {
   return btn;
 }
 
+// ---------------------------------------------------------------------------
+// Screenshot capture, tray, paste/drop & lightbox
+// ---------------------------------------------------------------------------
+
+function syncOverlayAgentsMeta() {
+  const agents = getAvailableChatAgents().map((a) => ({
+    id: a.id,
+    label: AGENT_SHORT_NAMES[a.id] || a.name,
+  }));
+  overlayStorageArea
+    .set({
+      [OVERLAY_AGENTS_KEY]: {
+        agents,
+        activeAgentId: getEffectiveActiveAgentId(),
+        theme: state.settings.theme,
+      },
+    })
+    .catch(() => {});
+}
+
+function addPendingScreenshot(rawAttachment) {
+  const att = sanitizeScreenshotAttachment(rawAttachment);
+  if (!att) return false;
+  if (state.pendingScreenshots.some((item) => item.id === att.id)) return true;
+  if (state.pendingScreenshots.length >= MAX_SCREENSHOT_ATTACHMENTS) {
+    toast(`You can attach up to ${MAX_SCREENSHOT_ATTACHMENTS} screenshots per message.`, true);
+    return false;
+  }
+  state.pendingScreenshots.push(att);
+  renderScreenshotTray();
+  return true;
+}
+
+function renderScreenshotTray() {
+  if (!ui.screenshotTray) return;
+  if (state.pendingScreenshots.length === 0) {
+    ui.screenshotTray.hidden = true;
+    ui.screenshotTray.innerHTML = "";
+    return;
+  }
+
+  ui.screenshotTray.hidden = false;
+  ui.screenshotTray.innerHTML = "";
+
+  for (const att of state.pendingScreenshots) {
+    const chip = document.createElement("div");
+    chip.className = "screenshot-chip";
+
+    const previewBtn = document.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "screenshot-chip-btn";
+    const dims = att.width && att.height ? `${att.width} × ${att.height}` : "Screenshot";
+    previewBtn.dataset.tooltip = att.sourceTitle ? `${dims} · ${att.sourceTitle}` : dims;
+    previewBtn.setAttribute("aria-label", `Preview screenshot (${dims})`);
+    previewBtn.addEventListener("click", () => openImageLightbox(att));
+
+    if (typeof att.dataUrl === "string" && att.dataUrl.startsWith("data:image/")) {
+      const img = document.createElement("img");
+      img.src = att.dataUrl;
+      img.alt = att.sourceTitle || "Attached screenshot";
+      previewBtn.appendChild(img);
+    }
+
+    chip.appendChild(previewBtn);
+
+    if (att.width && att.height) {
+      const dimBadge = document.createElement("span");
+      dimBadge.className = "screenshot-chip-dim";
+      dimBadge.textContent = `${att.width}×${att.height}`;
+      chip.appendChild(dimBadge);
+    }
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "screenshot-chip-remove";
+    removeBtn.textContent = "×";
+    removeBtn.setAttribute("aria-label", "Remove screenshot");
+    removeBtn.title = "Remove screenshot";
+    removeBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      state.pendingScreenshots = state.pendingScreenshots.filter((item) => item.id !== att.id);
+      if (ui.customTooltip) ui.customTooltip.hidden = true;
+      renderScreenshotTray();
+    });
+
+    chip.appendChild(removeBtn);
+    ui.screenshotTray.appendChild(chip);
+  }
+}
+
+function openImageLightbox(att) {
+  if (!ui.imageLightbox || !ui.imageLightboxImg) return;
+  if (typeof att?.dataUrl !== "string" || !att.dataUrl.startsWith("data:image/")) return;
+  ui.imageLightboxImg.src = att.dataUrl;
+  ui.imageLightboxImg.alt = att.sourceTitle || "Screenshot preview";
+  if (ui.imageLightboxMeta) {
+    const dims = att.width && att.height ? `${att.width} × ${att.height}` : "";
+    const parts = [dims, att.sourceTitle || att.sourceUrl || ""].filter(Boolean);
+    ui.imageLightboxMeta.textContent = parts.join(" · ");
+  }
+  ui.imageLightbox.hidden = false;
+  ui.imageLightboxClose?.focus();
+}
+
+function closeImageLightbox() {
+  if (!ui.imageLightbox || ui.imageLightbox.hidden) return;
+  ui.imageLightbox.hidden = true;
+  if (ui.imageLightboxImg) ui.imageLightboxImg.removeAttribute("src");
+  if (ui.imageLightboxMeta) ui.imageLightboxMeta.textContent = "";
+}
+
+async function captureScreenshotFromTab({ full = false } = {}) {
+  if (state.capturingScreenshot) return;
+  state.capturingScreenshot = true;
+  ui.captureScreenshotBtn?.classList.add("is-active");
+  try {
+    // Request <all_urls> as the first await inside the click gesture before any
+    // refreshActiveTab() IPC roundtrip can drop user activation.
+    const captureGranted = await ensureScreenshotCapturePermission();
+    if (!captureGranted) {
+      toast("Screenshot permission needed — allow access or press Alt+Shift+S.", true);
+      return;
+    }
+
+    await refreshActiveTab();
+    if (!state.activeTab?.url) {
+      toast("Current tab cannot be captured (internal browser page).", true);
+      return;
+    }
+
+    const granted = await ensureTabHostPermission(state.activeTab.url);
+    if (!granted) {
+      toast("Site access permission is required to capture a screenshot.", true);
+      return;
+    }
+
+    const res = await chrome.runtime
+      .sendMessage({
+        type: "CAPTURE_TAB_SCREENSHOT",
+        mode: full ? "full" : "region",
+        tabId: state.activeTab.tabId,
+        agents: getAvailableChatAgents().map((a) => ({
+          id: a.id,
+          label: AGENT_SHORT_NAMES[a.id] || a.name,
+        })),
+        activeAgentId: getEffectiveActiveAgentId(),
+        theme: state.settings.theme,
+      })
+      .catch((err) => ({ ok: false, error: err?.message || "Could not capture screenshot." }));
+
+    if (res?.canceled) return;
+    if (!res?.ok || !res?.attachment) {
+      toast(res?.error || "Could not capture screenshot.", true);
+      return;
+    }
+
+    await handleCapturedScreenshotPayload({
+      id: res.attachment.id,
+      attachment: res.attachment,
+      prompt: res.prompt || "",
+      agentId: res.agentId || "",
+      autoSend: Boolean(res.autoSend),
+      tab: state.activeTab,
+    });
+  } finally {
+    state.capturingScreenshot = false;
+    ui.captureScreenshotBtn?.classList.remove("is-active");
+  }
+}
+
+async function handleCapturedScreenshotPayload(payload) {
+  if (!payload?.attachment) return;
+
+  const captureId = String(payload.id || payload.attachment.id || "");
+  if (captureId && state.handledCaptureIds.has(captureId)) return;
+  if (captureId) {
+    state.handledCaptureIds.add(captureId);
+    if (state.handledCaptureIds.size > 50) {
+      const oldest = state.handledCaptureIds.values().next().value;
+      state.handledCaptureIds.delete(oldest);
+    }
+  }
+
+  if (state.settings.mode !== "native") {
+    await setMode("native");
+  }
+
+  if (payload.agentId) {
+    const validAgent = getAvailableChatAgents().some((a) => a.id === payload.agentId);
+    if (validAgent && getEffectiveActiveAgentId() !== payload.agentId) {
+      state.settings.activeAgent = payload.agentId;
+      clearActiveSessionId();
+      await chrome.storage.sync.set({ activeAgent: payload.agentId });
+      saveLastSession();
+      renderAgentSelect();
+      renderBrowsePill();
+      warmupActiveAgent();
+      if (state.messages.length === 0) renderMessages();
+    }
+  }
+
+  if (payload.tab?.url) {
+    state.activeTab = payload.tab;
+    state.attachTab = true;
+    renderTabContext();
+  }
+
+  const added = addPendingScreenshot(payload.attachment);
+  if (!added) return;
+
+  if (payload.prompt) {
+    ui.chatInput.value = payload.prompt;
+    autoSizeInput();
+  }
+
+  if (payload.autoSend) {
+    if (state.streaming) {
+      toast("Screenshot attached — send when current reply finishes.");
+      ui.chatInput.focus();
+    } else {
+      await sendMessage();
+    }
+  } else {
+    toast("Screenshot attached.");
+    ui.chatInput.focus();
+  }
+}
+
+async function consumePendingScreenshot() {
+  try {
+    const data = await overlayStorageArea.get(PENDING_SCREENSHOT_KEY);
+    const payload = data?.[PENDING_SCREENSHOT_KEY];
+    if (!payload) return;
+    await overlayStorageArea.remove(PENDING_SCREENSHOT_KEY).catch(() => {});
+    if (payload.stamp && Date.now() - payload.stamp > 60_000) return;
+    await handleCapturedScreenshotPayload(payload);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function imageFileToAttachment(file, mode = "paste") {
+  if (!file) return null;
+  const mime = String(file.type || "").toLowerCase();
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(mime)) return null;
+
+  let bitmap = null;
+  try {
+    if (typeof createImageBitmap === "function") {
+      bitmap = await createImageBitmap(file);
+    }
+  } catch {
+    bitmap = null;
+  }
+
+  let source = bitmap;
+  let width = bitmap?.width || 0;
+  let height = bitmap?.height || 0;
+  let objectUrl = "";
+
+  if (!source) {
+    objectUrl = URL.createObjectURL(file);
+    try {
+      source = await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error("Could not decode image."));
+        img.src = objectUrl;
+      });
+      width = source.naturalWidth || source.width || 0;
+      height = source.naturalHeight || source.height || 0;
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  try {
+    if (!width || !height) return null;
+    const scale = Math.min(1, MAX_SCREENSHOT_DIMENSION / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+
+    let dataUrl = canvas.toDataURL("image/png");
+    const commaIdx = dataUrl.indexOf(",");
+    const approxPngBytes = commaIdx >= 0 ? Math.floor((dataUrl.length - commaIdx - 1) * 0.75) : 0;
+    if (approxPngBytes > 2.5 * 1024 * 1024) {
+      dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+    }
+
+    return sanitizeScreenshotAttachment({
+      id: crypto.randomUUID(),
+      dataUrl,
+      width: targetW,
+      height: targetH,
+      sourceUrl: state.activeTab?.url || "",
+      sourceTitle: file.name || (mode === "drop" ? "Dropped image" : "Pasted image"),
+      capturedAt: Date.now(),
+      mode,
+    });
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") {
+      bitmap.close();
+    }
+  }
+}
+
 function renderMessageActions(container, msg, index) {
   const text = String(msg.text || "").trim();
-  const hideBar = Boolean(msg.streaming) || (!text && !msg.status);
+  const imgCount = Array.isArray(msg.images) ? msg.images.length : 0;
+  const hideBar = Boolean(msg.streaming) || (!text && !msg.status && imgCount === 0);
   container.hidden = hideBar;
   if (hideBar) {
     container.dataset.rendered = "";
     return;
   }
 
-  const stateKey = `${index}|${msg.createdAt || 0}|${msg.role}|${text.length}|${Boolean(msg.isError)}`;
+  const stateKey = `${index}|${msg.createdAt || 0}|${msg.role}|${text.length}|${imgCount}|${Boolean(msg.isError)}`;
   if (container.dataset.rendered === stateKey) return;
   container.dataset.rendered = stateKey;
   container.innerHTML = "";
@@ -1791,6 +2208,13 @@ function renderMessageActions(container, msg, index) {
         state.messages = state.messages.slice(0, index);
         clearActiveSessionId();
         saveLastSession();
+        state.pendingScreenshots = Array.isArray(msg.images)
+          ? msg.images
+              .map((img) => sanitizeScreenshotAttachment(img))
+              .filter(Boolean)
+              .slice(0, MAX_SCREENSHOT_ATTACHMENTS)
+          : [];
+        renderScreenshotTray();
         ui.chatInput.value = msg.text || "";
         autoSizeInput();
         renderMessages();
@@ -1806,11 +2230,20 @@ function renderMessageActions(container, msg, index) {
         while (userIdx >= 0 && state.messages[userIdx]?.role !== "user") {
           userIdx -= 1;
         }
-        const prevPrompt = userIdx >= 0 ? state.messages[userIdx]?.text : "";
-        if (!prevPrompt) return;
+        const prevUserMsg = userIdx >= 0 ? state.messages[userIdx] : null;
+        const prevPrompt = prevUserMsg?.text || "";
+        const prevImages = Array.isArray(prevUserMsg?.images)
+          ? prevUserMsg.images
+              .map((img) => sanitizeScreenshotAttachment(img))
+              .filter(Boolean)
+              .slice(0, MAX_SCREENSHOT_ATTACHMENTS)
+          : [];
+        if (!prevPrompt && prevImages.length === 0) return;
         state.messages = state.messages.slice(0, userIdx);
         clearActiveSessionId();
         saveLastSession();
+        state.pendingScreenshots = prevImages;
+        renderScreenshotTray();
         renderMessages();
         ui.chatInput.value = prevPrompt;
         if (wasStreaming) {
@@ -1952,18 +2385,54 @@ function renderMessages() {
       }
     }
 
-    if (msg.streaming && !msg.text) {
+    const images = Array.isArray(msg.images)
+      ? msg.images.filter((img) => typeof img?.dataUrl === "string" && img.dataUrl.startsWith("data:image/"))
+      : [];
+    const imageIdsKey = images
+      .map((img) => img.id || `${img.width || 0}x${img.height || 0}:${img.capturedAt || 0}`)
+      .join(",");
+
+    if (msg.streaming && !msg.text && images.length === 0) {
       bubble.innerHTML = buildThinkingHtml(msg.status || "Thinking");
+      bubble.dataset.rendered = "";
       statusWrap.innerHTML = "";
-    } else if (!msg.streaming && !msg.text && msg.status) {
+    } else if (!msg.streaming && !msg.text && msg.status && images.length === 0) {
       bubble.innerHTML = `<span style="color:var(--ink-subtle)">${escapeHtml(msg.status)}</span>`;
       bubble.dataset.rendered = "";
       statusWrap.innerHTML = "";
     } else {
-      const nextHtml = renderMarkdownLite(msg.text || "");
-      if (bubble.dataset.rendered !== nextHtml) {
-        bubble.innerHTML = nextHtml;
-        bubble.dataset.rendered = nextHtml;
+      const nextHtml = msg.text ? renderMarkdownLite(msg.text) : "";
+      const renderKey = `${imageIdsKey}|${nextHtml}`;
+      if (bubble.dataset.rendered !== renderKey) {
+        bubble.innerHTML = "";
+        if (images.length > 0) {
+          const imagesWrap = document.createElement("div");
+          imagesWrap.className = "msg-images";
+          for (const img of images) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "msg-image-btn";
+            const dims = img.width && img.height ? `${img.width}×${img.height}` : "";
+            btn.title = dims ? `View screenshot (${dims})` : "View screenshot";
+            btn.setAttribute("aria-label", btn.title);
+            const imgEl = document.createElement("img");
+            imgEl.src = img.dataUrl;
+            imgEl.alt = img.sourceTitle || "Attached screenshot";
+            btn.appendChild(imgEl);
+            btn.addEventListener("click", () => openImageLightbox(img));
+            imagesWrap.appendChild(btn);
+          }
+          bubble.appendChild(imagesWrap);
+          if (nextHtml) {
+            const textEl = document.createElement("div");
+            textEl.className = "msg-text";
+            textEl.innerHTML = nextHtml;
+            bubble.appendChild(textEl);
+          }
+        } else {
+          bubble.innerHTML = nextHtml;
+        }
+        bubble.dataset.rendered = renderKey;
       }
       statusWrap.innerHTML = msg.status
         ? msg.streaming
@@ -2086,9 +2555,12 @@ async function buildOptimizedPrompt(rawPrompt, agentId, { includeProfile = false
   const boundSessionId = getBoundSessionId(agentId, getAgentProfile(agentId));
   if (!isDirectApi && !boundSessionId && state.messages.length > 0) {
     const prior = state.messages
-      .filter((m) => !m.isError && m.text && !m.streaming)
+      .filter((m) => !m.isError && !m.streaming && (m.text || (Array.isArray(m.images) && m.images.length > 0)))
       .slice(-8)
-      .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${String(m.text).slice(0, 600)}`)
+      .map((m) => {
+        const content = m.text || "[Attached screenshot]";
+        return `${m.role === "user" ? "User" : "Assistant"}: ${String(content).slice(0, 600)}`;
+      })
       .join("\n");
     if (prior) {
       hints.push(`[Conversation History (Branched)]\n${prior}\n[/Conversation History]`);
@@ -2101,7 +2573,11 @@ async function buildOptimizedPrompt(rawPrompt, agentId, { includeProfile = false
 
 async function sendMessage() {
   const rawPrompt = ui.chatInput.value.trim();
-  if (!rawPrompt || state.streaming) return;
+  if ((!rawPrompt && state.pendingScreenshots.length === 0) || state.streaming) return;
+
+  const attachedImages = state.pendingScreenshots.slice();
+  state.pendingScreenshots = [];
+  renderScreenshotTray();
 
   const agentId = getEffectiveActiveAgentId();
   if (state.settings.activeAgent !== agentId) {
@@ -2129,13 +2605,27 @@ async function sendMessage() {
     triggerTabPagePulse();
   }
 
-  const finalPrompt = await buildOptimizedPrompt(rawPrompt, agentId, { includeProfile });
+  const effectivePrompt = rawPrompt || "Describe and analyze the attached screenshot.";
+  const finalPrompt = await buildOptimizedPrompt(effectivePrompt, agentId, { includeProfile });
+  const imagesPayload = attachedImages.map(({ dataUrl, mimeType, base64, width, height }) => ({
+    dataUrl,
+    mimeType,
+    base64,
+    width,
+    height,
+  }));
 
   ui.chatInput.value = "";
   autoSizeInput();
 
   const now = Date.now();
-  state.messages.push({ role: "user", label: "You", text: rawPrompt, createdAt: now });
+  state.messages.push({
+    role: "user",
+    label: "You",
+    text: rawPrompt,
+    images: attachedImages,
+    createdAt: now,
+  });
   const assistantMsg = {
     role: "assistant",
     agentId,
@@ -2182,8 +2672,20 @@ async function sendMessage() {
         model: resolvedModel,
         ollamaNumCtx: state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx,
         reasoning: state.settings.reasoningEffort || "",
-        history: state.messages.slice(0, -1),
+        history: state.messages.slice(0, -1).map((m) => ({
+          ...m,
+          images: Array.isArray(m.images)
+            ? m.images.map(({ dataUrl, mimeType, base64, width, height }) => ({
+                dataUrl,
+                mimeType,
+                base64,
+                width,
+                height,
+              }))
+            : undefined,
+        })),
         finalPrompt,
+        images: imagesPayload,
         tabId: state.activeTab?.tabId,
         pageContextAllowed,
         signal: state.abortController.signal,
@@ -2228,6 +2730,7 @@ async function sendMessage() {
         model: savedAgent.model || "",
         profile: activeProfile,
         finalPrompt,
+        images: imagesPayload,
         signal: state.abortController.signal,
         onDelta: (text) => {
           assistantMsg.status = "";
@@ -2281,6 +2784,7 @@ async function sendMessage() {
         requestId,
         agentId,
         message: finalPrompt,
+        images: imagesPayload.length > 0 ? imagesPayload : undefined,
         sessionId: activeSessionId,
         model: savedAgent.model || "",
         profile: activeProfile,
@@ -2292,7 +2796,17 @@ async function sendMessage() {
           agentId === "ollama" || agentId === "llamacpp"
             ? state.messages.slice(0, -1).map((m, idx, arr) => ({
                 role: m.role,
-                content: idx === arr.length - 1 ? finalPrompt : m.text,
+                content: idx === arr.length - 1 ? finalPrompt : m.text || "",
+                images:
+                  Array.isArray(m.images) && m.images.length > 0
+                    ? m.images.map(({ dataUrl, mimeType, base64, width, height }) => ({
+                        dataUrl,
+                        mimeType,
+                        base64,
+                        width,
+                        height,
+                      }))
+                    : undefined,
               }))
             : undefined,
       }),
@@ -2401,27 +2915,60 @@ function saveLastSession() {
   const activeProfile = agentSupportsProfiles(activeAgentId, state.discoveredAgents)
     ? getAgentProfile(activeAgentId)
     : "";
-  const payload = {
-    agentId: activeAgentId,
-    profile: activeProfile,
-    sessionId: getBoundSessionId(activeAgentId, activeProfile),
-    messages: state.messages.slice(-MAX_SAVED_MESSAGES).map((m) => ({
+
+  const recentMessages = state.messages.slice(-MAX_SAVED_MESSAGES);
+  let remainingImages = 6;
+  const serializedMessages = new Array(recentMessages.length);
+  for (let i = recentMessages.length - 1; i >= 0; i -= 1) {
+    const m = recentMessages[i];
+    let keptImages;
+    if (remainingImages > 0 && Array.isArray(m.images) && m.images.length > 0) {
+      const slice = m.images.slice(-remainingImages).map((img) => ({
+        id: img.id || "",
+        dataUrl: img.dataUrl || "",
+        mimeType: img.mimeType || "",
+        base64: img.base64 || "",
+        width: img.width || 0,
+        height: img.height || 0,
+        sourceUrl: img.sourceUrl || "",
+        sourceTitle: img.sourceTitle || "",
+        capturedAt: img.capturedAt || 0,
+        mode: img.mode || "region",
+      }));
+      remainingImages -= slice.length;
+      keptImages = slice;
+    }
+    serializedMessages[i] = {
       role: m.role,
       agentId: m.agentId || "",
       label: m.label || "",
       modelShort: m.modelShort || "",
       text: m.text || "",
+      ...(keptImages && keptImages.length > 0 ? { images: keptImages } : {}),
       status: m.streaming ? "" : m.status || "",
       streaming: false,
       isError: Boolean(m.isError),
       createdAt: m.createdAt || Date.now(),
-    })),
+    };
+  }
+
+  const payload = {
+    agentId: activeAgentId,
+    profile: activeProfile,
+    sessionId: getBoundSessionId(activeAgentId, activeProfile),
+    messages: serializedMessages,
     updatedAt: Date.now(),
   };
-  if (state.settings.persistChatHistory) {
-    chrome.storage.local.set({ [LAST_SESSION_KEY]: payload }).catch(() => {});
-  } else if (sessionStorageArea) {
-    sessionStorageArea.set({ [LAST_SESSION_KEY]: payload }).catch(() => {});
+
+  const targetArea = state.settings.persistChatHistory ? chrome.storage.local : sessionStorageArea;
+  if (targetArea) {
+    targetArea.set({ [LAST_SESSION_KEY]: payload }).catch(() => {
+      const strippedPayload = {
+        ...payload,
+        messages: payload.messages.map(({ images: _imgs, ...rest }) => rest),
+      };
+      targetArea.set({ [LAST_SESSION_KEY]: strippedPayload }).catch(() => {});
+    });
   }
 }
 
@@ -2657,6 +3204,21 @@ function bindTooltips() {
   document.addEventListener("pointerdown", hide);
 }
 
+async function requestOriginPermission(originPattern) {
+  if (!chrome.permissions?.contains || !chrome.permissions?.request) return true;
+  try {
+    const has = await chrome.permissions.contains({ origins: [originPattern] });
+    if (has) return true;
+    return await chrome.permissions.request({ origins: [originPattern] });
+  } catch {
+    return false;
+  }
+}
+
+async function ensureScreenshotCapturePermission(_rawUrl) {
+  return requestOriginPermission("<all_urls>");
+}
+
 async function ensureTabHostPermission(rawUrl) {
   if (!rawUrl || !chrome.permissions?.contains || !chrome.permissions?.request) return true;
   let pattern = "";
@@ -2667,13 +3229,7 @@ async function ensureTabHostPermission(rawUrl) {
   } catch {
     return false;
   }
-  try {
-    const has = await chrome.permissions.contains({ origins: [pattern] });
-    if (has) return true;
-    return await chrome.permissions.request({ origins: [pattern] });
-  } catch {
-    return false;
-  }
+  return requestOriginPermission(pattern);
 }
 
 function toast(message, isError = false) {

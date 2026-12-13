@@ -23,6 +23,7 @@
     "https://generativelanguage.googleapis.com/*"
   ],
   "optional_host_permissions": [
+    "<all_urls>",
     "http://*/*",
     "https://*/*"
   ],
@@ -40,6 +41,15 @@
   },
   "side_panel": {
     "default_path": "sidepanel.html"
+  },
+  "commands": {
+    "capture-screenshot": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "Capture a screenshot region from the active tab and send to chat"
+    }
   },
   "options_ui": {
     "page": "options.html",

@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -40,6 +40,30 @@ import {
   parseHermesConfigYaml,
   splitHermesModelArg,
 } from "../bridge/hermes-models.mjs";
+import {
+  MAX_SCREENSHOT_BYTES,
+  MAX_SCREENSHOT_DIMENSION,
+  computeCropRegion,
+  estimateBase64Bytes,
+  formatCaptureVisibleTabError,
+  parseImageDataUrl,
+  sanitizeScreenshotAttachment,
+} from "../lib/screenshot.js";
+import {
+  buildAnthropicUserContent,
+  buildGeminiUserParts,
+  buildOllamaUserMessage,
+  buildOpenAiUserContent,
+  buildOpenCodeServeParts,
+} from "../lib/direct-llm.js";
+import {
+  applyImagesToAgentSpec,
+  attachImagesToOllamaMessages,
+  attachImagesToOpenAiMessages,
+  materializeBridgeImages,
+  validateBridgeImages,
+  verifyImageMagicBytes,
+} from "../bridge/screenshot-utils.mjs";
 
 describe("markdown sanitizer (lib/markdown.js)", () => {
   it("escapes <img onerror> payloads", () => {
@@ -434,5 +458,488 @@ custom_providers:
       provider: "",
       model: "anthropic/claude-sonnet-4",
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Screenshot helpers & multimodal payload tests
+// ---------------------------------------------------------------------------
+
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+const WEBP_BYTES = Buffer.concat([
+  Buffer.from("RIFF"),
+  Buffer.from([0x18, 0x00, 0x00, 0x00]),
+  Buffer.from("WEBP"),
+  Buffer.from("VP8 "),
+]);
+
+const PNG_B64 = PNG_BYTES.toString("base64");
+const JPEG_B64 = JPEG_BYTES.toString("base64");
+const WEBP_B64 = WEBP_BYTES.toString("base64");
+
+const PNG_DATA_URL = `data:image/png;base64,${PNG_B64}`;
+const JPEG_DATA_URL = `data:image/jpeg;base64,${JPEG_B64}`;
+const WEBP_DATA_URL = `data:image/webp;base64,${WEBP_B64}`;
+
+describe("screenshot helpers (lib/screenshot.js)", () => {
+  it("estimateBase64Bytes accounts for padding, empty strings, and whitespace", () => {
+    assert.equal(estimateBase64Bytes(""), 0);
+    assert.equal(estimateBase64Bytes("   \n\t "), 0);
+    assert.equal(estimateBase64Bytes(null), 0);
+    // "a" -> "YQ==" (1 byte), "ab" -> "YWI=" (2 bytes), "abc" -> "YWJj" (3 bytes)
+    assert.equal(estimateBase64Bytes("YQ=="), 1);
+    assert.equal(estimateBase64Bytes("YWI="), 2);
+    assert.equal(estimateBase64Bytes("YWJj"), 3);
+    assert.equal(estimateBase64Bytes(" Y W J\nj "), 3);
+  });
+
+  it("parseImageDataUrl accepts PNG, JPEG, and WebP and rejects SVG, HTML, JS, malformed base64, and >4MB", () => {
+    const png = parseImageDataUrl(PNG_DATA_URL);
+    assert.deepEqual(png, { mimeType: "image/png", base64: PNG_B64, approxBytes: PNG_BYTES.length });
+
+    const jpg = parseImageDataUrl(JPEG_DATA_URL);
+    assert.deepEqual(jpg, { mimeType: "image/jpeg", base64: JPEG_B64, approxBytes: JPEG_BYTES.length });
+
+    const webp = parseImageDataUrl(WEBP_DATA_URL);
+    assert.deepEqual(webp, { mimeType: "image/webp", base64: WEBP_B64, approxBytes: WEBP_BYTES.length });
+
+    assert.equal(parseImageDataUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="), null);
+    assert.equal(parseImageDataUrl("data:text/html;base64,PHNjcmlwdD4="), null);
+    assert.equal(parseImageDataUrl("javascript:alert(1)"), null);
+    assert.equal(parseImageDataUrl("data:image/png;base64,not!valid*base64"), null);
+    assert.equal(parseImageDataUrl("data:image/png;base64,===="), null);
+    assert.equal(parseImageDataUrl("data:image/png;base64,"), null);
+
+    const oversizedB64 = Buffer.alloc(MAX_SCREENSHOT_BYTES + 3, 0x41).toString("base64");
+    assert.equal(parseImageDataUrl(`data:image/png;base64,${oversizedB64}`), null);
+  });
+
+  it("computeCropRegion handles full-tab null rect, scaled crop, clamping, downscaling >1920px, and invalid rects", () => {
+    // Full-tab null rect within limit
+    assert.deepEqual(computeCropRegion(null, 1280, 720), {
+      sx: 0,
+      sy: 0,
+      sw: 1280,
+      sh: 720,
+      outWidth: 1280,
+      outHeight: 720,
+    });
+
+    // Full-tab proportional downscale > 1920px
+    const downscaledFull = computeCropRegion(null, 3840, 2160);
+    assert.deepEqual(downscaledFull, {
+      sx: 0,
+      sy: 0,
+      sw: 3840,
+      sh: 2160,
+      outWidth: MAX_SCREENSHOT_DIMENSION,
+      outHeight: 1080,
+    });
+
+    // Scaled HiDPI viewport-to-image crop (2x DPR)
+    const hidpiCrop = computeCropRegion(
+      { x: 100, y: 50, width: 300, height: 200, viewportWidth: 1000, viewportHeight: 800 },
+      2000,
+      1600,
+    );
+    assert.deepEqual(hidpiCrop, {
+      sx: 200,
+      sy: 100,
+      sw: 600,
+      sh: 400,
+      outWidth: 600,
+      outHeight: 400,
+    });
+
+    // Clamping out-of-bounds rect
+    const clamped = computeCropRegion(
+      { x: -50, y: 900, width: 500, height: 200, viewportWidth: 1000, viewportHeight: 1000 },
+      1000,
+      1000,
+    );
+    assert.deepEqual(clamped, {
+      sx: 0,
+      sy: 900,
+      sw: 450,
+      sh: 100,
+      outWidth: 450,
+      outHeight: 100,
+    });
+
+    // Downscaling large cropped region
+    const largeCrop = computeCropRegion(
+      { x: 0, y: 0, width: 1000, height: 500, viewportWidth: 1000, viewportHeight: 500 },
+      3840,
+      1920,
+    );
+    assert.deepEqual(largeCrop, {
+      sx: 0,
+      sy: 0,
+      sw: 3840,
+      sh: 1920,
+      outWidth: 1920,
+      outHeight: 960,
+    });
+
+    // Reject tiny (<4px) or invalid rects
+    assert.equal(
+      computeCropRegion({ x: 10, y: 10, width: 3, height: 50, viewportWidth: 1000, viewportHeight: 800 }, 1000, 800),
+      null,
+    );
+    assert.equal(
+      computeCropRegion({ x: 10, y: 10, width: 50, height: 2, viewportWidth: 1000, viewportHeight: 800 }, 1000, 800),
+      null,
+    );
+    assert.equal(
+      computeCropRegion({ x: 10, y: 10, width: 50, height: 50, viewportWidth: 0, viewportHeight: 800 }, 1000, 800),
+      null,
+    );
+    assert.equal(computeCropRegion("bad", 1000, 800), null);
+    assert.equal(computeCropRegion(null, 0, 800), null);
+  });
+
+  it("sanitizeScreenshotAttachment normalizes valid attachments, strips non-http(s) URLs, truncates titles, and validates mode", () => {
+    const longTitle = "Hello\n\tWorld " + "x".repeat(250);
+    const cleaned = sanitizeScreenshotAttachment({
+      id: "  shot-1  ",
+      dataUrl: PNG_DATA_URL,
+      width: 640.4,
+      height: 480.6,
+      sourceUrl: "https://example.com/path?q=1",
+      sourceTitle: longTitle,
+      capturedAt: 1700000000123.4,
+      mode: "full",
+    });
+
+    assert.equal(cleaned.id, "shot-1");
+    assert.equal(cleaned.mimeType, "image/png");
+    assert.equal(cleaned.base64, PNG_B64);
+    assert.equal(cleaned.dataUrl, PNG_DATA_URL);
+    assert.equal(cleaned.width, 640);
+    assert.equal(cleaned.height, 481);
+    assert.equal(cleaned.sourceUrl, "https://example.com/path?q=1");
+    assert.equal(cleaned.sourceTitle.length, 200);
+    assert.ok(!/[\n\t]/.test(cleaned.sourceTitle));
+    assert.equal(cleaned.capturedAt, 1700000000123);
+    assert.equal(cleaned.mode, "full");
+
+    // Strips javascript: sourceUrl and falls back invalid mode to "region"
+    const stripped = sanitizeScreenshotAttachment({
+      dataUrl: JPEG_DATA_URL,
+      sourceUrl: "javascript:alert(1)",
+      mode: "bogus",
+    });
+    assert.equal(stripped.sourceUrl, "");
+    assert.equal(stripped.mode, "region");
+    assert.ok(stripped.id.length > 0);
+
+    // Rejects invalid dataUrl or non-object input
+    assert.equal(sanitizeScreenshotAttachment({ dataUrl: "data:image/svg+xml;base64,PHN2Zz4=" }), null);
+    assert.equal(sanitizeScreenshotAttachment(null), null);
+  });
+
+  it("formatCaptureVisibleTabError rewrites <all_urls>/activeTab errors and keeps other errors intact", () => {
+    const friendly = "Allow screenshot access in the permission prompt, or use Alt+Shift+S.";
+    assert.equal(
+      formatCaptureVisibleTabError(new Error("Either the '<all_urls>' or 'activeTab' permission is required.")),
+      friendly,
+    );
+    assert.equal(
+      formatCaptureVisibleTabError("Missing activeTab permission"),
+      friendly,
+    );
+    assert.equal(
+      formatCaptureVisibleTabError(new Error("Tab was closed")),
+      "Tab was closed",
+    );
+    assert.equal(formatCaptureVisibleTabError(null), "Could not capture visible tab.");
+  });
+
+  it("manifest keeps <all_urls> in optional_host_permissions and out of host_permissions", () => {
+    const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, "manifest.json"), "utf8"));
+    assert.ok(manifest.optional_host_permissions.includes("<all_urls>"));
+    assert.ok(!manifest.host_permissions.includes("<all_urls>"));
+  });
+});
+
+describe("direct LLM multimodal payload helpers (lib/direct-llm.js)", () => {
+  const sampleImages = [
+    { dataUrl: PNG_DATA_URL, mimeType: "image/png", base64: PNG_B64 },
+    { dataUrl: JPEG_DATA_URL, mimeType: "image/jpeg", base64: JPEG_B64 },
+  ];
+
+  it("buildOpenAiUserContent returns string without images and multimodal array with images", () => {
+    assert.equal(buildOpenAiUserContent("hello"), "hello");
+    assert.equal(buildOpenAiUserContent("hello", []), "hello");
+    assert.deepEqual(buildOpenAiUserContent("describe these", sampleImages), [
+      { type: "text", text: "describe these" },
+      { type: "image_url", image_url: { url: PNG_DATA_URL } },
+      { type: "image_url", image_url: { url: JPEG_DATA_URL } },
+    ]);
+  });
+
+  it("buildAnthropicUserContent returns string without images and base64 image blocks + text with images", () => {
+    assert.equal(buildAnthropicUserContent("hello"), "hello");
+    assert.equal(buildAnthropicUserContent("hello", []), "hello");
+    assert.deepEqual(buildAnthropicUserContent("describe these", sampleImages), [
+      { type: "image", source: { type: "base64", media_type: "image/png", data: PNG_B64 } },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: JPEG_B64 } },
+      { type: "text", text: "describe these" },
+    ]);
+  });
+
+  it("buildGeminiUserParts returns inlineData parts followed by text", () => {
+    assert.deepEqual(buildGeminiUserParts("hello"), [{ text: "hello" }]);
+    assert.deepEqual(buildGeminiUserParts("describe", sampleImages), [
+      { inlineData: { mimeType: "image/png", data: PNG_B64 } },
+      { inlineData: { mimeType: "image/jpeg", data: JPEG_B64 } },
+      { text: "describe" },
+    ]);
+  });
+
+  it("buildOllamaUserMessage omits images when empty and attaches base64 array when present", () => {
+    assert.deepEqual(buildOllamaUserMessage("hello"), { role: "user", content: "hello" });
+    assert.equal("images" in buildOllamaUserMessage("hello", []), false);
+    assert.deepEqual(buildOllamaUserMessage("describe", sampleImages), {
+      role: "user",
+      content: "describe",
+      images: [PNG_B64, JPEG_B64],
+    });
+  });
+
+  it("buildOpenCodeServeParts builds file parts with mime/filename/url followed by text", () => {
+    assert.deepEqual(buildOpenCodeServeParts("hello"), [{ type: "text", text: "hello" }]);
+    assert.deepEqual(buildOpenCodeServeParts("inspect", sampleImages), [
+      { type: "file", mime: "image/png", filename: "screenshot-1.png", url: PNG_DATA_URL },
+      { type: "file", mime: "image/jpeg", filename: "screenshot-2.jpg", url: JPEG_DATA_URL },
+      { type: "text", text: "inspect" },
+    ]);
+  });
+});
+
+describe("bridge screenshot utilities (bridge/screenshot-utils.mjs)", () => {
+  it("verifyImageMagicBytes & validateBridgeImages accept real PNG/JPEG/WebP and reject spoofed/invalid/oversized counts", () => {
+    assert.equal(verifyImageMagicBytes(PNG_BYTES, "image/png"), true);
+    assert.equal(verifyImageMagicBytes(JPEG_BYTES, "image/jpeg"), true);
+    assert.equal(verifyImageMagicBytes(WEBP_BYTES, "image/webp"), true);
+
+    assert.equal(verifyImageMagicBytes(Buffer.from("<svg></svg>"), "image/png"), false);
+    assert.equal(verifyImageMagicBytes(JPEG_BYTES, "image/png"), false);
+    assert.equal(verifyImageMagicBytes(PNG_BYTES, "image/svg+xml"), false);
+
+    const validated = validateBridgeImages([
+      { dataUrl: PNG_DATA_URL },
+      { dataUrl: JPEG_DATA_URL },
+      { dataUrl: WEBP_DATA_URL },
+    ]);
+    assert.equal(validated.length, 3);
+    assert.deepEqual(
+      validated.map((v) => v.ext),
+      ["png", "jpg", "webp"],
+    );
+
+    const spoofedPng = `data:image/png;base64,${Buffer.from("<html>xss</html>").toString("base64")}`;
+    assert.throws(() => validateBridgeImages([{ dataUrl: spoofedPng }]), /binary header/);
+
+    assert.throws(
+      () => validateBridgeImages([{ dataUrl: "data:image/svg+xml;base64,PHN2Zz4=" }]),
+      /expected PNG, JPEG, or WebP/,
+    );
+
+    assert.throws(
+      () =>
+        validateBridgeImages([
+          { dataUrl: PNG_DATA_URL },
+          { dataUrl: PNG_DATA_URL },
+          { dataUrl: PNG_DATA_URL },
+          { dataUrl: PNG_DATA_URL },
+          { dataUrl: PNG_DATA_URL },
+        ]),
+      /Too many images/,
+    );
+  });
+
+  it("materializeBridgeImages writes private temp files and cleanup() deletes them idempotently", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "bpa-shot-test-"));
+    try {
+      const mat = materializeBridgeImages(
+        [{ dataUrl: PNG_DATA_URL }, { dataUrl: WEBP_DATA_URL }],
+        { tmpDir },
+      );
+      assert.equal(mat.files.length, 2);
+      assert.equal(existsSync(mat.files[0].path), true);
+      assert.equal(existsSync(mat.files[1].path), true);
+      assert.equal(readFileSync(mat.files[0].path).equals(PNG_BYTES), true);
+      assert.equal(readFileSync(mat.files[1].path).equals(WEBP_BYTES), true);
+      if (process.platform !== "win32") {
+        assert.equal(statSync(mat.files[0].path).mode & 0o777, 0o600);
+      }
+
+      mat.cleanup();
+      assert.equal(existsSync(mat.files[0].path), false);
+      assert.equal(existsSync(mat.files[1].path), false);
+      // Idempotent second call should not throw
+      assert.doesNotThrow(() => mat.cleanup());
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("applyImagesToAgentSpec builds non-mutating per-agent args and stdin payloads", () => {
+    const files = [
+      { path: "/tmp/bpa-shot-1.png", mimeType: "image/png", base64: PNG_B64, dataUrl: PNG_DATA_URL },
+      { path: "/tmp/bpa-shot-2.jpg", mimeType: "image/jpeg", base64: JPEG_B64, dataUrl: JPEG_DATA_URL },
+    ];
+
+    // opencode: --file before --
+    const ocOrig = { args: ["run", "--format", "json", "--", "hello"], stdin: undefined };
+    const ocOut = applyImagesToAgentSpec("opencode", ocOrig, files);
+    assert.deepEqual(ocOrig.args, ["run", "--format", "json", "--", "hello"]);
+    assert.deepEqual(ocOut.args, [
+      "run",
+      "--format",
+      "json",
+      "--file",
+      "/tmp/bpa-shot-1.png",
+      "--file",
+      "/tmp/bpa-shot-2.jpg",
+      "--",
+      "hello",
+    ]);
+
+    // hermes: --image <first> after chat, extra images in stdin
+    const hermesOut = applyImagesToAgentSpec("hermes", { args: ["chat", "-q", "hi"], stdin: "hi" }, files);
+    assert.deepEqual(hermesOut.args, ["chat", "--image", "/tmp/bpa-shot-1.png", "-q", "hi"]);
+    assert.ok(hermesOut.stdin.includes("/tmp/bpa-shot-2.jpg"));
+    assert.ok(!hermesOut.stdin.includes("/tmp/bpa-shot-1.png"));
+    assert.ok(hermesOut.stdin.endsWith("hi"));
+
+    // codex: fresh -i before -, resumed stdin note
+    const codexFresh = applyImagesToAgentSpec(
+      "codex",
+      { args: ["exec", "--json", "-"], stdin: "prompt" },
+      files,
+      { hasSession: false },
+    );
+    assert.deepEqual(codexFresh.args, [
+      "exec",
+      "--json",
+      "-i",
+      "/tmp/bpa-shot-1.png",
+      "-i",
+      "/tmp/bpa-shot-2.jpg",
+      "-",
+    ]);
+    assert.equal(codexFresh.stdin, "prompt");
+
+    const codexResumed = applyImagesToAgentSpec(
+      "codex",
+      { args: ["exec", "resume", "sess-1", "-"], stdin: "follow up" },
+      files,
+      { hasSession: true },
+    );
+    assert.deepEqual(codexResumed.args, ["exec", "resume", "sess-1", "-"]);
+    assert.ok(codexResumed.stdin.includes("/tmp/bpa-shot-1.png"));
+    assert.ok(codexResumed.stdin.includes("/tmp/bpa-shot-2.jpg"));
+    assert.ok(codexResumed.stdin.endsWith("follow up"));
+
+    // pi & omp: @path after --
+    for (const id of ["pi", "omp"]) {
+      const out = applyImagesToAgentSpec(id, { args: ["--print", "--", "ask"], stdin: "" }, files);
+      assert.deepEqual(out.args, ["--print", "--", "@/tmp/bpa-shot-1.png", "@/tmp/bpa-shot-2.jpg", "ask"]);
+    }
+
+    // claude: --add-dir + Read tool stdin note
+    const claudeOut = applyImagesToAgentSpec(
+      "claude",
+      { args: ["-p", "--output-format", "stream-json"], stdin: "user prompt" },
+      files,
+      { tmpDir: "/tmp/custom-shots" },
+    );
+    assert.deepEqual(claudeOut.args, ["-p", "--output-format", "stream-json", "--add-dir", "/tmp/custom-shots"]);
+    assert.ok(claudeOut.stdin.includes("Read tool"));
+    assert.ok(claudeOut.stdin.includes("/tmp/bpa-shot-1.png"));
+    assert.ok(claudeOut.stdin.endsWith("user prompt"));
+
+    // agy: --add-dir + read_file in -p argument
+    const agyOrig = { args: ["-p", "user prompt", "--output-format", "stream-json"] };
+    const agyOut = applyImagesToAgentSpec("agy", agyOrig, files, { tmpDir: "/tmp/custom-shots" });
+    assert.deepEqual(agyOrig.args, ["-p", "user prompt", "--output-format", "stream-json"]);
+    assert.equal(agyOut.args[0], "-p");
+    assert.ok(agyOut.args[1].includes("read_file"));
+    assert.ok(agyOut.args[1].includes("/tmp/bpa-shot-1.png"));
+    assert.ok(agyOut.args[1].endsWith("user prompt"));
+    assert.deepEqual(agyOut.args.slice(2), ["--output-format", "stream-json", "--add-dir", "/tmp/custom-shots"]);
+
+    // gemini: prompt note in -p argument
+    const geminiOut = applyImagesToAgentSpec("gemini", { args: ["-p", "gemini prompt", "-o", "stream-json"] }, files);
+    assert.equal(geminiOut.args[0], "-p");
+    assert.ok(geminiOut.args[1].includes("/tmp/bpa-shot-1.png"));
+    assert.ok(geminiOut.args[1].endsWith("gemini prompt"));
+    assert.deepEqual(geminiOut.args.slice(2), ["-o", "stream-json"]);
+  });
+
+  it("attachImagesToOllamaMessages normalizes object .images, deletes empty .images, and avoids duplicates", () => {
+    const input = [
+      { role: "user", content: "first", images: [{ dataUrl: PNG_DATA_URL, base64: PNG_B64 }] },
+      { role: "assistant", content: "ack", images: undefined },
+      { role: "user", content: "empty", images: [{ invalid: true }] },
+      {
+        role: "user",
+        content: "latest",
+        images: [{ dataUrl: PNG_DATA_URL, base64: PNG_B64 }],
+      },
+    ];
+
+    const out = attachImagesToOllamaMessages(input, [
+      { base64: PNG_B64, dataUrl: PNG_DATA_URL },
+      { base64: JPEG_B64, dataUrl: JPEG_DATA_URL },
+    ]);
+
+    assert.deepEqual(out[0].images, [PNG_B64]);
+    assert.equal("images" in out[1], false);
+    assert.equal("images" in out[2], false);
+    assert.deepEqual(out[3].images, [PNG_B64, JPEG_B64]);
+    // Input not mutated
+    assert.equal(typeof input[0].images[0], "object");
+  });
+
+  it("attachImagesToOpenAiMessages strips .images from all messages, converts prior user .images, and avoids duplicating URLs", () => {
+    const input = [
+      { role: "user", content: "first", images: [{ dataUrl: PNG_DATA_URL, base64: PNG_B64 }] },
+      { role: "assistant", content: "reply", images: [{ dataUrl: JPEG_DATA_URL }] },
+      { role: "user", content: "latest", images: [{ dataUrl: PNG_DATA_URL }] },
+    ];
+
+    const out = attachImagesToOpenAiMessages(input, [
+      { dataUrl: PNG_DATA_URL, base64: PNG_B64 },
+      { dataUrl: JPEG_DATA_URL, base64: JPEG_B64 },
+    ]);
+
+    for (const msg of out) {
+      assert.equal("images" in msg, false);
+    }
+
+    assert.deepEqual(out[0].content, [
+      { type: "text", text: "first" },
+      { type: "image_url", image_url: { url: PNG_DATA_URL } },
+    ]);
+    assert.equal(out[1].content, "reply");
+    assert.deepEqual(out[2].content, [
+      { type: "text", text: "latest" },
+      { type: "image_url", image_url: { url: PNG_DATA_URL } },
+      { type: "image_url", image_url: { url: JPEG_DATA_URL } },
+    ]);
+
+    // Also works when imageFiles is empty (still strips .images and converts prior user .images)
+    const noExtra = attachImagesToOpenAiMessages(input, []);
+    assert.equal("images" in noExtra[0], false);
+    assert.equal("images" in noExtra[1], false);
+    assert.equal("images" in noExtra[2], false);
+    assert.deepEqual(noExtra[0].content, [
+      { type: "text", text: "first" },
+      { type: "image_url", image_url: { url: PNG_DATA_URL } },
+    ]);
   });
 });

@@ -39,6 +39,13 @@ import {
   parseHermesConfigYaml,
   splitHermesModelArg,
 } from "./hermes-models.mjs";
+import {
+  applyImagesToAgentSpec,
+  attachImagesToOllamaMessages,
+  attachImagesToOpenAiMessages,
+  materializeBridgeImages,
+  validateBridgeImages,
+} from "./screenshot-utils.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || process.env.BPA_BRIDGE_PORT || 4773);
@@ -1466,7 +1473,7 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
   }
 }
 
-async function handleOllamaChat(req, res, body, requestId, runEntry) {
+async function handleOllamaChat(req, res, body, requestId, runEntry, imageFiles = []) {
   let model = String(body.model || "").trim();
   const controller = new AbortController();
   runEntry.abort = () => controller.abort();
@@ -1493,9 +1500,10 @@ async function handleOllamaChat(req, res, body, requestId, runEntry) {
 
     sendSse(res, "start", { requestId, agentId: "ollama", model });
 
-    const messages = Array.isArray(body.history) && body.history.length > 0
+    const baseMessages = Array.isArray(body.history) && body.history.length > 0
       ? body.history
       : [{ role: "user", content: body.message }];
+    const messages = attachImagesToOllamaMessages(baseMessages, imageFiles);
 
     const rawCtx = Number(body.ollamaNumCtx);
     const numCtx = Number.isFinite(rawCtx) && rawCtx > 0
@@ -1548,7 +1556,7 @@ async function handleOllamaChat(req, res, body, requestId, runEntry) {
   }
 }
 
-async function handleLlamaCppChat(req, res, body, requestId, runEntry) {
+async function handleLlamaCppChat(req, res, body, requestId, runEntry, imageFiles = []) {
   let model = String(body.model || "").trim();
   const controller = new AbortController();
   runEntry.abort = () => controller.abort();
@@ -1572,10 +1580,11 @@ async function handleLlamaCppChat(req, res, body, requestId, runEntry) {
 
     sendSse(res, "start", { requestId, agentId: "llamacpp", model: model || "default" });
 
-    const messages =
+    const baseMessages =
       Array.isArray(body.history) && body.history.length > 0
         ? body.history
         : [{ role: "user", content: body.message }];
+    const messages = attachImagesToOpenAiMessages(baseMessages, imageFiles);
 
     const payload = { messages, stream: true };
     if (model) payload.model = model;
@@ -1673,18 +1682,28 @@ async function handleChat(req, res, body) {
     return;
   }
 
-  if (agentId === "ollama") {
-    await handleOllamaChat(req, res, body, requestId, runEntry);
-    return;
-  }
-  if (agentId === "llamacpp") {
-    await handleLlamaCppChat(req, res, body, requestId, runEntry);
+  if (agentId === "ollama" || agentId === "llamacpp") {
+    let imageFiles = [];
+    try {
+      imageFiles = validateBridgeImages(body.images);
+    } catch (error) {
+      deleteRunIfSame(requestId, runEntry);
+      sendSse(res, "error", { message: error.message });
+      res.end();
+      return;
+    }
+    if (agentId === "ollama") {
+      await handleOllamaChat(req, res, body, requestId, runEntry, imageFiles);
+    } else {
+      await handleLlamaCppChat(req, res, body, requestId, runEntry, imageFiles);
+    }
     return;
   }
 
   const useOpenCodeServer =
     agentId === "opencode" && Boolean(opencodeServerReady && opencodeServerProc && opencodeServerUrl);
   let spec;
+  let imageCleanup = () => {};
   try {
     spec = buildAgentCommand(agentId, {
       message,
@@ -1694,7 +1713,16 @@ async function handleChat(req, res, body) {
       profile: body.profile || "",
       useOpenCodeServer,
     });
+    const materialized = materializeBridgeImages(body.images);
+    imageCleanup = materialized.cleanup;
+    if (materialized.files.length > 0) {
+      spec = applyImagesToAgentSpec(agentId, spec, materialized.files, {
+        hasSession: Boolean(String(body.sessionId || "").trim()),
+        tmpDir: materialized.tmpDir,
+      });
+    }
   } catch (error) {
+    imageCleanup();
     deleteRunIfSame(requestId, runEntry);
     sendSse(res, "error", { message: error.message });
     res.end();
@@ -1705,12 +1733,21 @@ async function handleChat(req, res, body) {
   const cwd = HOME;
   const childEnv = buildChildEnv({ includeOpenCodePassword: useOpenCodeServer });
   const hasStdin = typeof spec.stdin === "string";
-  const child = spawn(spec.bin, spec.args, {
-    cwd,
-    env: childEnv,
-    detached: process.platform !== "win32",
-    stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
-  });
+  let child;
+  try {
+    child = spawn(spec.bin, spec.args, {
+      cwd,
+      env: childEnv,
+      detached: process.platform !== "win32",
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    imageCleanup();
+    deleteRunIfSame(requestId, runEntry);
+    sendSse(res, "error", { message: `Failed to start ${agentId}: ${error.message}` });
+    if (!res.writableEnded) res.end();
+    return;
+  }
   if (hasStdin && child.stdin) {
     child.stdin.on("error", () => {});
     child.stdin.end(spec.stdin);
@@ -1752,13 +1789,20 @@ async function handleChat(req, res, body) {
 
   runEntry.abort = () => {
     killProcessTree();
+    imageCleanup();
     if (!res.writableEnded) res.end();
   };
 
-  req.on("close", () => {
-    if (!res.writableEnded) killProcessTree();
+  const handleAbortClose = () => {
+    if (!res.writableEnded) {
+      killProcessTree();
+      imageCleanup();
+    }
     deleteRunIfSame(requestId, runEntry);
-  });
+  };
+
+  req.on("close", handleAbortClose);
+  res.on("close", handleAbortClose);
 
   sendSse(res, "start", { requestId, agentId });
 
@@ -1879,12 +1923,14 @@ async function handleChat(req, res, body) {
   });
 
   child.on("error", (error) => {
+    imageCleanup();
     deleteRunIfSame(requestId, runEntry);
     sendSse(res, "error", { message: `Failed to start ${agentId}: ${error.message}` });
     if (!res.writableEnded) res.end();
   });
 
   child.on("close", (code) => {
+    imageCleanup();
     deleteRunIfSame(requestId, runEntry);
     if ((spec.mode === "claude-stream-json" || spec.mode === "opencode-json") && !skippingOversizedLine && lineBuffer.trim()) {
       processJsonLine(lineBuffer);
@@ -1955,7 +2001,7 @@ function createHttpError(status, message) {
   return err;
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, { maxBytes = 2 * 1024 * 1024 } = {}) {
   const contentType = String(req.headers["content-type"] || "");
   if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
     return Promise.reject(createHttpError(415, "Content-Type must be application/json."));
@@ -1968,7 +2014,7 @@ function readJsonBody(req) {
     req.on("data", (chunk) => {
       if (settled) return;
       raw += chunk;
-      if (raw.length > 2 * 1024 * 1024) {
+      if (raw.length > maxBytes) {
         settled = true;
         reject(createHttpError(413, "Request body too large"));
         req.destroy();
@@ -2097,7 +2143,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/chat") {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, { maxBytes: 12 * 1024 * 1024 });
       await handleChat(req, res, body);
       return;
     }

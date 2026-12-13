@@ -212,6 +212,8 @@
               </div>
             </div>
 
+            <div class="screenshot-tray" id="screenshotTray" hidden></div>
+
             <textarea
               id="chatInput"
               class="chat-input"
@@ -219,6 +221,20 @@
               placeholder="Ask anything or tell Browse what to do..."
             ></textarea>
             <div class="composer-footer">
+              <div class="composer-tools">
+                <button
+                  type="button"
+                  class="composer-icon-btn"
+                  id="captureScreenshotBtn"
+                  data-tooltip="Capture region screenshot (Alt+Shift+S)&#10;Shift+Click for full visible tab"
+                  aria-label="Capture screenshot from active tab"
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 2v14a2 2 0 0 0 2 2h14" />
+                    <path d="M18 22V8a2 2 0 0 0-2-2H2" />
+                  </svg>
+                </button>
+              </div>
               <div class="composer-actions">
                 <label class="switch" title="Automatically attach the active tab on tab switch">
                   <input type="checkbox" id="autoSync" />
@@ -266,6 +282,11 @@
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <div class="custom-tooltip" id="customTooltip" role="tooltip" hidden></div>
+    <div class="image-lightbox" id="imageLightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview" hidden>
+      <button type="button" class="image-lightbox-close" id="imageLightboxClose" aria-label="Close preview">×</button>
+      <img class="image-lightbox-img" id="imageLightboxImg" alt="Screenshot preview" />
+      <div class="image-lightbox-meta" id="imageLightboxMeta"></div>
+    </div>
 
     <script type="module" src="sidepanel.js"></script>
   </body>

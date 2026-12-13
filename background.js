@@ -16,6 +16,7 @@
 
 import {
   ACTIVE_TAB_KEY,
+  AGENT_CATALOG,
   ALLOWED_FILL_INPUT_TYPES,
   DEFAULTS,
   SENSITIVE_AUTOCOMPLETE_SOURCE,
@@ -24,6 +25,14 @@ import {
   isLoopbackUrl,
   isT3Url,
 } from "./lib/config.js";
+import {
+  OVERLAY_AGENTS_KEY,
+  PENDING_SCREENSHOT_KEY,
+  computeCropRegion,
+  formatCaptureVisibleTabError,
+  sanitizeScreenshotAttachment,
+} from "./lib/screenshot.js";
+import { runScreenshotOverlay } from "./lib/screenshot-overlay.js";
 
 /** Schemes that are browser internals and never useful as context. */
 const INTERNAL_URL = /^(chrome|edge|about|brave|opera|vivaldi|devtools|chrome-extension|moz-extension|view-source):/i;
@@ -978,7 +987,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === "CAPTURE_TAB_SCREENSHOT") {
+    captureTabScreenshot({
+      mode: message.mode || "region",
+      tabId: message.tabId,
+      agents: message.agents,
+      activeAgentId: message.activeAgentId,
+      theme: message.theme,
+      deliverToSidePanel: Boolean(message.deliverToSidePanel),
+    })
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
   return false;
+});
+
+chrome.commands?.onCommand?.addListener((command, tab) => {
+  if (command !== "capture-screenshot") return;
+  if (typeof tab?.windowId === "number") {
+    // Call synchronously before any await to preserve the user gesture for sidePanel.open().
+    chrome.sidePanel?.open?.({ windowId: tab.windowId }).catch(() => {});
+  }
+  captureTabScreenshot({
+    mode: "region",
+    tabId: tab?.id,
+    deliverToSidePanel: true,
+  }).catch((error) => {
+    console.warn("[Browse Plus Agent] Screenshot shortcut failed:", error);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1634,6 +1672,247 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
   }
 
   return { ok: false, error: `Unknown browser tool: ${toolName}` };
+}
+
+// ---------------------------------------------------------------------------
+// Tab screenshot capture & worker-safe cropping
+// ---------------------------------------------------------------------------
+
+async function cropDataUrlInWorker(dataUrl, rect) {
+  const response = await fetch(dataUrl);
+  const blob = await response.blob();
+  const bitmap = await createImageBitmap(blob);
+
+  let region;
+  let canvas;
+  try {
+    region = computeCropRegion(rect, bitmap.width, bitmap.height);
+    if (!region) {
+      throw new Error("Invalid screenshot crop region.");
+    }
+    const { sx, sy, sw, sh, outWidth, outHeight } = region;
+    canvas = new OffscreenCanvas(outWidth, outHeight);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Could not initialize 2D canvas context.");
+    }
+    ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outWidth, outHeight);
+  } finally {
+    bitmap.close();
+  }
+
+  let mimeType = "image/png";
+  let outBlob = await canvas.convertToBlob({ type: mimeType });
+  if (outBlob.size > 2.5 * 1024 * 1024) {
+    mimeType = "image/jpeg";
+    outBlob = await canvas.convertToBlob({ type: mimeType, quality: 0.88 });
+  }
+
+  const bytes = new Uint8Array(await outBlob.arrayBuffer());
+  const chunkSize = 0x4000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  const base64 = btoa(binary);
+  return {
+    dataUrl: `data:${mimeType};base64,${base64}`,
+    mimeType,
+    width: region.outWidth,
+    height: region.outHeight,
+  };
+}
+
+function normalizeOverlayAgentList(list) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const normalized = list
+    .filter((a) => a && (typeof a.id === "string" || typeof a.label === "string" || typeof a.name === "string"))
+    .map((a) => ({
+      id: String(a.id ?? ""),
+      label: String(a.label || a.name || a.id || "Agent"),
+    }));
+  return normalized.length > 0 ? normalized : null;
+}
+
+async function resolveOverlayConfig({ agents, activeAgentId, theme } = {}) {
+  let cachedAgents = null;
+  let cachedActiveAgentId = "";
+  let cachedTheme = "";
+
+  const needsCachedAgents = !normalizeOverlayAgentList(agents);
+  const needsCachedActive = !(typeof activeAgentId === "string" && activeAgentId);
+  const needsCachedTheme = !(typeof theme === "string" && theme);
+
+  if (needsCachedAgents || needsCachedActive || needsCachedTheme) {
+    try {
+      const stored = await sessionStorageArea.get(OVERLAY_AGENTS_KEY);
+      const cached = stored?.[OVERLAY_AGENTS_KEY];
+      if (Array.isArray(cached)) {
+        cachedAgents = cached;
+      } else if (cached && typeof cached === "object") {
+        cachedAgents = cached.agents;
+        if (typeof cached.activeAgentId === "string") {
+          cachedActiveAgentId = cached.activeAgentId;
+        }
+        if (typeof cached.theme === "string") {
+          cachedTheme = cached.theme;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const resolvedAgents =
+    normalizeOverlayAgentList(agents) ||
+    normalizeOverlayAgentList(cachedAgents) ||
+    AGENT_CATALOG.filter((a) => a.supportsNativeChat).map((a) => ({
+      id: a.id,
+      label: a.name,
+    }));
+
+  const resolvedActiveAgentId =
+    (typeof activeAgentId === "string" && activeAgentId) ||
+    cachedActiveAgentId ||
+    settings.activeAgent ||
+    resolvedAgents[0]?.id ||
+    "";
+
+  const resolvedTheme =
+    (typeof theme === "string" && theme) ||
+    cachedTheme ||
+    settings.theme ||
+    "light";
+
+  return {
+    agents: resolvedAgents,
+    activeAgentId: resolvedActiveAgentId,
+    theme: resolvedTheme,
+  };
+}
+
+async function captureTabScreenshot({
+  mode = "region",
+  tabId,
+  agents,
+  activeAgentId,
+  theme,
+  deliverToSidePanel = false,
+} = {}) {
+  const tab = await resolveTargetTab(tabId);
+  if (!isInjectable(tab)) {
+    return { ok: false, error: "Active tab cannot be captured." };
+  }
+
+  if (mode === "region") {
+    const {
+      agents: overlayAgents,
+      activeAgentId: chosenAgentId,
+      theme: chosenTheme,
+    } = await resolveOverlayConfig({ agents, activeAgentId, theme });
+
+    let execResults;
+    try {
+      execResults = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: runScreenshotOverlay,
+        args: [{ agents: overlayAgents, activeAgentId: chosenAgentId, theme: chosenTheme }],
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        error: error?.message || "Could not open screenshot selector on this tab.",
+      };
+    }
+
+    const overlayRes = execResults?.[0]?.result;
+    if (!overlayRes || overlayRes.canceled) {
+      return { ok: false, canceled: true };
+    }
+
+    let rawDataUrl;
+    try {
+      rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+    } catch (error) {
+      return {
+        ok: false,
+        error: formatCaptureVisibleTabError(error),
+      };
+    }
+
+    const cropped = await cropDataUrlInWorker(
+      rawDataUrl,
+      overlayRes.mode === "full" ? null : overlayRes.rect,
+    );
+    const attachment = sanitizeScreenshotAttachment({
+      id: crypto.randomUUID(),
+      dataUrl: cropped.dataUrl,
+      width: cropped.width,
+      height: cropped.height,
+      sourceUrl: tab.url || "",
+      sourceTitle: tab.title || "",
+      capturedAt: Date.now(),
+      mode: overlayRes.mode || "region",
+    });
+    if (!attachment) {
+      return { ok: false, error: "Captured screenshot is invalid or exceeds size limits." };
+    }
+
+    const prompt = overlayRes.prompt || "";
+    const agentId = overlayRes.agentId || "";
+    const autoSend = Boolean(overlayRes.autoSend);
+
+    if (deliverToSidePanel) {
+      const payload = {
+        id: attachment.id,
+        attachment,
+        prompt,
+        agentId,
+        autoSend,
+        tab: {
+          tabId: tab.id,
+          title: tab.title || "",
+          url: tab.url || "",
+        },
+        stamp: Date.now(),
+      };
+      await sessionStorageArea.set({ [PENDING_SCREENSHOT_KEY]: payload }).catch(() => {});
+      chrome.runtime.sendMessage({ type: "SCREENSHOT_CAPTURED", payload }).catch(() => {});
+    }
+
+    return { ok: true, attachment, prompt, agentId, autoSend };
+  }
+
+  if (mode === "full") {
+    let rawDataUrl;
+    try {
+      rawDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+    } catch (error) {
+      return {
+        ok: false,
+        error: formatCaptureVisibleTabError(error),
+      };
+    }
+
+    const cropped = await cropDataUrlInWorker(rawDataUrl, null);
+    const attachment = sanitizeScreenshotAttachment({
+      id: crypto.randomUUID(),
+      dataUrl: cropped.dataUrl,
+      width: cropped.width,
+      height: cropped.height,
+      sourceUrl: tab.url || "",
+      sourceTitle: tab.title || "",
+      capturedAt: Date.now(),
+      mode: "full",
+    });
+    if (!attachment) {
+      return { ok: false, error: "Captured screenshot is invalid or exceeds size limits." };
+    }
+
+    return { ok: true, attachment };
+  }
+
+  return { ok: false, error: `Unsupported screenshot mode: ${mode}` };
 }
 
 // Restore settings and sync extension-scoped embed rules when the worker wakes up.
