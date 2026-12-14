@@ -56,7 +56,14 @@ const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || process.env.BPA_BRIDGE_PORT || 4773);
 const HOME = os.homedir();
 const ALLOWED_EXTENSION_ID = String(process.env.BPA_ALLOWED_EXTENSION_ID || "").trim();
-const REQUIRE_EXTENSION_ID = process.env.BPA_REQUIRE_EXTENSION_ID === "1";
+/**
+ * SECURITY (AC-2): pinning the extension ID is the default. Browser origins are only
+ * accepted when the operator explicitly opts out of pinning, either with
+ * `BPA_ALLOW_ANY_EXTENSION_ORIGIN=1` or the older `BPA_REQUIRE_EXTENSION_ID=0` spelling.
+ */
+const ALLOW_ANY_EXTENSION_ORIGIN =
+  /^(1|true|yes|on)$/i.test(String(process.env.BPA_ALLOW_ANY_EXTENSION_ORIGIN || "").trim()) ||
+  String(process.env.BPA_REQUIRE_EXTENSION_ID || "").trim() === "0";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -2111,7 +2118,8 @@ function isAllowedOrigin(origin) {
   if (ALLOWED_EXTENSION_ID) {
     return origin === `chrome-extension://${ALLOWED_EXTENSION_ID}`;
   }
-  if (REQUIRE_EXTENSION_ID) return false;
+  // No pinned ID: deny every browser origin unless the operator opted out.
+  if (!ALLOW_ANY_EXTENSION_ORIGIN) return false;
   return /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
 }
 
@@ -2349,9 +2357,13 @@ server.listen(PORT, HOST, () => {
   }
   if (ALLOWED_EXTENSION_ID) {
     console.log(`Allowed extension origin pinned to: chrome-extension://${ALLOWED_EXTENSION_ID}`);
+  } else if (ALLOW_ANY_EXTENSION_ORIGIN) {
+    console.warn(
+      `WARNING: BPA_ALLOWED_EXTENSION_ID is not set and origin pinning is disabled (BPA_ALLOW_ANY_EXTENSION_ORIGIN / BPA_REQUIRE_EXTENSION_ID=0); any local Chrome extension origin presenting the bearer token is accepted. Pin your extension ID with BPA_ALLOWED_EXTENSION_ID=<32-char-id>.`,
+    );
   } else {
     console.warn(
-      `WARNING: BPA_ALLOWED_EXTENSION_ID is not set; any local Chrome extension origin presenting the bearer token is accepted. Pin your extension ID with BPA_ALLOWED_EXTENSION_ID=<32-char-id> (or set BPA_REQUIRE_EXTENSION_ID=1 to enforce).`,
+      `WARNING: BPA_ALLOWED_EXTENSION_ID is not set, so every chrome-extension:// origin is rejected. Set BPA_ALLOWED_EXTENSION_ID=<32-char-id> (from chrome://extensions) to authorize your installed copy, or set BPA_ALLOW_ANY_EXTENSION_ORIGIN=1 (or BPA_REQUIRE_EXTENSION_ID=0) to accept any local extension origin.`,
     );
   }
   console.log(`Endpoints: GET /api/discover, POST /api/warmup, POST /api/chat, POST /api/browse/configure`);

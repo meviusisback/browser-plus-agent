@@ -29,6 +29,7 @@ const homeDir = path.join(tmpRoot, "home");
 // real `claude`/`browse` further down the inherited PATH and keep the test hermetic.
 const binDir = path.join(homeDir, ".local", "bin");
 const EXTENSION_ID = "a".repeat(32);
+const OTHER_EXTENSION_ID = "b".repeat(32);
 
 const BROWSER_MARKER = path.join(tmpRoot, "browse-cli-spawned.marker");
 
@@ -323,6 +324,13 @@ describe("bridge security is unchanged", () => {
   it("rejects a foreign Origin", async () => {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/discover`, {
       headers: { ...authHeaders(), origin: "https://evil.example" },
+    });
+    assert.equal(res.status, 403);
+  });
+
+  it("rejects a different extension origin when an extension ID is pinned", async () => {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/discover`, {
+      headers: { ...authHeaders(), origin: `chrome-extension://${OTHER_EXTENSION_ID}` },
     });
     assert.equal(res.status, 403);
   });

@@ -144,10 +144,16 @@ async function startBridge({ env = {}, tokenFile } = {}) {
   const file = tokenFile || path.join(tmpRoot, `bridge-${port}.token`);
   if (!tokenFile) writeFileSync(file, `${token}\n`, { mode: 0o600 });
 
+  // Never inherit BPA_* settings from the developer's shell: every policy under test
+  // must come from this test, not from the ambient environment.
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("BPA_")),
+  );
+
   const child = spawn(process.execPath, [path.join(REPO_ROOT, "bridge", "server.mjs")], {
     cwd: REPO_ROOT,
     env: {
-      ...process.env,
+      ...inherited,
       HOME: homeDir,
       PORT: String(port),
       PATH: childPath(),
@@ -359,4 +365,136 @@ describe("L1 prompts are delivered over stdin, not argv", () => {
       `agy is expected to still receive the prompt through -p: ${JSON.stringify(invocation.argv)}`,
     );
   });
+});
+
+// ---------------------------------------------------------------------------
+// AC-2: extension origins are denied unless an extension ID is pinned
+// ---------------------------------------------------------------------------
+
+describe("AC-2 extension origin pinning is the default", () => {
+  /** Call /api/discover with (or without) an Origin header. */
+  const discover = (bridge, origin) =>
+    fetch(`http://127.0.0.1:${bridge.port}/api/discover`, {
+      headers: authHeaders(bridge.token, origin),
+    });
+
+  describe("with no env vars set (default)", () => {
+    let bridge;
+
+    before(async () => {
+      bridge = await startBridge({
+        env: {
+          BPA_ALLOWED_EXTENSION_ID: "",
+          BPA_ALLOW_ANY_EXTENSION_ORIGIN: "",
+          BPA_REQUIRE_EXTENSION_ID: "",
+        },
+      });
+      assert.ok(bridge.up, `bridge did not start:\n${bridge.log()}`);
+    });
+
+    after(async () => {
+      await bridge.stop();
+    });
+
+    it("rejects any chrome-extension:// origin with 403", async () => {
+      for (const id of [EXTENSION_ID, OTHER_EXTENSION_ID]) {
+        const res = await discover(bridge, `chrome-extension://${id}`);
+        assert.equal(res.status, 403, `origin chrome-extension://${id} must be rejected by default`);
+        const body = await res.json();
+        assert.equal(body.ok, false);
+        assert.match(String(body.error), /forbidden origin/i);
+      }
+    });
+
+    it("still rejects non-extension origins", async () => {
+      const res = await discover(bridge, "https://evil.example");
+      assert.equal(res.status, 403);
+    });
+
+    it("keeps token-authenticated non-browser clients (no Origin header) working", async () => {
+      const res = await discover(bridge, undefined);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+    });
+
+    it("logs that origins are rejected until an extension ID is pinned", async () => {
+      const said = await waitFor(() => /BPA_ALLOWED_EXTENSION_ID is not set/i.test(bridge.log()), {
+        timeoutMs: 5000,
+      });
+      assert.ok(said, `startup warning missing:\n${bridge.log()}`);
+      assert.match(bridge.log(), /rejected/i);
+    });
+  });
+
+  describe("with a pinned extension ID", () => {
+    let bridge;
+
+    before(async () => {
+      bridge = await startBridge({ env: { BPA_ALLOWED_EXTENSION_ID: EXTENSION_ID } });
+      assert.ok(bridge.up, `bridge did not start:\n${bridge.log()}`);
+    });
+
+    after(async () => {
+      await bridge.stop();
+    });
+
+    it("accepts exactly the pinned extension origin", async () => {
+      const res = await discover(bridge, `chrome-extension://${EXTENSION_ID}`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+    });
+
+    it("rejects any other extension origin", async () => {
+      const res = await discover(bridge, `chrome-extension://${OTHER_EXTENSION_ID}`);
+      assert.equal(res.status, 403);
+    });
+
+    it("advertises the pinned origin in the startup log", async () => {
+      const said = await waitFor(() => bridge.log().includes(`chrome-extension://${EXTENSION_ID}`), {
+        timeoutMs: 5000,
+      });
+      assert.ok(said, `startup log does not mention the pinned origin:\n${bridge.log()}`);
+    });
+  });
+
+  for (const [label, optOutEnv, warning] of [
+    ["BPA_REQUIRE_EXTENSION_ID=0", { BPA_REQUIRE_EXTENSION_ID: "0" }, /pinning is disabled/i],
+    ["BPA_ALLOW_ANY_EXTENSION_ORIGIN=1", { BPA_ALLOW_ANY_EXTENSION_ORIGIN: "1" }, /pinning is disabled/i],
+  ]) {
+    describe(`with the documented opt-out ${label}`, () => {
+      let bridge;
+
+      before(async () => {
+        bridge = await startBridge({
+          env: { BPA_ALLOWED_EXTENSION_ID: "", BPA_ALLOW_ANY_EXTENSION_ORIGIN: "", ...optOutEnv },
+        });
+        assert.ok(bridge.up, `bridge did not start:\n${bridge.log()}`);
+      });
+
+      after(async () => {
+        await bridge.stop();
+      });
+
+      it("accepts any well-formed extension origin", async () => {
+        for (const id of [EXTENSION_ID, OTHER_EXTENSION_ID]) {
+          const res = await discover(bridge, `chrome-extension://${id}`);
+          assert.equal(res.status, 200, `origin chrome-extension://${id} should be accepted when opted out`);
+        }
+      });
+
+      it("still rejects web origins and malformed extension origins", async () => {
+        for (const origin of ["https://evil.example", "chrome-extension://short", "chrome-extension://zzzz"]) {
+          const res = await discover(bridge, origin);
+          assert.equal(res.status, 403, `${origin} must stay rejected`);
+        }
+      });
+
+      it("warns at startup that any local extension origin is accepted", async () => {
+        const said = await waitFor(() => warning.test(bridge.log()), { timeoutMs: 5000 });
+        assert.ok(said, `startup warning missing:\n${bridge.log()}`);
+      });
+    });
+  }
 });
