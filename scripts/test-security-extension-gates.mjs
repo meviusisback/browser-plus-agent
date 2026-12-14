@@ -577,3 +577,128 @@ describe("L6 side panel ignores forged runtime messages", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// I4 - background sender validation regression coverage
+// ---------------------------------------------------------------------------
+
+describe("I4 background privileged extension-page sender gate", () => {
+  const load = (settings = {}) =>
+    loadFunctions(BACKGROUND, ["extensionOrigin", "isTrustedExtensionPage"], {
+      chrome: makeOptionsChrome(),
+      SELF_EXT_PREFIX: EXT_PREFIX,
+      settings: { ...DEFAULTS, ...settings },
+    });
+
+  it("accepts an extension page of this extension", () => {
+    const { isTrustedExtensionPage } = load();
+    assert.equal(
+      isTrustedExtensionPage({
+        id: EXT_ID,
+        url: `${EXT_PREFIX}options.html`,
+        origin: `chrome-extension://${EXT_ID}`,
+      }),
+      true,
+    );
+  });
+
+  it("accepts an extension page sender without an explicit origin", () => {
+    const { isTrustedExtensionPage } = load();
+    assert.equal(isTrustedExtensionPage({ id: EXT_ID, url: `${EXT_PREFIX}sidepanel.html` }), true);
+  });
+
+  it("rejects a foreign extension id", () => {
+    const { isTrustedExtensionPage } = load();
+    assert.equal(
+      isTrustedExtensionPage({
+        id: "someotherextensionidhere",
+        url: `chrome-extension://someotherextensionidhere/options.html`,
+      }),
+      false,
+    );
+  });
+
+  it("rejects content-script and web-page senders", () => {
+    const { isTrustedExtensionPage } = load();
+    assert.equal(
+      isTrustedExtensionPage({
+        id: EXT_ID,
+        url: "https://evil.example/",
+        origin: "https://evil.example",
+        tab: { id: 3, url: "https://evil.example/" },
+      }),
+      false,
+    );
+    assert.equal(isTrustedExtensionPage({ id: EXT_ID, tab: { id: 3 } }), false);
+  });
+
+  it("rejects senders with a missing or malformed url", () => {
+    const { isTrustedExtensionPage } = load();
+    assert.equal(isTrustedExtensionPage(undefined), false);
+    assert.equal(isTrustedExtensionPage(null), false);
+    assert.equal(isTrustedExtensionPage({ id: EXT_ID }), false);
+    assert.equal(isTrustedExtensionPage({ id: EXT_ID, url: 42 }), false);
+    assert.equal(isTrustedExtensionPage({ id: EXT_ID, url: "not a url" }), false);
+    assert.equal(isTrustedExtensionPage({ id: EXT_ID, url: `${EXT_PREFIX}x`, origin: "https://evil.example" }), false);
+  });
+});
+
+describe("I4 background embed-content sender gate", () => {
+  const load = (settings = { mode: "embed", t3Url: T3_ORIGIN }) =>
+    loadFunctions(BACKGROUND, ["configuredT3Origin", "isTrustedEmbedContentSender"], {
+      chrome: makeOptionsChrome(),
+      SELF_EXT_PREFIX: EXT_PREFIX,
+      settings: { ...DEFAULTS, ...settings },
+      DEFAULTS,
+    });
+
+  it("accepts the exact configured T3 origin", () => {
+    const { isTrustedEmbedContentSender } = load();
+    assert.equal(
+      isTrustedEmbedContentSender({ id: EXT_ID, url: `${T3_ORIGIN}/chat/1`, origin: T3_ORIGIN, tab: { id: 3 } }),
+      true,
+    );
+  });
+
+  it("rejects a wrong extension id", () => {
+    const { isTrustedEmbedContentSender } = load();
+    assert.equal(
+      isTrustedEmbedContentSender({ id: "someotherextensionidhere", url: `${T3_ORIGIN}/`, origin: T3_ORIGIN }),
+      false,
+    );
+  });
+
+  it("rejects a subdomain spoof of the configured origin", () => {
+    const { isTrustedEmbedContentSender } = load();
+    assert.equal(
+      isTrustedEmbedContentSender({ id: EXT_ID, url: "http://t3.127.0.0.1:3773.evil.example/", origin: "http://t3.127.0.0.1:3773.evil.example" }),
+      false,
+    );
+    assert.equal(
+      isTrustedEmbedContentSender({ id: EXT_ID, url: "http://127.0.0.1:3773.evil.example/", origin: "http://127.0.0.1:3773.evil.example" }),
+      false,
+    );
+  });
+
+  it("rejects a port mismatch", () => {
+    const { isTrustedEmbedContentSender } = load();
+    assert.equal(
+      isTrustedEmbedContentSender({ id: EXT_ID, url: "http://127.0.0.1:4999/", origin: "http://127.0.0.1:4999" }),
+      false,
+    );
+  });
+
+  it("rejects an origin-less sender whose url is a different origin", () => {
+    const { isTrustedEmbedContentSender } = load();
+    assert.equal(isTrustedEmbedContentSender({ id: EXT_ID, url: "https://evil.example/x" }), false);
+    assert.equal(isTrustedEmbedContentSender({ id: EXT_ID }), false);
+  });
+
+  it("rejects every embed sender while embed mode is off", () => {
+    const { isTrustedEmbedContentSender } = load({ mode: "native", t3Url: T3_ORIGIN });
+    assert.equal(
+      isTrustedEmbedContentSender({ id: EXT_ID, url: `${T3_ORIGIN}/`, origin: T3_ORIGIN, tab: { id: 3 } }),
+      false,
+    );
+  });
+});
+

@@ -591,22 +591,31 @@ function configuredT3Origin() {
   }
 }
 
+function extensionOrigin() {
+  // `new URL()` cannot derive an origin for the chrome-extension: scheme (it is
+  // a non-special scheme per the URL spec), so derive it from runtime.getURL("").
+  return String(SELF_EXT_PREFIX || "").replace(/\/+$/, "");
+}
+
 function isTrustedExtensionPage(sender) {
   if (!sender || sender.id !== chrome.runtime.id) return false;
   if (typeof sender.url !== "string" || !sender.url.startsWith(SELF_EXT_PREFIX)) return false;
   if (sender.tab && !(typeof sender.tab.url === "string" && sender.tab.url.startsWith(SELF_EXT_PREFIX))) {
     return false;
   }
-  const extOrigin = new URL(SELF_EXT_PREFIX).origin;
-  const senderOrigin =
-    sender.origin ||
-    (() => {
+  const extOrigin = extensionOrigin();
+  let senderOrigin = sender.origin;
+  if (!senderOrigin) {
+    if (sender.url.startsWith(SELF_EXT_PREFIX)) {
+      senderOrigin = extOrigin;
+    } else {
       try {
-        return new URL(sender.url).origin;
+        senderOrigin = new URL(sender.url).origin;
       } catch {
-        return "";
+        senderOrigin = "";
       }
-    })();
+    }
+  }
   return senderOrigin === extOrigin;
 }
 
