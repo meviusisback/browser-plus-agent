@@ -631,9 +631,14 @@ function fakeProc() {
   };
 }
 
-test("manager reuses a healthy external OpenCode server without spawning", async () => {
+test("manager reuses a healthy authenticated external OpenCode server without spawning", async () => {
+  const expectedAuth = `Basic ${Buffer.from("opencode:external-secret", "utf8").toString("base64")}`;
+  const seenAuth = [];
   const mock = await startServer(async (req, res) => {
+    const authorization = req.headers.authorization || "";
+    seenAuth.push(authorization);
     if (req.method === "GET" && req.url === "/global/health") return sendJson(res, 200, { healthy: true });
+    if (authorization !== expectedAuth) return sendJson(res, 401, { error: "unauthorized" });
     if (req.method === "GET" && req.url === "/session") return sendJson(res, 200, []);
     return sendJson(res, 404, {});
   });
@@ -641,7 +646,8 @@ test("manager reuses a healthy external OpenCode server without spawning", async
   let spawnCalls = 0;
   const manager = createOpenCodeManager({
     externalUrl: mock.url,
-    password: "managed-password",
+    password: "external-secret",
+    allowUnauthenticatedAdopt: false,
     findBinary: () => {
       throw new Error("must not look for a binary when an external server is healthy");
     },
@@ -652,12 +658,17 @@ test("manager reuses a healthy external OpenCode server without spawning", async
   });
 
   const state = await manager.ensureReady({ waitMs: 200 });
-  assert.deepEqual(state, { ready: true, url: mock.url, password: "", managed: false });
+  assert.deepEqual(state, { ready: true, url: mock.url, password: "external-secret", managed: false });
   assert.deepEqual(manager.getState(), { ready: true, url: mock.url, managed: false, booting: false });
   assert.equal(spawnCalls, 0);
+  assert.equal(
+    seenAuth.includes(expectedAuth),
+    true,
+    "adoption must be verified with the configured Basic auth header",
+  );
 
   const quick = await manager.getReadyOrAwait({ maxWaitMs: 200 });
-  assert.deepEqual(quick, { ready: true, url: mock.url, password: "", managed: false });
+  assert.deepEqual(quick, { ready: true, url: mock.url, password: "external-secret", managed: false });
 
   manager.stop();
   assert.deepEqual(manager.getState(), { ready: false, url: "", managed: false, booting: false });

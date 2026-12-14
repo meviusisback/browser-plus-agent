@@ -3,8 +3,9 @@
  *
  * Provides:
  *  - a managed `opencode serve` lifecycle that reuses an already-running
- *    external server when one is available, single-flight boots, and never
- *    kills an external server;
+ *    external server only when it can be authenticated (or the operator
+ *    explicitly opts in to an unauthenticated one), single-flight boots, and
+ *    never kills an external server;
  *  - Basic-auth header construction matching OPENCODE_SERVER_PASSWORD;
  *  - `provider/model[#variant]` parsing that respects local providers;
  *  - true SSE streaming from `/event` + `/prompt_async`, with automatic
@@ -28,6 +29,9 @@ const MAX_BUDGET_MS = 10 * 60 * 1000;
 const ABORT_POST_TIMEOUT_MS = 1500;
 const MAX_TOOL_LABEL_LENGTH = 80;
 const MAX_ERROR_BODY_LENGTH = 400;
+/** Opt-in escape hatch for adopting an unauthenticated loopback OpenCode server. */
+const INSECURE_ADOPT_ENV = "BPA_ADOPT_UNAUTHENTICATED_OPENCODE";
+const INSECURE_ADOPT_REFUSED = "OPENCODE_INSECURE_EXTERNAL_REFUSED";
 
 /** Providers that do not support reasoning variants at all. */
 const LOCAL_PROVIDERS = new Set(["ollama", "llamacpp", "llama-cpp", "lmstudio"]);
@@ -40,6 +44,18 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function toCallback(fn) {
   return typeof fn === "function" ? fn : noop;
+}
+
+function isTruthyFlag(value) {
+  return /^(1|true|yes|on)$/i.test(String(value ?? "").trim());
+}
+
+function defaultWarn(message) {
+  try {
+    process.stderr.write(`[opencode-client] ${message}\n`);
+  } catch {
+    /* stderr unavailable: never fail a boot over a warning */
+  }
 }
 
 function is2xx(status) {
@@ -787,10 +803,13 @@ export async function streamOpenCodeServerChat(options = {}) {
 // Server lifecycle
 // ---------------------------------------------------------------------------
 
-function defaultProbeHttp(target, timeoutMs = PROBE_TIMEOUT_MS) {
+function defaultProbeHttp(target, timeoutMs = PROBE_TIMEOUT_MS, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
-  return fetch(target, { signal: controller.signal, cache: "no-store", redirect: "manual" })
+  const headers = options && typeof options === "object" ? options.headers : null;
+  const init = { signal: controller.signal, cache: "no-store", redirect: "manual" };
+  if (headers && typeof headers === "object" && Object.keys(headers).length > 0) init.headers = headers;
+  return fetch(target, init)
     .then(async (res) => ({
       reachable: res.status >= 200 && res.status < 500,
       status: res.status,
@@ -847,9 +866,13 @@ function killProc(proc) {
 /**
  * Create a manager for a background `opencode serve` instance.
  *
- * The manager reuses an external OpenCode server (default `:4096`) when it is
- * healthy and unauthenticated, single-flights boots, and only ever stops a
- * subprocess it spawned itself.
+ * An already-running external OpenCode server (default `:4096`) is adopted
+ * only when the manager can prove it authenticates with the configured
+ * password, or when the operator explicitly opts in to an unauthenticated
+ * loopback server (`BPA_ADOPT_UNAUTHENTICATED_OPENCODE=1` / option
+ * `allowUnauthenticatedAdopt: true`). Otherwise a managed server with an
+ * ephemeral password is spawned on a free loopback port. Boots are
+ * single-flighted and only a subprocess the manager spawned itself is stopped.
  */
 export function createOpenCodeManager(options = {}) {
   const {
@@ -859,17 +882,27 @@ export function createOpenCodeManager(options = {}) {
     buildServerEnv = defaultBuildServerEnv,
     spawnProcess = nodeSpawn,
     homeDir = process.cwd(),
-    password = "",
+    password = process.env.OPENCODE_SERVER_PASSWORD || "",
     externalUrl = DEFAULT_EXTERNAL_URL,
+    autoSpawn = true,
+    allowUnauthenticatedAdopt,
+    warn = defaultWarn,
   } = options || {};
 
   const serverPassword = String(password ?? "");
   const externalBase = String(externalUrl || DEFAULT_EXTERNAL_URL).trim().replace(/\/+$/, "");
+  const canSpawn = autoSpawn !== false;
+  const allowInsecureAdopt =
+    typeof allowUnauthenticatedAdopt === "boolean"
+      ? allowUnauthenticatedAdopt
+      : isTruthyFlag(process.env[INSECURE_ADOPT_ENV]);
+  const warnFn = typeof warn === "function" ? warn : defaultWarn;
 
   let managedProc = null;
   let managedUrl = "";
   let managedReady = false;
   let externalAdopted = false;
+  let externalPassword = "";
   let bootPromise = null;
   let generation = 0;
 
@@ -880,14 +913,27 @@ export function createOpenCodeManager(options = {}) {
       return { ready: true, url: managedUrl, password: serverPassword, managed: true };
     }
     if (externalAdopted) {
-      return { ready: true, url: externalBase, password: "", managed: false };
+      return { ready: true, url: externalBase, password: externalPassword, managed: false };
     }
     return { ready: false, url: "", password: "", managed: false };
   };
 
-  const adoptExternal = () => {
+  const adoptExternal = (passwordUsed = "") => {
     externalAdopted = true;
+    externalPassword = String(passwordUsed ?? "");
   };
+
+  /** Clear refusal: never silently fall back to an unauthenticated listener. */
+  const refusedSnapshot = (reason) => ({
+    ready: false,
+    url: "",
+    password: "",
+    managed: false,
+    error: {
+      code: INSECURE_ADOPT_REFUSED,
+      message: reason,
+    },
+  });
 
   const clearManaged = (proc) => {
     if (proc && managedProc !== proc) return;
@@ -914,17 +960,87 @@ export function createOpenCodeManager(options = {}) {
     return env;
   };
 
+  const probeStatus = async (path, timeoutMs, headers) => {
+    const probe = await probeHttp(
+      `${externalBase}${path}`,
+      timeoutMs,
+      headers && Object.keys(headers).length > 0 ? { headers } : undefined,
+    );
+    return statusOf(probe);
+  };
+
+  /** First definitive answer from a read-only endpoint: open, locked, or unknown. */
+  const probeAccess = async (timeoutMs, headers) => {
+    for (const route of ["/session", "/agent"]) {
+      const status = await probeStatus(route, timeoutMs, headers);
+      if (is2xx(status)) return "open";
+      if (status === 401 || status === 403) return "locked";
+    }
+    return "unknown";
+  };
+
+  /**
+   * Classify an already-running external server without adopting it.
+   *
+   * Returns `{ status: "adopt", password }`, `{ status: "refused", reason }`
+   * (a healthy listener we will not trust), or `{ status: "absent" }`.
+   */
   const probeExternalAccess = async (timeoutMs) => {
-    const health = await probeHttp(`${externalBase}${HEALTH_PATH}`, timeoutMs);
-    if (!is2xx(statusOf(health))) return false;
+    const authHeaders = serverPassword ? buildOpenCodeAuthHeaders(serverPassword) : null;
 
-    const session = await probeHttp(`${externalBase}/session`, timeoutMs);
-    const sessionStatus = statusOf(session);
-    if (is2xx(sessionStatus)) return true;
-    if (sessionStatus === 401 || sessionStatus === 403) return false;
+    let healthOk = is2xx(await probeStatus(HEALTH_PATH, timeoutMs));
+    if (!healthOk && authHeaders) {
+      healthOk = is2xx(await probeStatus(HEALTH_PATH, timeoutMs, authHeaders));
+    }
+    if (!healthOk) return { status: "absent" };
 
-    const agent = await probeHttp(`${externalBase}/agent`, timeoutMs);
-    return is2xx(statusOf(agent));
+    const anonymous = await probeAccess(timeoutMs);
+
+    if (anonymous === "open") {
+      // The listener answers without credentials: any local user could be
+      // behind it, so adoption needs an explicit, audited opt-in.
+      if (!allowInsecureAdopt) {
+        const reason =
+          `Refusing to adopt the unauthenticated OpenCode server at ${externalBase}. ` +
+          `Start it with OPENCODE_SERVER_PASSWORD, or set ${INSECURE_ADOPT_ENV}=1 ` +
+          "(allowUnauthenticatedAdopt: true) only if you trust every local user.";
+        warnFn(reason);
+        return { status: "refused", reason };
+      }
+      warnFn(
+        `Adopting the unauthenticated OpenCode server at ${externalBase} because ` +
+          `${INSECURE_ADOPT_ENV} is set: any local process can send prompts to it and read screenshots.`,
+      );
+      return { status: "adopt", password: "" };
+    }
+
+    if (anonymous === "locked") {
+      if (!authHeaders) {
+        return {
+          status: "refused",
+          reason: `The OpenCode server at ${externalBase} requires authentication but no password is configured.`,
+        };
+      }
+      // Only adopt when our configured password is actually accepted.
+      const authenticated = await probeAccess(timeoutMs, authHeaders);
+      if (authenticated === "open") return { status: "adopt", password: serverPassword };
+      return {
+        status: "refused",
+        reason: `The OpenCode server at ${externalBase} rejected the configured OpenCode password.`,
+      };
+    }
+
+    return {
+      status: "refused",
+      reason: `Refusing to adopt the OpenCode server at ${externalBase}: its authentication could not be verified.`,
+    };
+  };
+
+  /** Probe, and adopt on success. Never adopts an unverified server. */
+  const probeAndAdopt = async (timeoutMs) => {
+    const result = await probeExternalAccess(timeoutMs);
+    if (result.status === "adopt") adoptExternal(result.password);
+    return result;
   };
 
   const waitForBoot = async (budget) => {
@@ -975,6 +1091,7 @@ export function createOpenCodeManager(options = {}) {
         managedUrl = targetUrl;
         managedReady = false;
         externalAdopted = false;
+        externalPassword = "";
 
         if (proc && typeof proc.on === "function") {
           proc.on("exit", () => clearManaged(proc));
@@ -1023,10 +1140,9 @@ export function createOpenCodeManager(options = {}) {
       if (hasManagedServer()) return snapshot();
     }
 
-    if (await probeExternalAccess(PROBE_TIMEOUT_MS)) {
-      adoptExternal();
-      return snapshot();
-    }
+    const external = await probeAndAdopt(PROBE_TIMEOUT_MS);
+    if (external.status === "adopt") return snapshot();
+    if (external.status === "refused" && !canSpawn) return refusedSnapshot(external.reason);
 
     await startBoot(budget);
     if (hasManagedServer()) return snapshot();
@@ -1044,10 +1160,9 @@ export function createOpenCodeManager(options = {}) {
       if (hasManagedServer()) return snapshot();
     }
 
-    if (await probeExternalAccess(QUICK_PROBE_TIMEOUT_MS)) {
-      adoptExternal();
-      return snapshot();
-    }
+    const external = await probeAndAdopt(QUICK_PROBE_TIMEOUT_MS);
+    if (external.status === "adopt") return snapshot();
+    if (external.status === "refused" && !canSpawn) return refusedSnapshot(external.reason);
 
     return ensureReady({ waitMs: budget });
   };
@@ -1059,6 +1174,7 @@ export function createOpenCodeManager(options = {}) {
     managedReady = false;
     managedUrl = "";
     externalAdopted = false;
+    externalPassword = "";
     bootPromise = null;
     killProc(proc);
   };
