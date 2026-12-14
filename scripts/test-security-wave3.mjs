@@ -508,3 +508,114 @@ describe("SC-1/L2 screenshot capture requests only the active tab origin", () =>
     assert.match(SIDEPANEL, /never needs `<all_urls>` and never asks for it/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// I2 - embed DNR CSP rule: documented, minimal, session-scoped
+// ---------------------------------------------------------------------------
+
+const EMBED_DNR_RULE_ID = readConstant(BACKGROUND, "EMBED_DNR_RULE_ID");
+const T3_ORIGIN = "http://127.0.0.1:3773";
+
+function makeDnrStub({ withSessionRules = true } = {}) {
+  const calls = { session: [], dynamic: [] };
+  const dnr = {
+    updateDynamicRules: async (options) => {
+      calls.dynamic.push(options);
+    },
+  };
+  if (withSessionRules) {
+    dnr.updateSessionRules = async (options) => {
+      calls.session.push(options);
+    };
+  }
+  return { dnr, calls };
+}
+
+describe("I2 embed DNR rule stays minimal and session-scoped", () => {
+  function load({ settings, dnr }) {
+    return loadFunctions(BACKGROUND, ["syncEmbedDnrRules"], {
+      chrome: { declarativeNetRequest: dnr, runtime: { id: EXT_ID } },
+      settings,
+      DEFAULTS: { t3Url: "https://app.t3.codes/" },
+      EMBED_DNR_RULE_ID,
+      console: { warn() {} },
+    });
+  }
+
+  it("installs exactly one rule: sub_frame, extension initiator, exact T3 origin", async () => {
+    const { dnr, calls } = makeDnrStub();
+    const { syncEmbedDnrRules } = load({ settings: { mode: "embed", t3Url: T3_ORIGIN }, dnr });
+
+    await syncEmbedDnrRules();
+
+    // Legacy persistent rule is cleaned up, then the rule goes in as a session rule.
+    assert.equal(calls.dynamic.length, 1);
+    assert.deepEqual(calls.dynamic[0].removeRuleIds, [EMBED_DNR_RULE_ID]);
+    assert.equal(calls.session.length, 1);
+
+    const { removeRuleIds, addRules } = calls.session[0];
+    assert.deepEqual(removeRuleIds, [EMBED_DNR_RULE_ID]);
+    assert.equal(addRules.length, 1);
+
+    const rule = addRules[0];
+    assert.equal(rule.id, EMBED_DNR_RULE_ID);
+    assert.deepEqual(rule.condition.resourceTypes, ["sub_frame"], "only the embedded frame document");
+    assert.deepEqual(rule.condition.initiatorDomains, [EXT_ID], "only this extension's own pages");
+    assert.equal(rule.condition.urlFilter, `|${T3_ORIGIN}/`, "exact origin, no wildcard");
+    assert.equal(rule.action.type, "modifyHeaders");
+    assert.equal(rule.priority, 1);
+  });
+
+  it("only removes headers (never overwrites T3's own CSP directives)", async () => {
+    const { dnr, calls } = makeDnrStub();
+    const { syncEmbedDnrRules } = load({ settings: { mode: "embed", t3Url: T3_ORIGIN }, dnr });
+
+    await syncEmbedDnrRules();
+
+    const headers = calls.session[0].addRules[0].action.responseHeaders;
+    assert.deepEqual(
+      headers.map((entry) => entry.operation),
+      ["remove", "remove"],
+    );
+    assert.deepEqual(new Set(headers.map((entry) => entry.header)), new Set(["x-frame-options", "content-security-policy"]));
+    assert.ok(!/operation:\s*"set"/.test(BACKGROUND), "a `set` operation would clobber unknown CSP directives");
+  });
+
+  it("removes the rule when embed mode is disabled", async () => {
+    const { dnr, calls } = makeDnrStub();
+    const { syncEmbedDnrRules } = load({ settings: { mode: "native", t3Url: T3_ORIGIN }, dnr });
+
+    await syncEmbedDnrRules();
+
+    assert.deepEqual(calls.session[0].removeRuleIds, [EMBED_DNR_RULE_ID]);
+    assert.deepEqual(calls.session[0].addRules, []);
+  });
+
+  it("installs no rule for a non-http(s) or unparsable t3Url", async () => {
+    for (const t3Url of ["chrome://settings", "javascript:alert(1)", "://bad url"]) {
+      const { dnr, calls } = makeDnrStub();
+      const { syncEmbedDnrRules } = load({ settings: { mode: "embed", t3Url }, dnr });
+      await syncEmbedDnrRules();
+      assert.deepEqual(calls.session[0].addRules, [], `no rule for ${t3Url}`);
+      assert.deepEqual(calls.session[0].removeRuleIds, [EMBED_DNR_RULE_ID]);
+    }
+  });
+
+  it("falls back to dynamic rules only when session rules are unavailable", async () => {
+    const { dnr, calls } = makeDnrStub({ withSessionRules: false });
+    const { syncEmbedDnrRules } = load({ settings: { mode: "embed", t3Url: T3_ORIGIN }, dnr });
+
+    await syncEmbedDnrRules();
+
+    assert.equal(calls.session.length, 0);
+    assert.equal(calls.dynamic.length, 2);
+    assert.deepEqual(calls.dynamic[1].removeRuleIds, [EMBED_DNR_RULE_ID]);
+    assert.equal(calls.dynamic[1].addRules.length, 1);
+  });
+
+  it("documents the Chrome MV3 modifyHeaders limitation next to the rule", () => {
+    assert.match(BACKGROUND, /declarativeNetRequest\.modifyHeaders` can only `set`/);
+    assert.match(BACKGROUND, /session-only/);
+    assert.match(BACKGROUND, /initiatorDomains: \[chrome\.runtime\.id\]/);
+  });
+});

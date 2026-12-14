@@ -175,16 +175,25 @@ function isEmbedSessionActive() {
 }
 
 /**
- * Install a session-scoped framing rule ONLY while Embedded Web UI mode is active,
- * strictly scoped to:
- *  - requests initiated by this extension's own pages (`initiatorDomains: [id]`)
- *  - the exact configured `t3Url` origin (`|<origin>/`)
- *  - `sub_frame` resource type
+ * Install a session-scoped framing rule ONLY while Embedded Web UI mode is active.
  *
- * Uses `updateSessionRules` so the rule never persists across browser restarts.
- * NOTE: Chrome DNR cannot surgically strip only `frame-ancestors` from a CSP
- * header, so this removes the entire `content-security-policy` response header
- * for the embedded sub_frame (strictly scoped to this extension's initiator).
+ * Tight-scoping invariants (do not loosen any of them):
+ *  - `initiatorDomains: [chrome.runtime.id]` — only requests started by this
+ *    extension's own pages (the side-panel iframe), never by a web page.
+ *  - `urlFilter: "|<t3Url origin>/"` — only the exact configured T3 origin, not
+ *    a domain wildcard and not every loopback port.
+ *  - `resourceTypes: ["sub_frame"]` — only the embedded frame document; top-level
+ *    navigations, scripts, XHR, etc. keep their CSP/XFO headers untouched.
+ *  - installed with `updateSessionRules` and removed on every re-sync, so the rule
+ *    exists only while embed mode is active and never survives a browser restart.
+ *
+ * I2 note: Chrome MV3 `declarativeNetRequest.modifyHeaders` can only `set`,
+ * `remove`, or `append` a whole header — there is no directive-level rewrite.
+ * `frame-ancestors` therefore cannot be stripped surgically, and `set` would
+ * overwrite T3's own CSP directives/nonces, so this rule removes the entire
+ * `content-security-policy` response header for that one sub_frame request only.
+ * The remaining invariants above (extension initiator, exact origin, sub_frame,
+ * session-only) are what keep that removal harmless.
  */
 async function syncEmbedDnrRules() {
   const dnr = chrome.declarativeNetRequest;
@@ -208,11 +217,13 @@ async function syncEmbedDnrRules() {
             type: "modifyHeaders",
             responseHeaders: [
               { header: "x-frame-options", operation: "remove" },
-              // Removes the full CSP header (DNR cannot strip only frame-ancestors).
+              // Removes the full CSP header: DNR has no per-directive rewrite, and
+              // `set` would clobber T3's other directives (see the I2 note above).
               { header: "content-security-policy", operation: "remove" },
             ],
           },
           condition: {
+            // Exact origin (no wildcard) + extension-only initiator + sub_frame only.
             urlFilter: `|${parsed.origin}/`,
             initiatorDomains: [chrome.runtime.id],
             resourceTypes: ["sub_frame"],
