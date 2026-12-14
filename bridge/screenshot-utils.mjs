@@ -7,12 +7,15 @@
 
 import crypto from "node:crypto";
 import {
+  constants as FS_CONSTANTS,
   chmodSync,
   closeSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
-  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -22,6 +25,33 @@ import path from "node:path";
 export const MAX_BRIDGE_IMAGES = 4;
 export const MAX_BRIDGE_IMAGE_BYTES = 4 * 1024 * 1024;
 export const SCREENSHOT_TMP_DIR = path.join(os.tmpdir(), "browse-plus-agent-screenshots");
+
+/** Mode a screenshot temp directory must have (owner rwx only). */
+export const PRIVATE_DIR_MODE = 0o700;
+/** Mode every materialized screenshot file must have (owner rw only). */
+export const PRIVATE_FILE_MODE = 0o600;
+/** `O_NOFOLLOW` is absent on platforms that cannot create symlinks. */
+export const PRIVATE_FILE_OPEN_FLAGS =
+  FS_CONSTANTS.O_CREAT |
+  FS_CONSTANTS.O_EXCL |
+  FS_CONSTANTS.O_WRONLY |
+  (FS_CONSTANTS.O_NOFOLLOW || 0);
+/** Error code thrown when the screenshot temp directory is not trustworthy. */
+export const UNSAFE_SCREENSHOT_DIR_CODE = "ERR_UNSAFE_SCREENSHOT_DIR";
+
+const DIR_PERM_MASK = 0o777;
+
+/**
+ * Raised when the screenshot temp directory exists but is not a private,
+ * owner-controlled directory (symlink, wrong owner, wrong mode, not a dir).
+ */
+export class ScreenshotTmpDirError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ScreenshotTmpDirError";
+    this.code = UNSAFE_SCREENSHOT_DIR_CODE;
+  }
+}
 
 const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/;
 const MIME_TO_EXT = {
@@ -109,64 +139,245 @@ export function validateBridgeImages(rawImages) {
   });
 }
 
-function sweepStaleScreenshots(tmpDir) {
+/**
+ * Resolve the `getuid` implementation to use.
+ *
+ * Injectable so tests can deterministically simulate a directory owned by
+ * another local user. Returns `null` on platforms without POSIX uids (Windows),
+ * where owner/mode checks are meaningless and are skipped.
+ */
+function resolveGetuid(getuid) {
+  if (typeof getuid === "function") return getuid;
+  if (typeof process.getuid === "function") return () => process.getuid();
+  return null;
+}
+
+function lstatOrNull(target) {
   try {
-    const cutoff = Date.now() - STALE_SCREENSHOT_AGE_MS;
-    for (const entry of readdirSync(tmpDir)) {
-      if (!entry.startsWith("bpa-shot-")) continue;
-      const target = path.join(tmpDir, entry);
-      try {
-        const st = statSync(target);
-        if (st.isFile() && st.mtimeMs < cutoff) {
-          unlinkSync(target);
-        }
-      } catch {
-        /* best-effort cleanup */
-      }
-    }
-  } catch {
-    /* ignore */
+    return lstatSync(target);
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
   }
 }
 
-function writePrivateFileSync(filePath, buf) {
-  const fd = openSync(filePath, "wx", 0o600);
+/**
+ * Reject anything that is not a private directory owned by the current user.
+ *
+ * Never mutates the path: a pre-existing directory with a foreign owner or a
+ * loose mode is refused outright instead of being `chmod`-ed (which would
+ * silently re-permission an attacker- or victim-owned directory, and could be
+ * redirected through a symlink).
+ */
+function assertPrivateTmpDir(dirPath, stats, getuid) {
+  if (!stats) {
+    throw new ScreenshotTmpDirError(
+      `Unsafe screenshot temp dir ${dirPath}: path does not exist after creation.`,
+    );
+  }
+  if (stats.isSymbolicLink()) {
+    throw new ScreenshotTmpDirError(
+      `Unsafe screenshot temp dir ${dirPath}: path is a symbolic link, refusing to follow it.`,
+    );
+  }
+  if (!stats.isDirectory()) {
+    throw new ScreenshotTmpDirError(
+      `Unsafe screenshot temp dir ${dirPath}: path exists but is not a directory.`,
+    );
+  }
+
+  const getuidFn = resolveGetuid(getuid);
+  if (!getuidFn) return stats;
+
+  let expectedUid;
   try {
+    expectedUid = getuidFn();
+  } catch {
+    expectedUid = undefined;
+  }
+  if (typeof expectedUid === "number" && stats.uid !== expectedUid) {
+    throw new ScreenshotTmpDirError(
+      `Unsafe screenshot temp dir ${dirPath}: owned by uid ${stats.uid}, expected uid ${expectedUid}.`,
+    );
+  }
+
+  const mode = stats.mode & DIR_PERM_MASK;
+  if (mode !== PRIVATE_DIR_MODE) {
+    throw new ScreenshotTmpDirError(
+      `Unsafe screenshot temp dir ${dirPath}: mode 0o${mode.toString(8)} is not private, expected 0o700.`,
+    );
+  }
+  return stats;
+}
+
+/**
+ * Create (if missing) and validate the screenshot temp directory.
+ *
+ * Guards against the classic world-writable `/tmp` attack: another local user
+ * pre-creating the directory as a symlink (or as a directory they own) so that
+ * screenshots are written where they can be swapped/substituted, or so that a
+ * victim-owned directory gets its permissions silently rewritten.
+ *
+ * Returns the validated `lstat` of the directory.
+ */
+export function ensureScreenshotTmpDirSync(tmpDir = SCREENSHOT_TMP_DIR, { getuid } = {}) {
+  const dirPath = String(tmpDir);
+
+  const existing = lstatOrNull(dirPath);
+  if (existing) return assertPrivateTmpDir(dirPath, existing, getuid);
+
+  let created = false;
+  try {
+    mkdirSync(dirPath, { mode: PRIVATE_DIR_MODE });
+    created = true;
+  } catch (error) {
+    if (error?.code === "EEXIST") {
+      // Lost an `mkdir` race: treat whatever landed there as pre-existing, so it
+      // is validated strictly and never `chmod`-ed.
+      return assertPrivateTmpDir(dirPath, lstatSync(dirPath), getuid);
+    }
+    if (error?.code !== "ENOENT") throw error;
+
+    // Missing parent components: create them, then create the leaf ourselves
+    // (non-recursively) so `created` below can only be true for a directory we
+    // just made.
+    mkdirSync(path.dirname(dirPath), { recursive: true, mode: PRIVATE_DIR_MODE });
+    try {
+      mkdirSync(dirPath, { mode: PRIVATE_DIR_MODE });
+      created = true;
+    } catch (nestedError) {
+      if (nestedError?.code !== "EEXIST") throw nestedError;
+      return assertPrivateTmpDir(dirPath, lstatSync(dirPath), getuid);
+    }
+  }
+
+  const stats = lstatSync(dirPath);
+  if (!created) return assertPrivateTmpDir(dirPath, stats, getuid);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) {
+    throw new ScreenshotTmpDirError(
+      `Unsafe screenshot temp dir ${dirPath}: unexpected file type after creation.`,
+    );
+  }
+
+  // We created this directory ourselves, so tightening it to 0700 can only
+  // affect our own fresh directory (umask may have dropped bits).
+  if ((stats.mode & DIR_PERM_MASK) !== PRIVATE_DIR_MODE) {
+    try {
+      chmodSync(dirPath, PRIVATE_DIR_MODE);
+    } catch {
+      /* ignore on platforms without POSIX chmod */
+    }
+  }
+  return assertPrivateTmpDir(dirPath, lstatSync(dirPath), getuid);
+}
+
+function isSamePrivateDir(dirPath, identity, getuid) {
+  try {
+    const stats = assertPrivateTmpDir(dirPath, lstatSync(dirPath), getuid);
+    return stats.dev === identity.dev && stats.ino === identity.ino;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Delete stale `bpa-shot-*` files from the screenshot temp directory.
+ *
+ * Re-validates the directory first and re-checks its identity before every
+ * `unlink`, and uses `lstat` for entries so the sweep can never be redirected
+ * through a symlink. Throws `ScreenshotTmpDirError` instead of touching an
+ * unsafe directory. Returns the number of removed files.
+ */
+export function sweepStaleScreenshotsSync(
+  tmpDir = SCREENSHOT_TMP_DIR,
+  { getuid, now = Date.now(), maxAgeMs = STALE_SCREENSHOT_AGE_MS } = {},
+) {
+  const dirPath = String(tmpDir);
+  const stats = lstatOrNull(dirPath);
+  if (!stats) return 0;
+  assertPrivateTmpDir(dirPath, stats, getuid);
+
+  const identity = { dev: stats.dev, ino: stats.ino };
+  const cutoff = now - maxAgeMs;
+  let removed = 0;
+  let entries;
+  try {
+    entries = readdirSync(dirPath);
+  } catch {
+    return 0;
+  }
+
+  for (const entry of entries) {
+    if (typeof entry !== "string" || !entry.startsWith("bpa-shot-")) continue;
+    const target = path.join(dirPath, entry);
+    try {
+      const entryStats = lstatSync(target);
+      // lstat + isFile(): symlinks and other non-regular entries are skipped.
+      if (entryStats.isSymbolicLink() || !entryStats.isFile()) continue;
+      if (entryStats.mtimeMs >= cutoff) continue;
+      if (!isSamePrivateDir(dirPath, identity, getuid)) break;
+      unlinkSync(target);
+      removed += 1;
+    } catch {
+      /* best-effort cleanup */
+    }
+  }
+  return removed;
+}
+
+function writePrivateFileSync(filePath, buf) {
+  // O_NOFOLLOW: never write through a symlink swapped in between calls.
+  const fd = openSync(filePath, PRIVATE_FILE_OPEN_FLAGS, PRIVATE_FILE_MODE);
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new ScreenshotTmpDirError(
+        `Refusing to write screenshot to non-regular file: ${filePath}`,
+      );
+    }
     let offset = 0;
     while (offset < buf.length) {
       offset += writeSync(fd, buf, offset, buf.length - offset);
     }
+    // fchmod on our own descriptor: no path re-resolution, no symlink race.
+    try {
+      fchmodSync(fd, PRIVATE_FILE_MODE);
+    } catch {
+      /* ignore on platforms without POSIX chmod */
+    }
+    return fstatSync(fd);
   } finally {
     closeSync(fd);
-  }
-  try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    /* ignore on platforms without POSIX chmod */
   }
 }
 
 /**
  * Validate and write image attachments to private temporary files for CLI agents.
  */
-export function materializeBridgeImages(rawImages, { tmpDir = SCREENSHOT_TMP_DIR } = {}) {
+export function materializeBridgeImages(rawImages, { tmpDir = SCREENSHOT_TMP_DIR, getuid } = {}) {
   const validated = validateBridgeImages(rawImages);
   if (validated.length === 0) {
     return { files: [], tmpDir, cleanup: () => {} };
   }
 
-  mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(tmpDir, 0o700);
-  } catch {
-    /* ignore on platforms without POSIX chmod */
-  }
-  sweepStaleScreenshots(tmpDir);
+  // Create/validate the directory before anything is written. Refuses symlinks,
+  // non-directories, foreign owners, and non-0700 modes without chmod-ing them.
+  const dirStats = ensureScreenshotTmpDirSync(tmpDir, { getuid });
+  const dirIdentity = { dev: dirStats.dev, ino: dirStats.ino };
+  sweepStaleScreenshotsSync(tmpDir, { getuid });
 
   const files = [];
+  /** path -> { dev, ino } captured at write time, so cleanup can detect swaps. */
+  const written = new Map();
   const unlinkAll = () => {
+    // Refuse to unlink anything if the directory was replaced after we wrote.
+    if (!isSamePrivateDir(tmpDir, dirIdentity, getuid)) return;
     for (const f of files) {
       try {
+        const known = written.get(f.path);
+        const stats = lstatSync(f.path);
+        if (stats.isSymbolicLink() || !stats.isFile()) continue;
+        if (known && (stats.dev !== known.dev || stats.ino !== known.ino)) continue;
         unlinkSync(f.path);
       } catch (err) {
         if (err?.code !== "ENOENT") {
@@ -179,7 +390,8 @@ export function materializeBridgeImages(rawImages, { tmpDir = SCREENSHOT_TMP_DIR
   try {
     for (const img of validated) {
       const filePath = path.join(tmpDir, `bpa-shot-${crypto.randomUUID()}.${img.ext}`);
-      writePrivateFileSync(filePath, img.buffer);
+      const fileStats = writePrivateFileSync(filePath, img.buffer);
+      written.set(filePath, { dev: fileStats.dev, ino: fileStats.ino });
       files.push({
         path: filePath,
         mimeType: img.mimeType,
