@@ -6,6 +6,7 @@
  *    external server only when it can be authenticated (or the operator
  *    explicitly opts in to an unauthenticated one), single-flight boots, and
  *    never kills an external server;
+ *  - process-group lifecycle for the managed server (SIGTERM, then SIGKILL);
  *  - Basic-auth header construction matching OPENCODE_SERVER_PASSWORD;
  *  - `provider/model[#variant]` parsing that respects local providers;
  *  - true SSE streaming from `/event` + `/prompt_async`, with automatic
@@ -29,6 +30,8 @@ const MAX_BUDGET_MS = 10 * 60 * 1000;
 const ABORT_POST_TIMEOUT_MS = 1500;
 const MAX_TOOL_LABEL_LENGTH = 80;
 const MAX_ERROR_BODY_LENGTH = 400;
+/** Grace period before the managed server's process group is SIGKILLed. */
+const KILL_ESCALATION_MS = 350;
 /** Opt-in escape hatch for adopting an unauthenticated loopback OpenCode server. */
 const INSECURE_ADOPT_ENV = "BPA_ADOPT_UNAUTHENTICATED_OPENCODE";
 const INSECURE_ADOPT_REFUSED = "OPENCODE_INSECURE_EXTERNAL_REFUSED";
@@ -854,13 +857,46 @@ function defaultBuildServerEnv({ password = "" } = {}) {
   return env;
 }
 
-function killProc(proc) {
-  if (!proc || typeof proc.kill !== "function") return;
-  try {
-    proc.kill("SIGTERM");
-  } catch {
-    /* ignore */
+/**
+ * Signal a managed child's whole process group on POSIX (the child is spawned
+ * detached, so it is the group leader). Falls back to the direct child on
+ * Windows, when the group is already gone (`ESRCH`), or when it is not the
+ * group leader.
+ */
+function signalProcessTree(proc, signal) {
+  if (!proc) return false;
+  const pid = proc.pid;
+  if (process.platform !== "win32" && Number.isInteger(pid) && pid > 0) {
+    try {
+      process.kill(-pid, signal);
+      return true;
+    } catch {
+      /* group already gone or not a leader: fall back to the direct child */
+    }
   }
+  if (typeof proc.kill !== "function") return false;
+  try {
+    proc.kill(signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Terminate a managed server and any children it forked: SIGTERM to the whole
+ * process group, then a non-blocking SIGKILL escalation after a short grace
+ * period (the group is signalled even if the leader already exited, so a
+ * grandchild that ignores SIGTERM cannot survive).
+ */
+function killProc(proc) {
+  if (!proc) return;
+  signalProcessTree(proc, "SIGTERM");
+  if (process.platform === "win32") return;
+  const pid = proc.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const timer = setTimeout(() => signalProcessTree(proc, "SIGKILL"), KILL_ESCALATION_MS);
+  if (typeof timer.unref === "function") timer.unref();
 }
 
 /**
@@ -1084,6 +1120,7 @@ export function createOpenCodeManager(options = {}) {
         proc = spawnProcess(String(bin), ["serve", "--hostname", HOST, "--port", String(port)], {
           cwd: homeDir,
           env,
+          detached: process.platform !== "win32",
           stdio: "ignore",
         });
 

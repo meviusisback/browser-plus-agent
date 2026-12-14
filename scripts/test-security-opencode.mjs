@@ -480,3 +480,132 @@ test("L5 adopts an unauthenticated server only with the explicit opt-in, and war
     await open.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// I3: managed server process-group kill
+// ---------------------------------------------------------------------------
+
+const MANAGED_CHILD_SCRIPT = `
+const http = require("node:http");
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+
+const port = Number(process.argv[1]);
+const pidFile = process.argv[2];
+const stubborn = process.argv[3] === "stubborn";
+
+const grandchildCode = stubborn
+  ? "process.on('SIGTERM', () => {});setInterval(() => {}, 1000);"
+  : "setInterval(() => {}, 1000);";
+const grandchild = spawn(process.execPath, ["-e", grandchildCode], { stdio: "ignore" });
+fs.writeFileSync(pidFile, String(grandchild.pid));
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/global/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+    return;
+  }
+  res.writeHead(404, {});
+  res.end();
+});
+server.listen(port, "127.0.0.1");
+`;
+
+async function withManagedGroup({ stubborn }, run) {
+  const dir = mkdtempSync(path.join(tmpdir(), "bpa-i3-"));
+  const pidFile = path.join(dir, "grandchild.pid");
+  const closedPort = await getFreePort();
+  const spawns = [];
+  const children = [];
+  const warnings = [];
+
+  const manager = createOpenCodeManager({
+    externalUrl: `http://127.0.0.1:${closedPort}`,
+    password: "managed-proc-secret",
+    allowUnauthenticatedAdopt: false,
+    warn: (message) => warnings.push(String(message)),
+    homeDir: dir,
+    findBinary: () => process.execPath,
+    spawnProcess: (bin, args, opts) => {
+      const port = args[args.indexOf("--port") + 1];
+      const child = nodeSpawn(
+        process.execPath,
+        ["-e", MANAGED_CHILD_SCRIPT, port, pidFile, stubborn ? "stubborn" : ""],
+        { ...opts, stdio: "ignore" },
+      );
+      spawns.push({ args, opts, child });
+      children.push(child);
+      return child;
+    },
+  });
+
+  const survive = () => children.map((child) => child.pid).filter(isAlive);
+  const grandchildPid = () => {
+    if (!existsSync(pidFile)) return 0;
+    try {
+      return Number(readFileSync(pidFile, "utf8").trim()) || 0;
+    } catch {
+      return 0;
+    }
+  };
+
+  try {
+    const state = await manager.ensureReady({ waitMs: 6000 });
+    assert.equal(state.ready, true, `the managed server must boot (warnings: ${warnings.join(" | ")})`);
+    assert.equal(state.managed, true);
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].opts.detached, process.platform !== "win32");
+
+    assert.equal(await waitFor(() => grandchildPid() > 0, 3000), true, "the managed child must fork a grandchild");
+
+    await run({ manager, childPid: children[0].pid, grandchildPid: grandchildPid() });
+  } finally {
+    manager.stop();
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && (grandchildPid() > 0 ? isAlive(grandchildPid()) : false)) {
+      await delay(20);
+    }
+    hardKill(grandchildPid());
+    for (const pid of survive()) hardKill(pid);
+    for (const child of children) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("I3 stop() terminates the managed server and its grandchildren", async () => {
+  await withManagedGroup({ stubborn: false }, async ({ manager, childPid, grandchildPid }) => {
+    assert.equal(isAlive(childPid), true);
+    assert.equal(isAlive(grandchildPid), true);
+
+    const startedAt = Date.now();
+    manager.stop();
+
+    assert.equal(
+      await waitFor(() => !isAlive(childPid) && !isAlive(grandchildPid), 2500),
+      true,
+      "SIGTERM to the process group must stop the child and its grandchild promptly",
+    );
+    assert.equal(Date.now() - startedAt < 2000, true, "termination must not wait for the SIGKILL escalation");
+  });
+});
+
+test("I3 SIGKILL escalation stops a process group that ignores SIGTERM", async () => {
+  await withManagedGroup({ stubborn: true }, async ({ manager, childPid, grandchildPid }) => {
+    assert.equal(isAlive(grandchildPid), true, "the grandchild must be running before stop()");
+
+    manager.stop();
+
+    assert.equal(
+      await waitFor(() => !isAlive(childPid) && !isAlive(grandchildPid), 3000),
+      true,
+      "the stubborn grandchild must be SIGKILLed even after the group leader exited",
+    );
+  });
+});
