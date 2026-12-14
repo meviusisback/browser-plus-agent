@@ -84,8 +84,7 @@ const isProtocolMode =
   args.includes("rpc") ||
   args.includes("--input-format") ||
   args.includes("app-server") ||
-  args.includes("serve") ||
-  args.includes("--mode");
+  args.includes("serve");
 
 if (isProtocolMode) {
   record("worker", "");
@@ -278,5 +277,86 @@ describe("TA-1 request body cap counts UTF-8 bytes", () => {
 
     const res = await postAbort(payload);
     assert.equal(res.status, 200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// L1: prompts must not be readable from /proc/<pid>/cmdline
+// ---------------------------------------------------------------------------
+
+describe("L1 prompts are delivered over stdin, not argv", () => {
+  const PROMPT_MARKER = "SECRET-PAGE-TEXT-9f3c1d";
+  let bridge;
+
+  before(async () => {
+    bridge = await startBridge({ env: { BPA_ALLOWED_EXTENSION_ID: EXTENSION_ID } });
+    assert.ok(bridge.up, `bridge did not start:\n${bridge.log()}`);
+  });
+
+  after(async () => {
+    await bridge.stop();
+  });
+
+  /** Run one chat turn for `agentId` and return the stub's one-shot invocation. */
+  async function recordOneShot(agentId, extra = {}) {
+    resetCliLog();
+    const res = await chat(bridge, {
+      agentId,
+      message: `${PROMPT_MARKER} summarize this page`,
+      requestId: `l1-${agentId}-${Math.random().toString(36).slice(2)}`,
+      ...extra,
+    });
+    assert.equal(res.status, 200, res.text);
+
+    const sawOneShot = await waitFor(
+      () => readCliInvocations().some((entry) => entry.bin === agentId && entry.mode === "one-shot"),
+      { timeoutMs: 30000 },
+    );
+    assert.ok(
+      sawOneShot,
+      `stub ${agentId} never ran in one-shot mode\ninvocations: ${JSON.stringify(readCliInvocations())}\nbridge: ${bridge.log()}`,
+    );
+    return readCliInvocations().find((entry) => entry.bin === agentId && entry.mode === "one-shot");
+  }
+
+  for (const agentId of ["opencode", "pi", "omp", "gemini"]) {
+    it(`${agentId}: passes the prompt on stdin and keeps it out of argv`, async () => {
+      const invocation = await recordOneShot(agentId);
+
+      assert.ok(
+        !invocation.argv.some((arg) => String(arg).includes(PROMPT_MARKER)),
+        `${agentId} argv leaked the prompt: ${JSON.stringify(invocation.argv)}`,
+      );
+      assert.ok(
+        invocation.stdin.includes(PROMPT_MARKER),
+        `${agentId} stdin did not carry the prompt: ${JSON.stringify(invocation.stdin)}`,
+      );
+    });
+  }
+
+  it("gemini: keeps headless mode (`-p`) with an empty argv prompt and carries the prompt on stdin", async () => {
+    const invocation = await recordOneShot("gemini");
+    const pIdx = invocation.argv.indexOf("-p");
+    assert.notEqual(pIdx, -1, `gemini requires -p for headless mode: ${JSON.stringify(invocation.argv)}`);
+    assert.equal(invocation.argv[pIdx + 1], "");
+  });
+
+  it("pi/omp: `--` terminator is preserved so @file attachments stay positional", async () => {
+    for (const agentId of ["pi", "omp"]) {
+      const invocation = await recordOneShot(agentId);
+      assert.equal(
+        invocation.argv.at(-1),
+        "--",
+        `${agentId} must keep the -- terminator: ${JSON.stringify(invocation.argv)}`,
+      );
+    }
+  });
+
+  it("agy: keeps the prompt in argv (documented exception — no usable stdin prompt channel)", async () => {
+    const invocation = await recordOneShot("agy");
+    assert.ok(
+      invocation.argv.some((arg) => String(arg).includes(PROMPT_MARKER)),
+      `agy is expected to still receive the prompt through -p: ${JSON.stringify(invocation.argv)}`,
+    );
   });
 });

@@ -1349,8 +1349,9 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
           effort && !safe.model.includes("#") && !isLocalProvider ? `${safe.model}#${effort}` : safe.model;
         args.push("--model", modelArg);
       }
-      args.push("--", safe.message);
-      return { bin, args, mode: "opencode-json", sessionMode: "discovered" };
+      // The prompt goes over stdin (documented for `opencode run`: non-TTY stdin is
+      // prepended to the message) so page text stays out of process argv.
+      return { bin, args, stdin: safe.message, mode: "opencode-json", sessionMode: "discovered" };
     }
     case "hermes": {
       const bin = findBinary(["hermes"]);
@@ -1376,8 +1377,10 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
       if (safe.sessionId) args.push("--continue");
       if (safe.model) args.push("--model", safe.model);
       if (effort) args.push("--thinking", effort);
-      args.push("--", safe.message);
-      return { bin, args, mode: "pi-json", sessionMode: "boolean" };
+      // `--` keeps the `@file` screenshot attachments positional; the prompt itself
+      // travels over stdin (print mode merges piped stdin into the initial prompt).
+      args.push("--");
+      return { bin, args, stdin: safe.message, mode: "pi-json", sessionMode: "boolean" };
     }
     case "omp": {
       const bin = findBinary(["omp"]);
@@ -1387,8 +1390,10 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
       if (safe.sessionId) args.push("-c");
       if (safe.model) args.push(`--model=${safe.model}`);
       if (effort) args.push(`--thinking=${effort}`);
-      args.push("--", safe.message);
-      return { bin, args, mode: "pi-json", sessionMode: "boolean" };
+      // Same shape as Pi: non-TTY stdin is read as prompt text, `--` keeps `@file`
+      // attachments positional.
+      args.push("--");
+      return { bin, args, stdin: safe.message, mode: "pi-json", sessionMode: "boolean" };
     }
     case "claude": {
       const bin = findBinary(["claude"]);
@@ -1432,6 +1437,15 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
       const bin = findBinary(["agy"]);
       if (!bin) throw new Error("Antigravity CLI (`agy`) not found on this machine.");
       // Run under agy's own approval gate, never an auto-approval mode (`--mode auto`).
+      //
+      // L1 exception (prompt stays in argv): `agy` takes the prompt as the value of
+      // `-p`, and has no usable stdin channel for print mode:
+      //   - `agy -p ""` fails with `empty prompt` (verified on 1.5.30),
+      //   - `agy -p -` sends the literal string "-" (minimal-agy GitHub issue #525),
+      //   - the only stdin path is undocumented `--input-format stream-json`, which
+      //     requires dropping `-p` — and `applyImagesToAgentSpec()` injects the
+      //     screenshot notice into the `-p` value, so dropping it would silently
+      //     detach screenshots from agy runs.
       const args = ["-p", safe.message, "--output-format", "stream-json"];
       if (safe.profile) args.push("--agent", safe.profile);
       if (safe.sessionId) args.push("--continue");
@@ -1442,9 +1456,12 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
     case "gemini": {
       const bin = findBinary(["gemini"]);
       if (!bin) throw new Error("Gemini CLI not found on this machine.");
-      const args = ["-p", safe.message];
+      // `gemini -p <text>` appends `<text>` to any piped stdin input, so an empty
+      // `-p` keeps headless mode (argv contains `-p`) while the real prompt — and
+      // any screenshot notice injected into that value — arrives on stdin.
+      const args = ["-p", ""];
       if (safe.model) args.push("-m", safe.model);
-      return { bin, args, mode: "text", sessionMode: "none" };
+      return { bin, args, stdin: safe.message, mode: "text", sessionMode: "none" };
     }
     default:
       throw new Error(`Agent "${agentId}" does not support native CLI streaming.`);
