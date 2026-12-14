@@ -504,6 +504,9 @@ function bindEvents() {
     // whichever tab happens to be active while the dialog is open.
     const approvedUrl = pending?.confirmation?.url || "";
     const granted = /^https?:/i.test(approvedUrl) ? await ensureTabHostPermission(approvedUrl) : true;
+    // H1: the permission prompt can outlive the confirmation it was opened for. A
+    // stale Allow click must never resolve (or deny) a superseding confirmation.
+    if (state.pendingToolConfirm !== pending) return;
     if (!granted) {
       resolveToolConfirmation(false, "Site access was not granted for the confirmed tab.");
       return;
@@ -2718,6 +2721,11 @@ function resolveToolConfirmation(allowed, reason = "") {
   const pending = state.pendingToolConfirm;
   state.pendingToolConfirm = null;
   if (ui.toolConfirmBar) ui.toolConfirmBar.hidden = true;
+  // H1: a blocked Allow from a previous target must not stay disabled for the next one.
+  if (ui.toolConfirmAllow) {
+    ui.toolConfirmAllow.disabled = false;
+    ui.toolConfirmAllow.title = "";
+  }
   if (pending) {
     pending.resolve({
       allowed: Boolean(allowed),
@@ -2771,6 +2779,14 @@ async function requestToolConfirmation({ tool, args, tabId }) {
   if (ui.toolConfirmDetail) {
     ui.toolConfirmDetail.textContent = view.detail;
     ui.toolConfirmDetail.hidden = !view.detail;
+  }
+  // H1: an element action whose target could not be inspected may not be approved
+  // blind — the detail explains why and Allow stays disabled (Deny still cancels).
+  if (ui.toolConfirmAllow) {
+    ui.toolConfirmAllow.disabled = Boolean(view.allowBlocked);
+    ui.toolConfirmAllow.title = view.allowBlocked
+      ? "Allow is disabled: the target element could not be verified."
+      : "";
   }
   ui.toolConfirmBar.hidden = false;
   ui.toolConfirmDeny?.focus();

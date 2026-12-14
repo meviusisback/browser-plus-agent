@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   APPROVED_FINGERPRINT_REQUIRED_ERROR,
+  UNVERIFIED_TARGET_DETAIL,
   buildElementFingerprint,
   buildToolConfirmationView,
   fingerprintKey,
@@ -64,6 +65,61 @@ function extractHandler(source, needle) {
   const arrow = source.indexOf("=> {", start);
   assert.ok(arrow >= 0, `expected an arrow function body after ${needle}`);
   return source.slice(start, matchBlock(source, source.indexOf("{", arrow)) + 1);
+}
+
+/** Extract an `async function <name>(...) { ... }` declaration, keeping `async`. */
+function extractAsyncFunction(source, name) {
+  const declaration = `async function ${name}(`;
+  const start = source.indexOf(declaration);
+  assert.ok(start >= 0, `expected to find async function ${name} in source`);
+  const signatureEnd = source.indexOf(") {", start);
+  assert.ok(signatureEnd >= 0, `expected to find the body of ${name}`);
+  return source.slice(start, matchBlock(source, source.indexOf("{", signatureEnd)) + 1);
+}
+
+/** Extract a whole `if (...) { ... }` block starting at `needle`. */
+function extractBranch(source, needle) {
+  const start = source.indexOf(needle);
+  assert.ok(start >= 0, `expected to find ${needle} in source`);
+  return source.slice(start, matchBlock(source, source.indexOf("{", start)) + 1);
+}
+
+/**
+ * Build the real `extractTabContext` from background.js with stubbed browser APIs,
+ * so its tab-selection logic can be exercised without a browser.
+ */
+function buildExtractTabContext({ getTab, queryTabs, executeScript, isInjectable }) {
+  const source = extractAsyncFunction(readSource("background.js"), "extractTabContext");
+  const factory = new Function(
+    "chrome",
+    "isInjectable",
+    "SENSITIVE_AUTOCOMPLETE_SOURCE",
+    "SENSITIVE_FIELD_NAME_SOURCE",
+    "SENSITIVE_NUMERIC_CODE_SOURCE",
+    `return ${source};`,
+  );
+  return factory(
+    { tabs: { get: getTab, query: queryTabs }, scripting: { executeScript } },
+    isInjectable,
+    "autocomplete-token",
+    "field-name-token",
+    "numeric-code-token",
+  );
+}
+
+/** Build the real `get_active_page` branch of executeBrowserTool with stubbed deps. */
+function buildGetActivePageBranch() {
+  const branch = extractBranch(readSource("background.js"), 'if (toolName === "get_active_page") {');
+  return new Function(
+    "toolName",
+    "requestedTabId",
+    "confirmed",
+    "resolveConfirmedTab",
+    "getTabById",
+    "extractTabContext",
+    "resolveTargetTab",
+    `return (async () => { ${branch} })();`,
+  );
 }
 
 function makeDescriptor(overrides = {}) {
@@ -453,5 +509,274 @@ describe("H1 execution side refuses unbound or changed targets", () => {
       background,
       /executeBrowserTool\(message\.tool, message\.args \|\| \{\}, message\.tabId, message\.confirmation \|\| null\)/,
     );
+  });
+});
+
+describe("H1 confirmed reads stay bound to the approved tab", () => {
+  const isInjectableTab = (tab) => Boolean(tab && /^https:\/\//.test(String(tab.url || "")));
+
+  it("a strict read refuses a closed tab instead of reading the active one", async () => {
+    const queries = [];
+    const scripts = [];
+    const extract = buildExtractTabContext({
+      getTab: async () => null,
+      queryTabs: async (query) => {
+        queries.push(query);
+        return [{ id: 202, url: "https://active.example/", title: "Active" }];
+      },
+      executeScript: async (options) => {
+        scripts.push(options);
+        return [{ result: { text: "active page text" } }];
+      },
+      isInjectable: isInjectableTab,
+    });
+
+    const strict = await extract(111, { compact: false, strict: true });
+    assert.equal(strict.ok, false);
+    assert.match(strict.error, /no longer open/i);
+    assert.match(strict.error, /Nothing was read/i);
+    assert.deepEqual(queries, [], "a strict read must never fall back to the active tab");
+    assert.deepEqual(scripts, [], "no script may run in another tab");
+
+    // The unconfirmed path keeps the normal fallback behaviour.
+    const fallback = await extract(111, { compact: false });
+    assert.equal(fallback.ok, true);
+    assert.equal(queries.length, 1);
+    assert.deepEqual(queries[0], { active: true, lastFocusedWindow: true });
+    assert.equal(scripts.length, 1);
+    assert.equal(scripts[0].target.tabId, 202);
+  });
+
+  it("get_active_page with a confirmation refuses a closed tab instead of the active one", async () => {
+    const run = buildGetActivePageBranch();
+    const readCalls = [];
+    const extractTabContext = async (tabId, options) => {
+      readCalls.push({ tabId, options });
+      return { ok: true, formatted: "page content" };
+    };
+    const activeTab = async () => ({ id: 202, url: "https://active.example/", title: "Active" });
+    const boundTab = async (id) => ({ id, url: "https://bound.example/", title: "Bound" });
+
+    // Approved tab is gone: refuse, and never read anything at all.
+    const refused = await run(
+      "get_active_page",
+      111,
+      true,
+      ({ tabId, getTab }) => resolveConfirmedTab({ tabId, getTab }),
+      async () => null,
+      extractTabContext,
+      activeTab,
+    );
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /no longer open/i);
+    assert.deepEqual(readCalls, [], "the read must not fall back to the active tab");
+
+    // Approved tab still exists: the read is pinned to it and marked strict.
+    const read = await run(
+      "get_active_page",
+      111,
+      true,
+      ({ tabId }) => resolveConfirmedTab({ tabId, getTab: async (id) => ({ id }) }),
+      boundTab,
+      extractTabContext,
+      activeTab,
+    );
+    assert.equal(read.ok, true);
+    assert.equal(read.url, "https://bound.example/");
+    assert.notEqual(read.url, "https://active.example/");
+    assert.deepEqual(readCalls, [{ tabId: 111, options: { compact: false, strict: true } }]);
+
+    // Approved tab closed between resolution and read: still refused.
+    readCalls.length = 0;
+    const vanished = await run(
+      "get_active_page",
+      111,
+      true,
+      ({ tabId }) => resolveConfirmedTab({ tabId, getTab: async (id) => ({ id }) }),
+      async () => null,
+      extractTabContext,
+      activeTab,
+    );
+    assert.equal(vanished.ok, false);
+    assert.match(vanished.error, /no longer open/i);
+
+    // An unconfirmed read keeps the normal tab-context fallback.
+    readCalls.length = 0;
+    const unconfirmed = await run(
+      "get_active_page",
+      undefined,
+      false,
+      null,
+      null,
+      extractTabContext,
+      activeTab,
+    );
+    assert.equal(unconfirmed.ok, true);
+    assert.equal(unconfirmed.url, "https://active.example/");
+    assert.deepEqual(readCalls, [{ tabId: undefined, options: { compact: false, strict: false } }]);
+  });
+
+  it("executeBrowserTool keeps the strict read wired in and stays backwards compatible", () => {
+    const background = readSource("background.js");
+    const execute = extractFunction(background, "executeBrowserTool");
+    const branch = extractBranch(execute, 'if (toolName === "get_active_page") {');
+    assert.match(branch, /resolveConfirmedTab\(/);
+    assert.match(branch, /strict: confirmed/);
+    assert.match(branch, /compact: false/);
+  });
+});
+
+describe("H1 a stale Allow click cannot resolve a superseding confirmation", () => {
+  const sidepanel = readSource("sidepanel.js");
+  const handler = extractHandler(sidepanel, 'ui.toolConfirmAllow?.addEventListener("click"');
+  const arrowAt = handler.indexOf("=> {");
+  assert.ok(arrowAt >= 0, "expected the Allow handler to be an async arrow function");
+  const body = handler.slice(arrowAt + "=> {".length, handler.length - 1);
+
+  function buildAllowHandler({ state, ensureTabHostPermission, resolveToolConfirmation }) {
+    // The handler body is real sidepanel.js source; only its closure is stubbed.
+    return new Function(
+      "state",
+      "ensureTabHostPermission",
+      "resolveToolConfirmation",
+      `return async () => { ${body} };`,
+    )(state, ensureTabHostPermission, resolveToolConfirmation);
+  }
+
+  function pendingFor(tabId, url) {
+    return { confirmation: { tabId, url }, resolve: () => {} };
+  }
+
+  it("does not resolve a superseding confirmation when the permission prompt lands late", async () => {
+    let releasePermission = () => {};
+    const permissionGate = new Promise((resolve) => {
+      releasePermission = resolve;
+    });
+    const resolutions = [];
+    const state = { pendingToolConfirm: pendingFor(111, "https://a.example/") };
+
+    const allow = buildAllowHandler({
+      state,
+      ensureTabHostPermission: async () => {
+        await permissionGate;
+        return true;
+      },
+      resolveToolConfirmation: (allowed, reason = "") => resolutions.push({ allowed, reason }),
+    });
+
+    const click = allow();
+    // The agent run supersedes the dialog while the browser prompt is still open.
+    state.pendingToolConfirm = pendingFor(202, "https://b.example/");
+    releasePermission();
+    await click;
+
+    assert.deepEqual(resolutions, [], "a stale Allow must not resolve the new confirmation");
+    assert.equal(state.pendingToolConfirm.confirmation.tabId, 202);
+  });
+
+  it("still resolves its own confirmation when nothing superseded it", async () => {
+    const resolutions = [];
+    const state = { pendingToolConfirm: pendingFor(111, "https://a.example/") };
+    const allow = buildAllowHandler({
+      state,
+      ensureTabHostPermission: async () => true,
+      resolveToolConfirmation: (allowed, reason = "") => resolutions.push({ allowed, reason }),
+    });
+
+    await allow();
+    assert.deepEqual(resolutions, [{ allowed: true, reason: "" }]);
+  });
+
+  it("still denies when site access was not granted", async () => {
+    const resolutions = [];
+    const state = { pendingToolConfirm: pendingFor(111, "https://a.example/") };
+    const allow = buildAllowHandler({
+      state,
+      ensureTabHostPermission: async () => false,
+      resolveToolConfirmation: (allowed, reason = "") => resolutions.push({ allowed, reason }),
+    });
+
+    await allow();
+    assert.equal(resolutions.length, 1);
+    assert.equal(resolutions[0].allowed, false);
+    assert.match(resolutions[0].reason, /site access/i);
+  });
+
+  it("keeps the stale guard ahead of every resolve in the handler source", () => {
+    const guardAt = handler.indexOf("state.pendingToolConfirm !== pending");
+    assert.ok(guardAt >= 0, "the Allow handler must compare the current pending confirmation");
+    const firstResolveAt = handler.indexOf("resolveToolConfirmation(");
+    assert.ok(firstResolveAt > guardAt, "the guard must run before any resolveToolConfirmation call");
+    assert.ok(!handler.includes("state.activeTab"), "Allow handler must not read state.activeTab");
+  });
+});
+
+describe("H1 an unverified click/fill target cannot be approved blind", () => {
+  it("explains the missing target and blocks Allow when the element was not found", () => {
+    const view = buildToolConfirmationView({
+      tool: "click_element",
+      args: { index: 7 },
+      resolved: { ok: false, error: "Matching visible element not found." },
+      tab: { id: 111, url: "https://shop.example/cart" },
+    });
+
+    assert.equal(view.allowBlocked, true);
+    assert.equal(view.targetVerified, false);
+    assert.match(view.detail, /could not be inspected/i);
+    assert.match(view.detail, /Site access may be missing/i);
+    assert.match(view.detail, /element was not found on the page/i);
+    assert.match(view.detail, /Allow is disabled/i);
+    assert.match(view.detail, /Deny/);
+    assert.equal(view.excerpt, "");
+  });
+
+  it("blocks Allow when the target has no fingerprint to re-verify", () => {
+    for (const tool of ["click_element", "fill_field"]) {
+      const view = buildToolConfirmationView({
+        tool,
+        args: { index: 7, value: "x" },
+        resolved: makeDescriptor(),
+        tab: { id: 111, url: "https://shop.example/" },
+      });
+      assert.equal(view.allowBlocked, true, `${tool} without a fingerprint must not be approvable`);
+      assert.equal(view.targetVerified, false);
+      assert.ok(view.detail.includes(UNVERIFIED_TARGET_DETAIL), `${tool} must explain the blocked Allow`);
+    }
+  });
+
+  it("allows approval of a verified element and leaves other tools alone", () => {
+    const descriptor = makeDescriptor();
+    const verified = buildToolConfirmationView({
+      tool: "click_element",
+      args: { index: 7 },
+      resolved: { ...descriptor, fingerprint: buildElementFingerprint(descriptor) },
+      tab: { id: 111, url: "https://bank.example/pay" },
+    });
+    assert.equal(verified.allowBlocked, false);
+    assert.equal(verified.targetVerified, true);
+    assert.ok(!verified.detail.includes(UNVERIFIED_TARGET_DETAIL));
+
+    for (const tool of ["get_active_page", "navigate_tab"]) {
+      const view = buildToolConfirmationView({
+        tool,
+        args: { url: "https://dest.example/" },
+        resolved: null,
+        tab: { id: 111, url: "https://src.example/" },
+      });
+      assert.equal(view.allowBlocked, false, `${tool} is not an element action`);
+      assert.equal(view.targetVerified, false);
+    }
+  });
+
+  it("the side panel disables Allow for an unverified target and re-enables it afterwards", () => {
+    const sidepanel = readSource("sidepanel.js");
+    const request = extractFunction(sidepanel, "requestToolConfirmation");
+    assert.ok(!request.includes("state.activeTab"), "confirmation must not read state.activeTab");
+    assert.match(request, /ui\.toolConfirmAllow\.disabled = Boolean\(view\.allowBlocked\)/);
+    assert.match(request, /ui\.toolConfirmDeny\?\.focus\(\)/, "Deny must stay usable");
+
+    const resolve = extractFunction(sidepanel, "resolveToolConfirmation");
+    assert.ok(!resolve.includes("state.activeTab"));
+    assert.match(resolve, /ui\.toolConfirmAllow\.disabled = false/);
   });
 });

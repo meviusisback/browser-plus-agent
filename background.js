@@ -1122,16 +1122,29 @@ chrome.commands?.onCommand?.addListener((command, tab) => {
 // Live page snapshot extractor (runs in active tab on send)
 // ---------------------------------------------------------------------------
 
-async function extractTabContext(requestedTabId, { compact = false } = {}) {
+async function extractTabContext(requestedTabId, { compact = false, strict = false } = {}) {
   let tab = null;
   if (typeof requestedTabId === "number") {
     tab = await chrome.tabs.get(requestedTabId).catch(() => null);
   }
   if (!tab) {
+    // H1: a confirmed read may not silently slide to whichever tab is active now.
+    if (strict) {
+      return {
+        ok: false,
+        error:
+          "Action refused: the tab this action was approved for is no longer open. Nothing was read.",
+      };
+    }
     [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   }
   if (!isInjectable(tab)) {
-    return { ok: false, error: "Active tab cannot be inspected." };
+    return {
+      ok: false,
+      error: strict
+        ? "The tab this action was approved for cannot be inspected."
+        : "Active tab cannot be inspected.",
+    };
   }
 
   const maxText = compact ? 1500 : 3500;
@@ -1463,9 +1476,25 @@ async function executeBrowserTool(toolName, args, requestedTabId, confirmation =
   const approvedFingerprint = confirmed ? buildElementFingerprint(confirmation.fingerprint) : null;
 
   if (toolName === "get_active_page") {
-    const snap = await extractTabContext(requestedTabId, { compact: false });
+    // H1: a confirmed read stays bound to the tab it was approved for. A closed or
+    // missing tab is refused outright instead of falling back to the active tab;
+    // unconfirmed reads keep the normal tab-context behaviour.
+    let readTabId = requestedTabId;
+    if (confirmed) {
+      const bound = await resolveConfirmedTab({ tabId: requestedTabId, getTab: getTabById });
+      if (!bound.ok) return { ok: false, error: bound.error };
+      readTabId = bound.tabId;
+    }
+    const snap = await extractTabContext(readTabId, { compact: false, strict: confirmed });
     if (!snap.ok) return snap;
-    const tab = await resolveTargetTab(requestedTabId);
+    const tab = confirmed ? await getTabById(readTabId) : await resolveTargetTab(requestedTabId);
+    if (confirmed && !tab) {
+      return {
+        ok: false,
+        error:
+          "Action refused: the tab this action was approved for is no longer open. Nothing was read.",
+      };
+    }
     return {
       ok: true,
       url: tab?.url || "",

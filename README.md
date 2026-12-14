@@ -199,7 +199,7 @@ Install and start the Browse Plus Agent local bridge on this machine:
    Run `cat /home/<user>/.config/browse-plus-agent/bridge.token` and paste it into Extension Settings -> Local Bridge Token.
    ```
 
-   You can also override the token via `BPA_BRIDGE_TOKEN`, rotate it with `node bridge/server.mjs --rotate-token`, or pin a single extension ID with `BPA_ALLOWED_EXTENSION_ID`. Upstream Ollama/llama.cpp URLs are pinned to loopback (`BPA_OLLAMA_URL`, `BPA_LLAMACPP_URL`).
+   You can also override the token via `BPA_BRIDGE_TOKEN`, rotate it with `node bridge/server.mjs --rotate-token`, or pin a single extension ID with `BPA_ALLOWED_EXTENSION_ID`. Upstream Ollama/llama.cpp URLs are pinned to loopback (`BPA_OLLAMA_URL`, `BPA_LLAMACPP_URL`). An already-running OpenCode server on `:4096` is only adopted when the configured `OPENCODE_SERVER_PASSWORD` works against it; to deliberately adopt an **unauthenticated** loopback server, start the bridge with `BPA_ADOPT_UNAUTHENTICATED_OPENCODE=1` (off by default — otherwise a managed server with an ephemeral password is spawned).
 
    > **`BPA_ALLOWED_EXTENSION_ID` is required for the Side Panel to talk to the bridge.** Copy your ID from `chrome://extensions` and start the bridge with `BPA_ALLOWED_EXTENSION_ID=<your-32-char-extension-id> npm run bridge`. Without it every `chrome-extension://` origin is answered with `403 Forbidden origin.` If you knowingly want any local extension (e.g. switching between profiles) to use the bridge, start it with `BPA_ALLOW_ANY_EXTENSION_ORIGIN=1` (or the older `BPA_REQUIRE_EXTENSION_ID=0`).
 
