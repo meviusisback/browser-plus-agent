@@ -373,3 +373,138 @@ describe("L4 shipped streaming paths use the bounded controller", () => {
     assert.ok((SIDEPANEL.match(/stream\.dispose\(\)/g) || []).length >= 3);
   });
 });
+
+// ---------------------------------------------------------------------------
+// SC-1 / L2 - screenshot permissions are per-origin, never <all_urls>
+// ---------------------------------------------------------------------------
+
+describe("SC-1/L2 screenshot capture requests only the active tab origin", () => {
+  function load({ contains, request } = {}) {
+    const requests = [];
+    const checked = [];
+    const chrome = {
+      permissions: {
+        contains: async (opts) => {
+          checked.push(opts);
+          return contains ? await contains(opts) : false;
+        },
+        request: async (opts) => {
+          requests.push(opts);
+          return request ? await request(opts) : true;
+        },
+      },
+    };
+    const fns = loadFunctions(
+      SIDEPANEL,
+      ["hostOriginPattern", "requestOriginPermission", "ensureScreenshotCapturePermission", "ensureTabHostPermission"],
+      { chrome },
+    );
+    return { ...fns, requests, checked, chrome };
+  }
+
+  it("derives a single-origin pattern and rejects non-http(s) URLs", () => {
+    const { hostOriginPattern } = load();
+    assert.equal(hostOriginPattern("https://example.com/a/b?c=1"), "https://example.com/*");
+    assert.equal(hostOriginPattern("http://localhost:3000/#x"), "http://localhost:3000/*");
+    assert.equal(hostOriginPattern("https://sub.example.co.uk:8443/p"), "https://sub.example.co.uk:8443/*");
+    assert.equal(hostOriginPattern("chrome://settings"), "");
+    assert.equal(hostOriginPattern("file:///etc/passwd"), "");
+    assert.equal(hostOriginPattern("about:blank"), "");
+    assert.equal(hostOriginPattern("not a url"), "");
+    assert.equal(hostOriginPattern(""), "");
+    assert.equal(hostOriginPattern(undefined), "");
+    assert.equal(hostOriginPattern(null), "");
+  });
+
+  it("asks for exactly the active tab origin (never <all_urls>)", async () => {
+    const { ensureScreenshotCapturePermission, requests } = load({ contains: () => false });
+
+    assert.equal(await ensureScreenshotCapturePermission("https://example.com/page"), true);
+    assert.deepEqual(requests, [{ origins: ["https://example.com/*"] }]);
+    assert.ok(!JSON.stringify(requests).includes("<all_urls>"));
+  });
+
+  it("skips the prompt when the origin is already granted", async () => {
+    const { ensureScreenshotCapturePermission, requests, checked } = load({ contains: () => true });
+
+    assert.equal(await ensureScreenshotCapturePermission("https://example.com/page"), true);
+    assert.deepEqual(checked, [{ origins: ["https://example.com/*"] }]);
+    assert.equal(requests.length, 0, "an existing grant must not re-prompt");
+  });
+
+  it("requests nothing for tabs activeTab already covers", async () => {
+    for (const url of ["chrome://settings", "chrome-extension://abc/page.html", "", undefined]) {
+      const { ensureScreenshotCapturePermission, requests, checked } = load({ contains: () => false });
+      assert.equal(await ensureScreenshotCapturePermission(url), true, `capture allowed for ${url}`);
+      assert.equal(requests.length, 0, `no runtime origin request for ${url}`);
+      assert.equal(checked.length, 0, `no permission probe for ${url}`);
+    }
+  });
+
+  it("returns false when the user denies the origin prompt", async () => {
+    const { ensureScreenshotCapturePermission, requests } = load({ request: () => false });
+    assert.equal(await ensureScreenshotCapturePermission("https://example.com/"), false);
+    assert.deepEqual(requests, [{ origins: ["https://example.com/*"] }]);
+  });
+
+  it("returns false when chrome.permissions.request throws", async () => {
+    const { ensureScreenshotCapturePermission } = load({
+      request: () => {
+        throw new Error("no user activation");
+      },
+    });
+    assert.equal(await ensureScreenshotCapturePermission("https://example.com/"), false);
+  });
+
+  it("degrades to allowed when the permissions API is unavailable", async () => {
+    const fns = loadFunctions(SIDEPANEL, ["ensureScreenshotCapturePermission"], { chrome: {} });
+    assert.equal(await fns.ensureScreenshotCapturePermission("https://example.com/"), true);
+  });
+
+  it("keeps ensureTabHostPermission scoped to one origin and strict on bad URLs", async () => {
+    const { ensureTabHostPermission, requests } = load({ contains: () => false });
+    assert.equal(await ensureTabHostPermission("https://example.com/x"), true);
+    assert.deepEqual(requests, [{ origins: ["https://example.com/*"] }]);
+
+    const denied = load({ contains: () => false });
+    assert.equal(await denied.ensureTabHostPermission("chrome://settings"), false);
+    assert.equal(await denied.ensureTabHostPermission("not a url"), false);
+    assert.equal(await denied.ensureTabHostPermission(null), true, "no tab URL means nothing to gate");
+    assert.equal(denied.requests.length, 0);
+  });
+
+  it("never passes <all_urls> to chrome.permissions.request anywhere in sidepanel.js", () => {
+    const code = stripComments(SIDEPANEL);
+    assert.ok(!code.includes("<all_urls>"), "runtime code must not mention <all_urls>");
+    for (const match of code.matchAll(/chrome\.permissions\?*\??\.request\(([\s\S]{0,200}?)\)/g)) {
+      assert.ok(!match[1].includes("all_urls"));
+    }
+    assert.ok(code.includes("chrome.permissions.request({ origins: [originPattern] })"));
+  });
+
+  it("manifest keeps broad patterns optional-only and cookie/DNR permissions in place", () => {
+    const hostPermissions = MANIFEST.host_permissions || [];
+    assert.ok(!hostPermissions.includes("<all_urls>"));
+    assert.ok(!hostPermissions.some((pattern) => /^(\*|https?|file):\/\/[^/]*\/\*$/.test(pattern.replace("<all_urls>", "")) && pattern.includes("://*")),
+      "host_permissions must not contain origin wildcards");
+    for (const pattern of hostPermissions) {
+      assert.ok(
+        /^(https?:\/\/(127\.0\.0\.1|localhost)\/\*|https:\/\/[a-z0-9.-]+\/\*)$/.test(pattern),
+        `unexpected install-time host permission: ${pattern}`,
+      );
+    }
+
+    // MV3 requires a declared optional host permission for dynamic origin grants.
+    assert.ok(MANIFEST.optional_host_permissions.includes("<all_urls>"));
+    assert.ok(MANIFEST.permissions.includes("activeTab"));
+
+    // Embed-session support still needs these two; they are not screenshot permissions.
+    assert.ok(MANIFEST.permissions.includes("cookies"));
+    assert.ok(MANIFEST.permissions.includes("declarativeNetRequestWithHostAccess"));
+  });
+
+  it("documents why optional_host_permissions carries <all_urls>", () => {
+    assert.match(SIDEPANEL, /optional_host_permissions` in manifest\.json does list `<all_urls>`/);
+    assert.match(SIDEPANEL, /never needs `<all_urls>` and never asks for it/);
+  });
+});

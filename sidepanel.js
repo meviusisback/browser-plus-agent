@@ -2117,9 +2117,10 @@ async function captureScreenshotFromTab({ full = false } = {}) {
   state.capturingScreenshot = true;
   ui.captureScreenshotBtn?.classList.add("is-active");
   try {
-    // Request <all_urls> as the first await inside the click gesture before any
-    // refreshActiveTab() IPC roundtrip can drop user activation.
-    const captureGranted = await ensureScreenshotCapturePermission();
+    // Ask only for the active tab's own origin (never <all_urls>) as the first
+    // await inside the click gesture, before refreshActiveTab()'s IPC roundtrip
+    // can drop user activation. The cached active tab is re-verified below.
+    const captureGranted = await ensureScreenshotCapturePermission(state.activeTab?.url);
     if (!captureGranted) {
       toast("Screenshot permission needed — allow access or press Alt+Shift+S.", true);
       return;
@@ -3513,20 +3514,49 @@ async function requestOriginPermission(originPattern) {
   }
 }
 
-async function ensureScreenshotCapturePermission(_rawUrl) {
-  return requestOriginPermission("<all_urls>");
+/**
+ * The single-origin host pattern for an http(s) URL (`${origin}/*`), or "" when
+ * the URL is missing, unparsable, or on a non-http(s) scheme.
+ */
+function hostOriginPattern(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return `${parsed.origin}/*`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Host access for screenshotting the active tab (SC-1 / L2).
+ *
+ * `chrome.tabs.captureVisibleTab` is already covered by the `activeTab`
+ * permission in manifest.json for the tab the user invoked the extension on, so
+ * this path never needs `<all_urls>` and never asks for it: only the active tab's
+ * own origin is requested, and nothing at all when the tab has no http(s) origin
+ * (activeTab still allows the capture).
+ *
+ * `optional_host_permissions` in manifest.json does list `<all_urls>` (plus the
+ * `http://*` and `https://*` path wildcards). MV3 requires that: Chrome only
+ * permits `chrome.permissions.request({ origins })` for patterns matched by a
+ * declared optional host permission, so the broad declaration is the mechanism
+ * that makes per-origin dynamic grants possible. It grants zero origins at
+ * install time, and every runtime request below narrows it to exactly one
+ * origin. It is deliberately never listed in `host_permissions`.
+ */
+async function ensureScreenshotCapturePermission(rawUrl) {
+  if (!chrome.permissions?.contains || !chrome.permissions?.request) return true;
+  const pattern = hostOriginPattern(rawUrl);
+  if (!pattern) return true;
+  return requestOriginPermission(pattern);
 }
 
 async function ensureTabHostPermission(rawUrl) {
   if (!rawUrl || !chrome.permissions?.contains || !chrome.permissions?.request) return true;
-  let pattern = "";
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    pattern = `${parsed.origin}/*`;
-  } catch {
-    return false;
-  }
+  const pattern = hostOriginPattern(rawUrl);
+  if (!pattern) return false;
   return requestOriginPermission(pattern);
 }
 
