@@ -40,12 +40,17 @@ import {
   splitHermesModelArg,
 } from "./hermes-models.mjs";
 import {
+  SCREENSHOT_TMP_DIR,
   applyImagesToAgentSpec,
   attachImagesToOllamaMessages,
   attachImagesToOpenAiMessages,
   materializeBridgeImages,
   validateBridgeImages,
 } from "./screenshot-utils.mjs";
+import { createOpenCodeManager, streamOpenCodeServerChat } from "./opencode-client.mjs";
+import { createPersistentWorkerPool, makeWorkerConfigKey } from "./persistent-workers.mjs";
+import { CLI_STREAM_MODES, createCliStreamParser } from "./stream-parsers.mjs";
+import { createFastBrowseDiscoverer, createStaleWhileRevalidateCache } from "./discovery-helpers.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || process.env.BPA_BRIDGE_PORT || 4773);
@@ -217,6 +222,11 @@ function buildEnv() {
     PATH: merged.join(path.delimiter),
     NO_COLOR: "1",
     FORCE_COLOR: "0",
+    // Keep Python-based CLIs (browse relay helpers, MCP servers) from buffering stdout,
+    // which otherwise stalls streamed output behind a full pipe.
+    PYTHONUNBUFFERED: "1",
+    // Never let a spawned agent phone home for an update check on the first turn.
+    PI_OFFLINE: "1",
   };
   // Never leak bridge credentials into spawned agent or discovery child processes.
   delete env.BPA_BRIDGE_TOKEN;
@@ -251,18 +261,54 @@ function deleteRunIfSame(requestId, runEntry) {
   }
 }
 
-/** Short-lived discovery cache so opening the panel responds immediately. */
-let discoverCache = { at: 0, promise: null, data: null, gen: 0 };
-const DISCOVER_TTL_MS = 8000;
-const MIN_FORCE_DISCOVER_INTERVAL_MS = 2000;
+/** True for a user-initiated cancellation (never surfaced as an SSE error). */
+function isAbortError(error) {
+  return error?.name === "AbortError" || error?.code === "ABORT_ERR";
+}
 
 /** Managed background OpenCode server for warm, zero-cold-start runs (ephemeral port + ephemeral auth). */
-let opencodeServerUrl = "";
 const OPENCODE_BRIDGE_PASSWORD = crypto.randomBytes(24).toString("hex");
-let opencodeServerProc = null;
-let opencodeServerReady = false;
-let opencodeServerBoot = null;
-let opencodeServerWanted = false;
+
+/** Stale-while-revalidate discovery cache: a stale read answers instantly and refreshes behind the UI. */
+const MIN_FORCE_DISCOVER_INTERVAL_MS = 2000;
+const DISCOVER_TTL_MS = 5 * 60 * 1000;
+
+/** Fast HTTP-only Browse discoverer: a side-panel poll must never spawn `browse status --json`. */
+const browseDiscoverer = createFastBrowseDiscoverer({
+  probeHttp,
+  findBinary,
+  execAsync,
+  setupTtlMs: 5 * 60 * 1000,
+});
+
+const discoveryCache = createStaleWhileRevalidateCache({
+  ttlMs: DISCOVER_TTL_MS,
+  minForceIntervalMs: MIN_FORCE_DISCOVER_INTERVAL_MS,
+  fetcher: () => discoverAll(),
+});
+
+/** Background `opencode serve` lifecycle (adopts a healthy external :4096, else boots its own). */
+const openCodeManager = createOpenCodeManager({
+  findBinary,
+  probeHttp,
+  findFreePort,
+  buildServerEnv: () => ({
+    ...RUNTIME_ENV,
+    OPENCODE_SERVER_PASSWORD: OPENCODE_BRIDGE_PASSWORD,
+    OPENCODE_PASSWORD: OPENCODE_BRIDGE_PASSWORD,
+  }),
+  homeDir: HOME,
+  password: OPENCODE_BRIDGE_PASSWORD,
+  externalUrl: "http://127.0.0.1:4096",
+});
+
+/** Warm, persistent CLI workers (claude/pi/omp/agy/codex) so a follow-up turn skips cold start. */
+const workerPool = createPersistentWorkerPool({
+  findBinary,
+  buildChildEnv: () => buildChildEnv({ includeOpenCodePassword: false }),
+  homeDir: HOME,
+  screenshotTmpDir: SCREENSHOT_TMP_DIR,
+});
 
 /** Track the currently preloaded agent so switching agents closes the previous one. */
 let currentWarmed = { agentId: "", model: "", ollamaUrl: "" };
@@ -280,21 +326,6 @@ function findFreePort() {
   });
 }
 
-function stopOpenCodeServer() {
-  opencodeServerWanted = false;
-  const proc = opencodeServerProc;
-  opencodeServerProc = null;
-  opencodeServerReady = false;
-  opencodeServerUrl = "";
-  if (proc) {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
 async function unloadOllamaModel(model) {
   if (!model) return;
   await fetch(`${OLLAMA_BASE_URL}/api/generate`, {
@@ -305,12 +336,23 @@ async function unloadOllamaModel(model) {
   }).catch(() => {});
 }
 
-async function cooldownPreviousAgent(nextAgentId, nextModel = "") {
+/** Single source of truth for Ollama context normalisation (warmup + chat must match). */
+function normalizeOllamaNumCtx(rawCtx) {
+  const value = Number(rawCtx);
+  return Number.isFinite(value) && value > 0
+    ? Math.max(2048, Math.min(262144, Math.round(value)))
+    : 16384;
+}
+
+/**
+ * Cool down the previously warmed agent (server / VRAM / warm CLI workers) when the
+ * panel switches to a different agent, model or config.
+ */
+async function cooldownPreviousAgent(nextAgentId, nextModel = "", nextConfigKey = "") {
   const prev = currentWarmed;
-  if (!prev.agentId) return;
 
   if (prev.agentId === "opencode" && nextAgentId !== "opencode") {
-    stopOpenCodeServer();
+    openCodeManager.stop();
   }
 
   if (
@@ -320,80 +362,9 @@ async function cooldownPreviousAgent(nextAgentId, nextModel = "") {
   ) {
     await unloadOllamaModel(prev.model);
   }
-}
 
-async function ensureOpenCodeServer() {
-  opencodeServerWanted = true;
-  if (opencodeServerReady && opencodeServerProc && opencodeServerUrl) return true;
-  if (opencodeServerBoot) return opencodeServerBoot;
-
-  const bin = findBinary(["opencode"]);
-  if (!bin) return false;
-
-  opencodeServerBoot = (async () => {
-    try {
-      const port = await findFreePort();
-      if (!opencodeServerWanted) return false;
-      const targetUrl = `http://127.0.0.1:${port}`;
-      const serverEnv = {
-        ...RUNTIME_ENV,
-        OPENCODE_SERVER_PASSWORD: OPENCODE_BRIDGE_PASSWORD,
-        OPENCODE_PASSWORD: OPENCODE_BRIDGE_PASSWORD,
-      };
-
-      const proc = spawn(
-        bin,
-        ["serve", "--hostname", "127.0.0.1", "--port", port],
-        {
-          cwd: HOME,
-          env: serverEnv,
-          stdio: "ignore",
-        },
-      );
-      opencodeServerProc = proc;
-      proc.on("exit", () => {
-        if (opencodeServerProc === proc) {
-          opencodeServerProc = null;
-          opencodeServerReady = false;
-          opencodeServerUrl = "";
-        }
-      });
-
-      const deadline = Date.now() + 4500;
-      while (Date.now() < deadline) {
-        if (!opencodeServerWanted || opencodeServerProc !== proc) {
-          try {
-            proc.kill("SIGTERM");
-          } catch {
-            /* ignore */
-          }
-          return false;
-        }
-        const probe = await probeHttp(`${targetUrl}/global/health`, 400);
-        if (probe.reachable) {
-          if (!opencodeServerWanted || opencodeServerProc !== proc) {
-            try {
-              proc.kill("SIGTERM");
-            } catch {
-              /* ignore */
-            }
-            return false;
-          }
-          opencodeServerUrl = targetUrl;
-          opencodeServerReady = true;
-          return true;
-        }
-        await new Promise((r) => setTimeout(r, 200));
-      }
-    } catch {
-      /* ignore warmup failure; standalone cold run still works */
-    } finally {
-      opencodeServerBoot = null;
-    }
-    return false;
-  })();
-
-  return opencodeServerBoot;
+  // Reap idle CLI workers that no longer match the agent/config we keep warm.
+  workerPool.cooldownExcept(nextAgentId, nextConfigKey);
 }
 
 function warmupAgent(params) {
@@ -405,7 +376,27 @@ function warmupAgent(params) {
   return run;
 }
 
-async function runWarmupAgent({ agentId, model }) {
+/** Defensive, non-throwing warmup input sanitizers: a bad warmup must never 500 the panel. */
+function cleanWarmupModel(raw) {
+  const value = String(raw || "").trim();
+  if (!value || value.startsWith("-") || !SAFE_MODEL_RE.test(value)) return "";
+  return value;
+}
+
+function cleanWarmupProfile(agentId, raw) {
+  const value = String(raw || "").trim();
+  if (!value || !PROFILE_SUPPORTED_AGENTS.has(agentId)) return "";
+  if (value.startsWith("-") || !SAFE_PROFILE_RE.test(value)) return "";
+  return value;
+}
+
+function cleanWarmupReasoning(agentId, raw) {
+  const value = String(raw || "").trim().toLowerCase();
+  const allowed = REASONING_LEVELS[agentId] || [];
+  return value && allowed.includes(value) ? value : "";
+}
+
+async function runWarmupAgent({ agentId, model, profile, reasoning, ollamaNumCtx }) {
   const nextAgentId = String(agentId || "").trim();
 
   // Always make sure browse relay is alive if browse is installed.
@@ -416,36 +407,54 @@ async function runWarmupAgent({ agentId, model }) {
   }
 
   if (!nextAgentId) {
-    await cooldownPreviousAgent("");
+    // Panel switched to an embed view or closed: release every warm runtime.
+    await cooldownPreviousAgent("", "", "");
+    openCodeManager.stop();
+    // `cooldownExcept("", "")` keeps everything by design, so reap idle workers explicitly.
+    workerPool.cooldownExcept("", "");
+    void workerPool.shutdownAll().catch(() => {});
     currentWarmed = { agentId: "", model: "", ollamaUrl: "" };
     return { ok: true, agentId: "", warm: false, mode: "closed" };
   }
 
   if (nextAgentId === "opencode") {
-    await cooldownPreviousAgent("opencode");
-    const ready = await ensureOpenCodeServer();
+    await cooldownPreviousAgent("opencode", "", "");
+    const oc = await openCodeManager.ensureReady().catch(() => ({ ready: false, managed: false }));
     currentWarmed = { agentId: "opencode", model: "", ollamaUrl: "" };
-    return { ok: true, agentId: "opencode", warm: ready, mode: ready ? "server" : "cold" };
+    return {
+      ok: true,
+      agentId: "opencode",
+      warm: Boolean(oc?.ready),
+      mode: oc?.ready ? (oc.managed ? "server" : "external-server") : "cold",
+    };
   }
 
   if (nextAgentId === "ollama") {
-    let targetModel = String(model || "").trim();
+    let targetModel = cleanWarmupModel(model);
     if (!targetModel) {
       const tags = await probeHttp(`${OLLAMA_BASE_URL}/api/tags`, 1200);
       if (tags.reachable) {
         try {
-          targetModel = JSON.parse(tags.text)?.models?.[0]?.name || "";
+          targetModel = String(JSON.parse(tags.text)?.models?.[0]?.name || "");
         } catch {
           targetModel = "";
         }
       }
     }
-    await cooldownPreviousAgent("ollama", targetModel);
+    // Preload with the same num_ctx the first chat turn will ask for, so that turn
+    // does not trigger a VRAM reload.
+    const numCtx = normalizeOllamaNumCtx(ollamaNumCtx);
+    await cooldownPreviousAgent("ollama", targetModel, "");
     if (targetModel) {
       fetch(`${OLLAMA_BASE_URL}/api/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: targetModel, prompt: "", keep_alive: "10m" }),
+        body: JSON.stringify({
+          model: targetModel,
+          prompt: "",
+          keep_alive: "10m",
+          options: { num_ctx: numCtx },
+        }),
         redirect: "manual",
       }).catch(() => {});
     }
@@ -454,7 +463,7 @@ async function runWarmupAgent({ agentId, model }) {
   }
 
   if (nextAgentId === "llamacpp") {
-    await cooldownPreviousAgent("llamacpp", model || "");
+    await cooldownPreviousAgent("llamacpp", String(model || ""), "");
     const probe = await probeHttp(`${LLAMACPP_BASE_URL}/v1/models`, 1200);
     let targetModel = String(model || "").trim();
     if (!targetModel && probe.reachable) {
@@ -469,7 +478,38 @@ async function runWarmupAgent({ agentId, model }) {
     return { ok: true, agentId: "llamacpp", warm: probe.reachable, model: targetModel, mode: "server" };
   }
 
-  await cooldownPreviousAgent(nextAgentId, model || "");
+  // Persistent-worker agents (claude/pi/omp/agy/codex): boot one warm worker now so the
+  // first real turn streams immediately instead of paying the CLI cold start.
+  if (workerPool.supports(nextAgentId)) {
+    const cleanModel = cleanWarmupModel(model);
+    const cleanProfile = cleanWarmupProfile(nextAgentId, profile);
+    const cleanReasoning = cleanWarmupReasoning(nextAgentId, reasoning);
+    await cooldownPreviousAgent(
+      nextAgentId,
+      "",
+      makeWorkerConfigKey(nextAgentId, cleanModel, cleanProfile, cleanReasoning),
+    );
+    currentWarmed = { agentId: nextAgentId, model: cleanModel, ollamaUrl: "" };
+    try {
+      const warm = await workerPool.warmup({
+        agentId: nextAgentId,
+        model: cleanModel,
+        profile: cleanProfile,
+        reasoning: cleanReasoning,
+      });
+      return {
+        ok: true,
+        agentId: nextAgentId,
+        warm: Boolean(warm?.warm),
+        mode: warm?.warm ? warm.mode || "worker" : "cold",
+      };
+    } catch {
+      // A warmup must never fail the request: the first turn degrades to a one-shot CLI run.
+      return { ok: true, agentId: nextAgentId, warm: false, mode: "cold" };
+    }
+  }
+
+  await cooldownPreviousAgent(nextAgentId, String(model || ""), makeWorkerConfigKey(nextAgentId, "", "", ""));
   currentWarmed = { agentId: nextAgentId, model: String(model || "").trim(), ollamaUrl: "" };
   return { ok: true, agentId: nextAgentId, warm: true, mode: "relay" };
 }
@@ -683,64 +723,13 @@ function fileMentionsBrowse(filePath) {
   }
 }
 
+/**
+ * Full Browse discovery (CLI setup + live relay), used by `/api/discover`.
+ * The side-panel poll path calls `browseDiscoverer.discover({ includeCliSetup: false })`
+ * directly so a 1-4s poll never spawns `browse status --json`.
+ */
 async function discoverBrowse() {
-  const executable = findBinary(["browse", "opencode-browse"]);
-  const relayProbe = await probeHttp("http://127.0.0.1:19988/status", 1200);
-
-  if (!executable) {
-    return {
-      installed: false,
-      version: null,
-      executable: null,
-      relayRunning: relayProbe.reachable,
-      relayEndpoint: "http://127.0.0.1:19988",
-      extensionConnected: false,
-      browsers: [],
-      tabs: [],
-      configuredAgents: [],
-      nextStep: "Install browse CLI and pair the browser extension.",
-    };
-  }
-
-  const res = await execAsync(executable, ["status", "--json"], { timeout: 5000 });
-  let parsed = null;
-  try {
-    parsed = JSON.parse(res.stdout);
-  } catch {
-    parsed = null;
-  }
-
-  const configuredAgents = Array.isArray(parsed?.setup?.agents) ? parsed.setup.agents : [];
-
-  return {
-    installed: Boolean(parsed?.setup?.installed ?? true),
-    version: parsed?.setup?.version || parsed?.relay?.version || null,
-    executable: parsed?.setup?.executable || executable,
-    relayRunning: Boolean(parsed?.relay?.endpoint || relayProbe.reachable),
-    relayEndpoint: parsed?.relay?.endpoint || "http://127.0.0.1:19988",
-    extensionConnected: Boolean(parsed?.extension?.connected || parsed?.connected),
-    browsers: Array.isArray(parsed?.extension?.browsers)
-      ? parsed.extension.browsers.map((b) => ({
-          id: b.id,
-          name: b.name,
-          connected: Boolean(b.connected),
-          tabs: b.tabs ?? 0,
-        }))
-      : [],
-    tabs: Array.isArray(parsed?.tabs)
-      ? parsed.tabs.map((t) => ({
-          id: t.tab ?? t.id ?? t.tabId ?? null,
-          url: t.url || "",
-          title: t.title || "",
-          lent: Boolean(t.lent),
-          owner: t.owner || "",
-          lastUsed: t.lastUsed || "",
-          busy: Boolean(t.busy),
-        }))
-      : [],
-    configuredAgents,
-    nextStep: parsed?.nextStep || null,
-  };
+  return browseDiscoverer.discover({ includeCliSetup: true });
 }
 
 const REASONING_LEVELS = {
@@ -1272,32 +1261,12 @@ async function sendSseWithBackpressure(res, event, data) {
   });
 }
 
+/**
+ * Discovery for the panel: stale-while-revalidate. A stale read answers instantly and
+ * refreshes in the background; only the very first call (or an explicit refresh) waits.
+ */
 async function getDiscovery({ force = false } = {}) {
-  const now = Date.now();
-  if (discoverCache.promise) return discoverCache.promise;
-  if (discoverCache.data) {
-    const age = now - discoverCache.at;
-    if (!force && age < DISCOVER_TTL_MS) return discoverCache.data;
-    if (force && age < MIN_FORCE_DISCOVER_INTERVAL_MS) return discoverCache.data;
-  }
-
-  const gen = (discoverCache.gen || 0) + 1;
-  discoverCache.gen = gen;
-  const inflight = discoverAll()
-    .then((data) => {
-      if (discoverCache.gen === gen) {
-        discoverCache = { at: Date.now(), promise: null, data, gen };
-      }
-      return data;
-    })
-    .catch((err) => {
-      if (discoverCache.gen === gen) {
-        discoverCache.promise = null;
-      }
-      throw err;
-    });
-  discoverCache.promise = inflight;
-  return inflight;
+  return discoveryCache.get({ force });
 }
 
 const ALLOWED_BROWSE_AGENTS = new Set(AGENT_DEFS.map((d) => d.browseKey).filter(Boolean));
@@ -1359,20 +1328,15 @@ function validateCliArgs(agentId, { message, sessionId, model, reasoning, profil
   };
 }
 
-function buildAgentCommand(agentId, { message, sessionId, model, reasoning, profile, useOpenCodeServer = false }) {
+function buildAgentCommand(agentId, { message, sessionId, model, reasoning, profile }) {
   const safe = validateCliArgs(agentId, { message, sessionId, model, reasoning, profile });
   const { effort } = safe;
   switch (agentId) {
     case "opencode": {
       const bin = findBinary(["opencode"]);
       if (!bin) throw new Error("OpenCode CLI not found on this machine.");
-      const args = ["run"];
-      if (useOpenCodeServer && opencodeServerUrl) {
-        args.push("--server", opencodeServerUrl);
-      } else {
-        args.push("--standalone");
-      }
-      args.push("--format", "json");
+      // One-shot fallback only: the warm path streams from the HTTP server instead.
+      const args = ["run", "--standalone", "--format", "json"];
       if (safe.sessionId && safe.sessionId.startsWith("ses")) {
         args.push("--session", safe.sessionId);
       }
@@ -1392,10 +1356,10 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
       const bin = findBinary(["hermes"]);
       if (!bin) throw new Error("Hermes CLI not found on this machine.");
       // Pass prompt over stdin (`--query-file -`) so it stays out of process argv.
-      // `--profile` must precede the `chat` subcommand.
+      // `--profile` must precede the `chat` subcommand. `--format stream-json` streams deltas.
       const args = [];
       if (safe.profile) args.push("--profile", safe.profile);
-      args.push("chat", "--query-file", "-", "--oneshot", "-Q");
+      args.push("chat", "--query-file", "-", "--oneshot", "-Q", "--format", "stream-json");
       if (safe.sessionId) args.push("--resume", safe.sessionId);
       if (safe.model) {
         const resolved = splitHermesModelArg(safe.model, getKnownHermesProviders());
@@ -1403,34 +1367,40 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
         if (resolved.model) args.push("-m", resolved.model);
       }
       if (effort) args.push("--reasoning", effort === "max" ? "high" : effort);
-      return { bin, args, stdin: safe.message, mode: "text", sessionMode: "discovered" };
+      return { bin, args, stdin: safe.message, mode: "hermes-stream-json", sessionMode: "discovered" };
     }
     case "pi": {
       const bin = findBinary(["pi"]);
       if (!bin) throw new Error("Pi CLI not found on this machine.");
-      const args = ["--print"];
+      const args = ["--print", "--mode", "json"];
       if (safe.sessionId) args.push("--continue");
       if (safe.model) args.push("--model", safe.model);
       if (effort) args.push("--thinking", effort);
       args.push("--", safe.message);
-      return { bin, args, mode: "text", sessionMode: "boolean" };
+      return { bin, args, mode: "pi-json", sessionMode: "boolean" };
     }
     case "omp": {
       const bin = findBinary(["omp"]);
       if (!bin) throw new Error("OMP CLI not found on this machine.");
-      const args = ["-p"];
+      const args = ["-p", "--mode=json"];
       if (safe.profile) args.push(`--profile=${safe.profile}`);
       if (safe.sessionId) args.push("-c");
       if (safe.model) args.push(`--model=${safe.model}`);
       if (effort) args.push(`--thinking=${effort}`);
       args.push("--", safe.message);
-      return { bin, args, mode: "text", sessionMode: "boolean" };
+      return { bin, args, mode: "pi-json", sessionMode: "boolean" };
     }
     case "claude": {
       const bin = findBinary(["claude"]);
       if (!bin) throw new Error("Claude Code CLI not found on this machine.");
       // `-p` reads the prompt from piped stdin so it stays out of process argv.
-      const args = ["-p", "--output-format", "stream-json", "--verbose"];
+      const args = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--verbose",
+      ];
       if (safe.profile) args.push("--agent", safe.profile);
       if (safe.sessionId) args.push("--resume", safe.sessionId);
       if (safe.model) args.push("--model", safe.model);
@@ -1446,20 +1416,28 @@ function buildAgentCommand(agentId, { message, sessionId, model, reasoning, prof
       const profileOpt = safe.profile ? ["-p", safe.profile] : [];
       // `-` reads the prompt from stdin (documented for both `exec` and `exec resume`).
       const args = safe.sessionId
-        ? [...profileOpt, "exec", "resume", "--last", ...reasoningOpt, "-"]
-        : [...profileOpt, "exec", "--skip-git-repo-check", ...reasoningOpt, ...(safe.model ? ["-m", safe.model] : []), "-"];
-      return { bin, args, stdin: safe.message, mode: "text", sessionMode: "boolean" };
+        ? [...profileOpt, "exec", "resume", "--last", ...reasoningOpt, "--json", "-"]
+        : [
+            ...profileOpt,
+            "exec",
+            "--skip-git-repo-check",
+            ...reasoningOpt,
+            ...(safe.model ? ["-m", safe.model] : []),
+            "--json",
+            "-",
+          ];
+      return { bin, args, stdin: safe.message, mode: "codex-jsonl", sessionMode: "discovered" };
     }
     case "agy": {
       const bin = findBinary(["agy"]);
       if (!bin) throw new Error("Antigravity CLI (`agy`) not found on this machine.");
       // Run under agy's own approval gate, never an auto-approval mode (`--mode auto`).
-      const args = ["-p", safe.message, "--output-format", "text"];
+      const args = ["-p", safe.message, "--output-format", "stream-json"];
       if (safe.profile) args.push("--agent", safe.profile);
       if (safe.sessionId) args.push("--continue");
       if (safe.model) args.push("--model", safe.model);
       if (effort) args.push("--effort", effort);
-      return { bin, args, mode: "text", sessionMode: "boolean" };
+      return { bin, args, mode: "agy-stream-json", sessionMode: "boolean" };
     }
     case "gemini": {
       const bin = findBinary(["gemini"]);
@@ -1505,10 +1483,7 @@ async function handleOllamaChat(req, res, body, requestId, runEntry, imageFiles 
       : [{ role: "user", content: body.message }];
     const messages = attachImagesToOllamaMessages(baseMessages, imageFiles);
 
-    const rawCtx = Number(body.ollamaNumCtx);
-    const numCtx = Number.isFinite(rawCtx) && rawCtx > 0
-      ? Math.max(2048, Math.min(262144, Math.round(rawCtx)))
-      : 16384;
+    const numCtx = normalizeOllamaNumCtx(body.ollamaNumCtx);
 
     const upstream = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
       method: "POST",
@@ -1700,38 +1675,224 @@ async function handleChat(req, res, body) {
     return;
   }
 
-  const useOpenCodeServer =
-    agentId === "opencode" && Boolean(opencodeServerReady && opencodeServerProc && opencodeServerUrl);
+  // -------------------------------------------------------------------------
+  // Streaming transports, warmest first:
+  //   1. OpenCode HTTP/SSE against the (managed) server
+  //   2. persistent warm CLI worker (claude/pi/omp/agy/codex)
+  //   3. one-shot CLI spawn (always available)
+  // A warmer transport that fails *before* emitting any text silently falls
+  // through to the next one, so the user always gets a stream.
+  // -------------------------------------------------------------------------
+  const safeMessage = message;
+  const rawSessionId = String(body.sessionId || "").trim();
+  let materialized = null;
+  let startSent = false;
+  let emittedAnyText = false;
+  let discoveredSessionId = "";
+
+  /** Delete materialized attachments (idempotent). */
+  const imageCleanup = () => {
+    if (materialized) {
+      materialized.cleanup();
+      materialized = null;
+    }
+  };
+
+  /** Attachments gone + run unregistered (idempotent). */
+  const releaseRun = () => {
+    imageCleanup();
+    deleteRunIfSame(requestId, runEntry);
+  };
+
+  /** `start` is sent exactly once, whichever transport ends up doing the work. */
+  const sendStartOnce = (extra = {}) => {
+    if (startSent) return;
+    startSent = true;
+    sendSse(res, "start", { requestId, agentId, ...extra });
+  };
+
+  const failRun = (text) => {
+    releaseRun();
+    sendSse(res, "error", { message: text });
+    if (!res.writableEnded) res.end();
+  };
+
+  const safeInput = {
+    message: safeMessage,
+    sessionId: rawSessionId,
+    model: body.model || "",
+    reasoning: body.reasoning || "",
+    profile: body.profile || "",
+  };
+
+  // --- 1. OpenCode over the HTTP/SSE server ---------------------------------
+  if (agentId === "opencode") {
+    let openCodeImages;
+    try {
+      // Validate *before* touching the server: bad args or images must never
+      // reach a subprocess, and must not allocate a port or a session.
+      validateCliArgs("opencode", safeInput);
+      openCodeImages = validateBridgeImages(body.images);
+    } catch (error) {
+      failRun(error.message);
+      return;
+    }
+
+    const oc = await openCodeManager
+      .getReadyOrAwait({ maxWaitMs: 4500 })
+      .catch(() => ({ ready: false, url: "", password: "", managed: false }));
+
+    if (oc?.ready) {
+      const controller = new AbortController();
+      const onTransportClose = () => {
+        if (!res.writableEnded) controller.abort();
+      };
+      req.on("close", onTransportClose);
+      res.on("close", onTransportClose);
+
+      runEntry.abort = () => {
+        controller.abort();
+        releaseRun();
+        if (!res.writableEnded) res.end();
+      };
+
+      sendStartOnce({ transport: oc.managed ? "server-sse" : "external-sse" });
+
+      try {
+        const result = await streamOpenCodeServerChat({
+          baseUrl: oc.url,
+          password: oc.password || "",
+          message: safeMessage,
+          sessionId: rawSessionId,
+          model: safeInput.model,
+          reasoning: safeInput.reasoning,
+          profile: safeInput.profile,
+          imageFiles: openCodeImages,
+          signal: controller.signal,
+          onSessionId: (sessionId) => {
+            if (sessionId) discoveredSessionId = sessionId;
+          },
+          onDelta: (text) => {
+            if (!text) return;
+            emittedAnyText = true;
+            void sendSseWithBackpressure(res, "delta", { text });
+          },
+          onStatus: (text) => {
+            sendSse(res, "status", { text });
+          },
+        });
+        if (result?.sessionId) discoveredSessionId = result.sessionId;
+        releaseRun();
+        sendSse(res, "done", { sessionId: discoveredSessionId, exitCode: 0 });
+        if (!res.writableEnded) res.end();
+        return;
+      } catch (error) {
+        req.off("close", onTransportClose);
+        res.off("close", onTransportClose);
+        if (isAbortError(error) || controller.signal.aborted) {
+          releaseRun();
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (emittedAnyText) {
+          failRun(error?.message || String(error));
+          return;
+        }
+        // Nothing reached the user yet: fall through to the one-shot CLI.
+      }
+    }
+  }
+
+  // --- 2. Persistent warm CLI worker ----------------------------------------
+  if (workerPool.supports(agentId)) {
+    let safeArgs;
+    try {
+      safeArgs = validateCliArgs(agentId, safeInput);
+      materialized = materializeBridgeImages(body.images);
+    } catch (error) {
+      failRun(error.message);
+      return;
+    }
+
+    const controller = new AbortController();
+    const onTransportClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    req.on("close", onTransportClose);
+    res.on("close", onTransportClose);
+
+    runEntry.abort = () => {
+      controller.abort();
+      releaseRun();
+      if (!res.writableEnded) res.end();
+    };
+
+    sendStartOnce();
+
+    try {
+      const turn = await workerPool.runTurn({
+        agentId,
+        message: safeArgs.message,
+        sessionId: safeArgs.sessionId,
+        model: safeArgs.model,
+        reasoning: safeArgs.effort,
+        profile: safeArgs.profile,
+        imageFiles: materialized.files,
+        requestId,
+        signal: controller.signal,
+        onSessionId: (sessionId) => {
+          if (sessionId) discoveredSessionId = sessionId;
+        },
+        onDelta: (text) => {
+          if (!text) return;
+          emittedAnyText = true;
+          void sendSseWithBackpressure(res, "delta", { text });
+        },
+        onStatus: (text) => {
+          sendSse(res, "status", { text });
+        },
+      });
+      if (turn?.sessionId) discoveredSessionId = turn.sessionId;
+      releaseRun();
+      sendSse(res, "done", { sessionId: discoveredSessionId, exitCode: 0 });
+      if (!res.writableEnded) res.end();
+      return;
+    } catch (error) {
+      req.off("close", onTransportClose);
+      res.off("close", onTransportClose);
+      if (isAbortError(error) || controller.signal.aborted) {
+        releaseRun();
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (emittedAnyText || !error?.fallbackToOneShot) {
+        failRun(error?.message || String(error));
+        return;
+      }
+      // The worker could not serve this turn: keep the materialized images and
+      // fall through to the one-shot spawn below (without a second `start`).
+    }
+  }
+
+  // --- 3. One-shot CLI spawn (cold fallback) --------------------------------
   let spec;
-  let imageCleanup = () => {};
   try {
-    spec = buildAgentCommand(agentId, {
-      message,
-      sessionId: body.sessionId || "",
-      model: body.model || "",
-      reasoning: body.reasoning || "",
-      profile: body.profile || "",
-      useOpenCodeServer,
-    });
-    const materialized = materializeBridgeImages(body.images);
-    imageCleanup = materialized.cleanup;
+    spec = buildAgentCommand(agentId, safeInput);
+    if (!materialized) materialized = materializeBridgeImages(body.images);
     if (materialized.files.length > 0) {
       spec = applyImagesToAgentSpec(agentId, spec, materialized.files, {
-        hasSession: Boolean(String(body.sessionId || "").trim()),
+        hasSession: Boolean(rawSessionId),
         tmpDir: materialized.tmpDir,
       });
     }
   } catch (error) {
-    imageCleanup();
-    deleteRunIfSame(requestId, runEntry);
-    sendSse(res, "error", { message: error.message });
-    res.end();
+    failRun(error.message);
     return;
   }
 
   // Never accept cwd from HTTP request bodies.
   const cwd = HOME;
-  const childEnv = buildChildEnv({ includeOpenCodePassword: useOpenCodeServer });
+  const childEnv = buildChildEnv({ includeOpenCodePassword: false });
   const hasStdin = typeof spec.stdin === "string";
   let child;
   try {
@@ -1804,21 +1965,21 @@ async function handleChat(req, res, body) {
   req.on("close", handleAbortClose);
   res.on("close", handleAbortClose);
 
-  sendSse(res, "start", { requestId, agentId });
+  sendStartOnce();
 
-  let discoveredSessionId =
-    spec.sessionMode === "boolean"
-      ? body.sessionId || requestId
-      : spec.sessionMode === "discovered"
-        ? body.sessionId || ""
-        : "";
+  if (!discoveredSessionId) {
+    discoveredSessionId =
+      spec.sessionMode === "boolean"
+        ? rawSessionId || requestId
+        : spec.sessionMode === "discovered"
+          ? rawSessionId || ""
+          : "";
+  }
   if (agentId === "opencode" && !discoveredSessionId.startsWith("ses")) {
     discoveredSessionId = "";
   }
   const MAX_STDERR_CHARS = 256 * 1024;
   const MAX_LINE_BUFFER_CHARS = 1024 * 1024;
-  let emittedAnyText = false;
-  let lastEmittedEndedWithSpace = true;
   let lineBuffer = "";
   let skippingOversizedLine = false;
   let stderrText = "";
@@ -1841,55 +2002,30 @@ async function handleChat(req, res, body) {
     }
   }
 
-  function processJsonLine(line) {
-    if (!line.trim()) return;
-    try {
-      const ev = JSON.parse(line);
-      if (spec.mode === "claude-stream-json") {
-        if (ev.session_id) discoveredSessionId = ev.session_id;
-        if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
-          for (const block of ev.message.content) {
-            if (block.type === "text" && block.text) {
-              emittedAnyText = true;
-              writeChildSse("delta", { text: block.text });
-            } else if (block.type === "tool_use" && block.name) {
-              writeChildSse("status", { text: `Using tool: ${block.name}` });
-            }
-          }
-        } else if (ev.type === "result" && ev.result && !emittedAnyText) {
+  // One NDJSON parser per known CLI vocabulary; unknown modes stay raw text.
+  const usesStructuredStream = CLI_STREAM_MODES.includes(spec.mode);
+  const cliParser = usesStructuredStream
+    ? createCliStreamParser(spec.mode, {
+        onDelta: (text) => {
+          if (!text) return;
           emittedAnyText = true;
-          writeChildSse("delta", { text: String(ev.result) });
-        }
-      } else if (spec.mode === "opencode-json") {
-        const sid = ev.sessionID || ev.part?.sessionID;
-        if (typeof sid === "string" && sid.startsWith("ses")) {
-          discoveredSessionId = sid;
-        }
-        if (ev.type === "text" && ev.part?.text) {
-          const chunkText = String(ev.part.text);
-          const prefix =
-            emittedAnyText && !lastEmittedEndedWithSpace && !/^\s/.test(chunkText) ? "\n\n" : "";
-          emittedAnyText = true;
-          lastEmittedEndedWithSpace = /\s$/.test(chunkText);
-          writeChildSse("delta", { text: prefix + chunkText });
-        } else if (ev.type === "tool_use") {
-          const toolName = ev.part?.tool || ev.part?.state?.title || ev.part?.name;
-          if (toolName) {
-            writeChildSse("status", { text: `Using tool: ${toolName}` });
-          }
-        } else if (ev.type === "error") {
-          const msg = ev.error?.data?.message || ev.error?.message || ev.message;
-          if (msg) appendStderr((stderrText ? "\n" : "") + String(msg));
-        }
-      }
-    } catch {
-      /* ignore non-JSON debug line */
-    }
-  }
+          writeChildSse("delta", { text });
+        },
+        onStatus: (text) => {
+          if (text) writeChildSse("status", { text });
+        },
+        onSessionId: (sessionId) => {
+          if (sessionId) discoveredSessionId = sessionId;
+        },
+        onErrorText: (text) => {
+          if (text) appendStderr((stderrText ? "\n" : "") + String(text));
+        },
+      })
+    : null;
 
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
-    if (spec.mode === "claude-stream-json" || spec.mode === "opencode-json") {
+    if (usesStructuredStream) {
       let data = chunk;
       if (skippingOversizedLine) {
         const nlIdx = data.indexOf("\n");
@@ -1903,7 +2039,7 @@ async function handleChat(req, res, body) {
       lineBuffer = lines.pop() || "";
       for (const line of lines) {
         if (line.length <= MAX_LINE_BUFFER_CHARS) {
-          processJsonLine(line);
+          cliParser.pushLine(line);
         }
       }
       if (lineBuffer.length > MAX_LINE_BUFFER_CHARS) {
@@ -1932,9 +2068,12 @@ async function handleChat(req, res, body) {
   child.on("close", (code) => {
     imageCleanup();
     deleteRunIfSame(requestId, runEntry);
-    if ((spec.mode === "claude-stream-json" || spec.mode === "opencode-json") && !skippingOversizedLine && lineBuffer.trim()) {
-      processJsonLine(lineBuffer);
-      lineBuffer = "";
+    if (usesStructuredStream) {
+      if (!skippingOversizedLine && lineBuffer.trim()) {
+        cliParser.pushLine(lineBuffer);
+        lineBuffer = "";
+      }
+      if (cliParser.getState().emittedAnyText) emittedAnyText = true;
     }
     if (code !== 0 && !emittedAnyText) {
       const detail = stripAnsi(stderrText).trim().slice(-500) || `${agentId} exited with code ${code}`;
@@ -2107,7 +2246,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/browse/status") {
-      const browse = await discoverBrowse();
+      // Fast relay poll: HTTP only, zero subprocess spawns (the panel polls every 1-4s).
+      const browse = await browseDiscoverer.discover({ includeCliSetup: false });
       sendJson(req, res, 200, { ok: true, browse });
       return;
     }
@@ -2132,7 +2272,10 @@ const server = http.createServer(async (req, res) => {
         args = ["install", "-a", agentKey, "--no-open", "--no-wait"];
       }
       const result = await execAsync(bin, args, { timeout: 15000 });
-      const browse = await discoverBrowse();
+      // Setup state just changed: drop both caches so the next read is genuinely fresh.
+      browseDiscoverer.invalidateSetup();
+      discoveryCache.invalidate();
+      const browse = await browseDiscoverer.discover({ includeCliSetup: true, forceCli: true });
       sendJson(req, res, result.ok ? 200 : 500, {
         ok: result.ok,
         stdout: result.stdout.trim(),
@@ -2210,8 +2353,15 @@ if (process.platform !== "win32") {
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
+    // Release every warm runtime we own: the managed OpenCode server and all
+    // persistent CLI workers. Never leave orphaned child processes behind.
     try {
-      opencodeServerProc?.kill("SIGTERM");
+      openCodeManager.stop();
+    } catch {
+      /* ignore */
+    }
+    try {
+      void workerPool.shutdownAll().catch(() => {});
     } catch {
       /* ignore */
     }

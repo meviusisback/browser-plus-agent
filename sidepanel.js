@@ -207,6 +207,10 @@ const state = {
   embedPort: null,
   agentRunPort: null,
   probeTimer: 0,
+  warmupSignature: "",
+  warmupAt: 0,
+  renderFrame: 0,
+  renderFrameIsRaf: false,
   browsePollTimer: 0,
   runBrowsePollTimer: 0,
   agentRunHeartbeatTimer: 0,
@@ -732,6 +736,9 @@ async function applyMode() {
     ui.frame.dataset.url = "";
     if (ui.frame.src && ui.frame.src !== "about:blank") ui.frame.src = "about:blank";
     ui.offline.hidden = true;
+    // Fire warmup immediately so the bridge can pre-spawn the CLI worker while
+    // backend discovery (/api/discover) is still in flight.
+    warmupActiveAgent({ eager: true });
     renderAgentSelect();
     renderTabContext();
     renderMessages();
@@ -1071,18 +1078,60 @@ function getEffectiveActiveAgentId() {
   return agents[0]?.id || "opencode";
 }
 
-function warmupActiveAgent() {
-  if (!state.bridgeOnline) return;
+const WARMUP_DEDUPE_MS = 5000;
+
+/**
+ * Resolve which CLI/local agent should be pre-warmed, or "" for direct backends.
+ * `eager` mode runs before discovery finishes, so it trusts the saved agent ids
+ * instead of the (not yet probed) availability list.
+ */
+function resolveWarmupAgentId({ eager = false } = {}) {
+  if (state.settings.mode !== "native") return "";
+  const activeId = eager
+    ? state.settings.activeAgent || state.settings.favouriteAgent || ""
+    : getEffectiveActiveAgentId();
+  if (!activeId) return "";
+  const agent =
+    getAvailableChatAgents().find((a) => a.id === activeId) ||
+    AGENT_CATALOG.find((a) => a.id === activeId);
+  if (!agent || agent.directApi) return "";
+  return activeId;
+}
+
+function clearWarmupDedupe(signature) {
+  if (state.warmupSignature !== signature) return;
+  state.warmupSignature = "";
+  state.warmupAt = 0;
+}
+
+function warmupActiveAgent({ eager = false } = {}) {
+  // Eager warmup intentionally does not wait for discovery, but still needs a token.
+  if (eager ? !state.bridgeToken : !state.bridgeOnline) return;
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
-  const activeId = getEffectiveActiveAgentId();
-  const agent = getAvailableChatAgents().find((a) => a.id === activeId);
-  const agentId = state.settings.mode === "native" && agent && !agent.directApi ? activeId : "";
+  const agentId = resolveWarmupAgentId({ eager });
   const model = agentId ? getAgentModel(agentId) : "";
+  const profile = agentId ? getAgentProfile(agentId) : "";
+  const level = state.settings.reasoningEffort || "";
+  const reasoning = agentId && getAgentReasoningLevels(agentId).includes(level) ? level : "";
+  const ollamaNumCtx = state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx;
+
+  // Collapse the eager call and the post-discovery call into one request.
+  const signature = `${agentId}|${model}|${profile}|${reasoning}|${ollamaNumCtx}`;
+  const now = Date.now();
+  if (signature === state.warmupSignature && now - state.warmupAt < WARMUP_DEDUPE_MS) return;
+  state.warmupSignature = signature;
+  state.warmupAt = now;
+
   fetch(`${bridgeUrl}/api/warmup`, {
     method: "POST",
     headers: bridgeHeaders(bridgeUrl, { "Content-Type": "application/json" }),
-    body: JSON.stringify({ agentId, model }),
-  }).catch(() => {});
+    body: JSON.stringify({ agentId, model, profile, reasoning, ollamaNumCtx }),
+  })
+    .then((res) => {
+      // A failed warmup must not block the next attempt (bridge may still be booting).
+      if (!res.ok) clearWarmupDedupe(signature);
+    })
+    .catch(() => clearWarmupDedupe(signature));
 }
 
 function getAvailableChatAgents() {
@@ -1357,6 +1406,8 @@ async function applyProfileChoice(rawProfile) {
   flashTriggerPicked(ui.profileTrigger);
   closePopovers();
   if (state.messages.length === 0) renderMessages();
+  // Pre-warm the persistent CLI worker with the newly selected profile.
+  warmupActiveAgent();
 }
 
 function renderProfileOptionsList(filter = "") {
@@ -1530,6 +1581,8 @@ function renderModelMenu({ animateEffort = null } = {}) {
       await chrome.storage.sync.set({ reasoningEffort: level });
       renderModelMenu({ animateEffort: level });
       flashTriggerPicked(ui.modelTrigger);
+      // Pre-warm the persistent CLI worker with the new reasoning effort.
+      warmupActiveAgent();
     });
     ui.effortPills.appendChild(pill);
   }
@@ -2276,7 +2329,43 @@ function renderMessageActions(container, msg, index) {
   );
 }
 
+function cancelScheduledRenderMessages() {
+  if (!state.renderFrame) return;
+  const frame = state.renderFrame;
+  state.renderFrame = 0;
+  if (state.renderFrameIsRaf && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(frame);
+  } else {
+    clearTimeout(frame);
+  }
+  state.renderFrameIsRaf = false;
+}
+
+/**
+ * Coalesce token-streaming renders to at most one per animation frame.
+ * Final/status/error renders must call renderMessages() directly: it cancels
+ * any pending scheduled frame so the latest state is painted immediately.
+ */
+function scheduleRenderMessages() {
+  if (state.renderFrame) return;
+  if (typeof requestAnimationFrame === "function") {
+    state.renderFrameIsRaf = true;
+    state.renderFrame = requestAnimationFrame(() => {
+      state.renderFrame = 0;
+      state.renderFrameIsRaf = false;
+      renderMessages();
+    });
+    return;
+  }
+  state.renderFrameIsRaf = false;
+  state.renderFrame = setTimeout(() => {
+    state.renderFrame = 0;
+    renderMessages();
+  }, 16);
+}
+
 function renderMessages() {
+  cancelScheduledRenderMessages();
   if (state.messages.length === 0) {
     const agentId = getEffectiveActiveAgentId();
     const key = `${agentId}`;
@@ -2692,7 +2781,7 @@ async function sendMessage() {
         onDelta: (text) => {
           assistantMsg.status = "";
           assistantMsg.text += text;
-          renderMessages();
+          scheduleRenderMessages();
         },
         onStatus: (text) => {
           assistantMsg.status = text;
@@ -2724,18 +2813,20 @@ async function sendMessage() {
   if (!state.bridgeOnline && agentId === "opencode" && state.opencodeServeOnline) {
     state.abortController = new AbortController();
     try {
-      await runDirectChat({
+      const result = await runDirectChat({
         providerId: "opencode-serve",
         baseUrl: state.settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl,
         model: savedAgent.model || "",
         profile: activeProfile,
+        // Reuse the bound OpenCode Serve session so follow-ups keep context.
+        sessionId: activeSessionId,
         finalPrompt,
         images: imagesPayload,
         signal: state.abortController.signal,
         onDelta: (text) => {
           assistantMsg.status = "";
           assistantMsg.text += text;
-          renderMessages();
+          scheduleRenderMessages();
         },
         onStatus: (text) => {
           assistantMsg.status = text;
@@ -2743,6 +2834,7 @@ async function sendMessage() {
         },
         onConfirmTool: requestToolConfirmation,
       });
+      if (result?.sessionId) setActiveSessionId(result.sessionId, agentId, activeProfile);
       assistantMsg.status = "";
       if (!assistantMsg.text) assistantMsg.text = "(No text output returned.)";
     } catch (error) {
@@ -2849,7 +2941,7 @@ async function sendMessage() {
         if (eventName === "delta" && payload.text) {
           assistantMsg.status = "";
           assistantMsg.text += payload.text;
-          renderMessages();
+          scheduleRenderMessages();
         } else if (eventName === "status" && payload.text) {
           assistantMsg.status = payload.text;
           renderMessages();

@@ -16,7 +16,7 @@
     "bridge": "node bridge/server.mjs",
     "icons": "node scripts/make-icons.mjs",
     "check": "node scripts/check.mjs",
-    "test": "node --test scripts/test.mjs",
+    "test": "node --test scripts/test.mjs scripts/test-*.mjs",
     "package": "node scripts/package.mjs",
     "build": "npm run icons && npm run check && npm run package"
   },
