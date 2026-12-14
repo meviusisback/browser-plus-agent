@@ -271,6 +271,65 @@ describe("H1 element fingerprint re-verification", () => {
   });
 });
 
+describe("I4 (confirmation gate) still blocks unapproved actions", () => {
+  it("blocks mutating tools when no confirmation handler exists", async () => {
+    const sent = installChromeStub();
+    for (const tool of ["click_element", "fill_field", "navigate_tab"]) {
+      const result = await runBrowserTool(tool, { index: 1 }, 111, {});
+      assert.equal(result.ok, false);
+      assert.match(result.error, /confirmation is required/i);
+    }
+    assert.equal(sent.length, 0);
+  });
+
+  it("honors a denial and never executes the denied action", async () => {
+    const sent = installChromeStub();
+    const denied = await runBrowserTool("click_element", { index: 7 }, 111, {
+      onConfirmTool: async () => ({ allowed: false, reason: "Action denied by user." }),
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error, "Action denied by user.");
+    assert.equal(sent.length, 0);
+
+    const superceded = await runBrowserTool("fill_field", { index: 3, value: "x" }, 111, {
+      onConfirmTool: async () => ({ allowed: false, reason: "Superseded by another action." }),
+    });
+    assert.equal(superceded.error, "Superseded by another action.");
+    assert.equal(sent.length, 0);
+  });
+
+  it("only gates page reads when page context was not already allowed", async () => {
+    const sent = installChromeStub();
+    const gated = await runBrowserTool("get_active_page", {}, 111, {
+      onConfirmTool: async () => ({ allowed: false, reason: "Action denied by user." }),
+    });
+    assert.equal(gated.ok, false);
+    assert.equal(sent.length, 0);
+
+    const allowed = await runBrowserTool("get_active_page", {}, 111, { pageContextAllowed: true });
+    assert.equal(allowed.ok, true);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].tabId, 111);
+    assert.equal(sent[0].confirmation, null, "reads are not bound as confirmed mutations");
+  });
+
+  it("does not execute anything when the run is aborted while confirming", async () => {
+    const sent = installChromeStub();
+    const controller = new AbortController();
+    await assert.rejects(
+      runBrowserTool("click_element", { index: 7 }, 111, {
+        signal: controller.signal,
+        onConfirmTool: async () => {
+          controller.abort();
+          return { allowed: true, confirmation: { tool: "click_element", tabId: 111 } };
+        },
+      }),
+      (error) => error.name === "AbortError",
+    );
+    assert.equal(sent.length, 0);
+  });
+});
+
 describe("H1 confirmation dialog shows the bound target", () => {
   it("uses the bound tab origin and an excerpt of the resolved element", () => {
     const view = buildToolConfirmationView({
