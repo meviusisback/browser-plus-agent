@@ -19,12 +19,11 @@ import {
   agentSupportsProfiles,
   buildBridgeHeaders,
   formatTag,
-  formatToolActionSummary,
   formatUserProfile,
   getAgentProfileKind,
   wrapUntrustedPageSnapshot,
 } from "./lib/config.js";
-import { runDirectChat } from "./lib/direct-llm.js";
+import { buildToolConfirmationView, runDirectChat } from "./lib/direct-llm.js";
 import { escapeHtml, renderMarkdownLite } from "./lib/markdown.js";
 import {
   ALLOWED_IMAGE_MIME_TYPES,
@@ -485,7 +484,15 @@ function bindEvents() {
   ui.retryBridge.addEventListener("click", () => probeNativeBackends({ forceRefresh: true }));
 
   ui.toolConfirmAllow?.addEventListener("click", async () => {
-    await ensureTabHostPermission(state.activeTab?.url);
+    const pending = state.pendingToolConfirm;
+    // H1: site access is requested for the tab the approval is bound to, not for
+    // whichever tab happens to be active while the dialog is open.
+    const approvedUrl = pending?.confirmation?.url || "";
+    const granted = /^https?:/i.test(approvedUrl) ? await ensureTabHostPermission(approvedUrl) : true;
+    if (!granted) {
+      resolveToolConfirmation(false, "Site access was not granted for the confirmed tab.");
+      return;
+    }
     resolveToolConfirmation(true);
   });
   ui.toolConfirmDeny?.addEventListener("click", () => resolveToolConfirmation(false, "Action denied by user."));
@@ -2546,15 +2553,39 @@ function resolveToolConfirmation(allowed, reason = "") {
   const pending = state.pendingToolConfirm;
   state.pendingToolConfirm = null;
   if (ui.toolConfirmBar) ui.toolConfirmBar.hidden = true;
-  if (pending) pending.resolve({ allowed: Boolean(allowed), reason });
+  if (pending) {
+    pending.resolve({
+      allowed: Boolean(allowed),
+      reason,
+      // H1: the approval carries the exact tab + element it was shown for.
+      confirmation: allowed ? pending.confirmation : null,
+    });
+  }
 }
 
-async function requestToolConfirmation({ tool, args }) {
+async function requestToolConfirmation({ tool, args, tabId }) {
   if (!ui.toolConfirmBar) {
     return { allowed: false, reason: "Confirmation UI unavailable." };
   }
   if (state.pendingToolConfirm) {
     resolveToolConfirmation(false, "Superseded by another action.");
+  }
+
+  // H1: describe the tab the action will actually run on. The id was captured when
+  // the message was sent; it must never be re-read from the user's current tab.
+  const boundTabId = Number.isInteger(Number(tabId)) && Number(tabId) > 0 ? Number(tabId) : null;
+  if (boundTabId === null) {
+    return {
+      allowed: false,
+      reason: "Action refused: no target tab was bound to this action, so it will not run on the active tab.",
+    };
+  }
+  const targetTab = await chrome.tabs.get(boundTabId).catch(() => null);
+  if (!targetTab) {
+    return {
+      allowed: false,
+      reason: "Action refused: the tab this action was requested for is no longer open.",
+    };
   }
 
   let resolved = null;
@@ -2564,29 +2595,31 @@ async function requestToolConfirmation({ tool, args }) {
         type: "DESCRIBE_ELEMENT",
         tool,
         args: args || {},
-        tabId: state.activeTab?.tabId,
+        tabId: boundTabId,
       })
       .catch(() => null);
   }
 
-  let originLabel = "active tab";
-  try {
-    if (state.activeTab?.url) originLabel = new URL(state.activeTab.url).origin;
-  } catch {
-    /* keep default */
-  }
-  const { summary, detail } = formatToolActionSummary(tool, args, resolved);
-  if (ui.toolConfirmOrigin) ui.toolConfirmOrigin.textContent = originLabel;
-  if (ui.toolConfirmSummary) ui.toolConfirmSummary.textContent = summary;
+  const view = buildToolConfirmationView({ tool, args, resolved, tab: targetTab });
+  if (ui.toolConfirmOrigin) ui.toolConfirmOrigin.textContent = view.origin || "unknown origin";
+  if (ui.toolConfirmSummary) ui.toolConfirmSummary.textContent = view.summary;
   if (ui.toolConfirmDetail) {
-    ui.toolConfirmDetail.textContent = detail;
-    ui.toolConfirmDetail.hidden = !detail;
+    ui.toolConfirmDetail.textContent = view.detail;
+    ui.toolConfirmDetail.hidden = !view.detail;
   }
   ui.toolConfirmBar.hidden = false;
   ui.toolConfirmDeny?.focus();
 
+  const confirmation = {
+    tool,
+    tabId: boundTabId,
+    url: resolved?.url || targetTab.url || "",
+    origin: resolved?.origin || view.origin || "",
+    fingerprint: resolved?.fingerprint || null,
+  };
+
   return new Promise((resolve) => {
-    state.pendingToolConfirm = { resolve };
+    state.pendingToolConfirm = { resolve, confirmation };
   });
 }
 
@@ -2820,6 +2853,8 @@ async function sendMessage() {
         profile: activeProfile,
         // Reuse the bound OpenCode Serve session so follow-ups keep context.
         sessionId: activeSessionId,
+        // Captured now, so a later confirmation is bound to the tab this turn targets.
+        tabId: state.activeTab?.tabId,
         finalPrompt,
         images: imagesPayload,
         signal: state.abortController.signal,

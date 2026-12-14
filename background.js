@@ -26,6 +26,12 @@ import {
   isT3Url,
 } from "./lib/config.js";
 import {
+  APPROVED_FINGERPRINT_REQUIRED_ERROR,
+  buildElementFingerprint,
+  resolveConfirmedTab,
+  verifyElementFingerprint,
+} from "./lib/direct-llm.js";
+import {
   OVERLAY_AGENTS_KEY,
   PENDING_SCREENSHOT_KEY,
   computeCropRegion,
@@ -967,7 +973,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "EXECUTE_BROWSER_TOOL") {
-    executeBrowserTool(message.tool, message.args || {}, message.tabId)
+    executeBrowserTool(message.tool, message.args || {}, message.tabId, message.confirmation || null)
       .then(sendResponse)
       .catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
@@ -1298,116 +1304,71 @@ async function waitForTabLoad(tabId, timeoutMs = 8000) {
   });
 }
 
+/** Look a tab up by id, treating a closed/missing tab as `null`. */
+function getTabById(tabId) {
+  return chrome.tabs.get(tabId).catch(() => null);
+}
+
+/** Origin label for the confirmation dialog (http/https only). */
+function tabOrigin(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ""));
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Describe the element a confirmation dialog is about to approve (H1).
+ *
+ * The tab is resolved strictly from the requested id — the same tab the agent run
+ * captured when the message was sent. A missing/closed tab is an error, never a
+ * silent fallback to whichever tab is active now.
+ */
 async function describeElement(toolName, args, requestedTabId) {
   if (toolName !== "click_element" && toolName !== "fill_field") {
     return { ok: false };
   }
-  const tab = await resolveTargetTab(requestedTabId);
-  if (!isInjectable(tab)) return { ok: false };
+  const target = await resolveConfirmedTab({ tabId: requestedTabId, getTab: getTabById });
+  if (!target.ok) return { ok: false, error: target.error };
+  const tab = target.tab;
+  if (!isInjectable(tab)) {
+    return { ok: false, error: "The tab this action was approved for cannot be scripted." };
+  }
 
   const idx = Number.isInteger(Number(args.index)) && Number(args.index) > 0 ? Number(args.index) : 0;
   const selector = String(args.selector || "").trim();
   const textMatch = String(args.text || "").trim().toLowerCase();
   const labelQuery = String(args.label || args.name || "").trim().toLowerCase();
 
+  let descriptor = null;
   try {
     const res = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      args: [toolName, idx, selector, textMatch, labelQuery],
-      func: (tool, indexArg, sel, txt, lbl) => {
-        const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
-        const isVis = (el) => {
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
-
-        let target = null;
-        if (indexArg > 0) {
-          target = document.querySelector(`[data-bpa-idx="${indexArg}"]`);
-        }
-        if (!target && sel) {
-          try {
-            const matches = Array.from(document.querySelectorAll(sel));
-            target = matches.find(isVis) || matches[0] || null;
-          } catch {
-            target = null;
-          }
-        }
-        if (!target && tool === "click_element" && txt) {
-          const els = Array.from(
-            document.querySelectorAll(
-              'a, button, [role="button"], input[type="submit"], input[type="button"], summary',
-            ),
-          ).filter(isVis);
-          const labelsOf = (el) =>
-            [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("data-tooltip")]
-              .map((s) => String(s || "").trim().toLowerCase())
-              .filter(Boolean);
-          target =
-            els.find((el) => labelsOf(el).some((l) => l === txt)) ||
-            els.find((el) => labelsOf(el).some((l) => l.includes(txt))) ||
-            null;
-        }
-        if (!target && tool === "fill_field" && lbl) {
-          const inputs = document.querySelectorAll(
-            'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="textbox"]',
-          );
-          for (const el of inputs) {
-            if (!isVis(el)) continue;
-            const name = (el.name || "").toLowerCase();
-            const ph = (el.placeholder || "").toLowerCase();
-            const aria = (el.getAttribute("aria-label") || "").toLowerCase();
-            let textLbl = "";
-            if (el.id) {
-              const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-              if (l) textLbl = (l.innerText || "").toLowerCase();
-            }
-            if (name === lbl || textLbl.includes(lbl) || ph.includes(lbl) || aria.includes(lbl)) {
-              target = el;
-              break;
-            }
-          }
-        }
-        if (!target) return { ok: false };
-
-        const tagName = target.tagName.toLowerCase();
-        const inputType = tagName === "input" ? String(target.type || "text").toLowerCase() : "";
-        let assocLabel = "";
-        if (target.id) {
-          const l = document.querySelector(`label[for="${CSS.escape(target.id)}"]`);
-          if (l) assocLabel = collapse(l.innerText);
-        }
-        if (!assocLabel) {
-          const parentLbl = target.closest("label");
-          if (parentLbl) assocLabel = collapse(parentLbl.innerText);
-        }
-        const ariaLabel = collapse(target.getAttribute("aria-label") || "");
-        const visibleText = collapse(
-          tagName === "input" || tagName === "textarea"
-            ? target.placeholder || target.name || ""
-            : target.innerText || target.textContent || "",
-        );
-        const label = (assocLabel || ariaLabel || visibleText || target.name || "").slice(0, 80);
-        const href = tagName === "a" ? String(target.getAttribute("href") || "").slice(0, 160) : "";
-
-        return {
-          ok: true,
-          tagName,
-          inputType,
-          label,
-          ariaLabel: ariaLabel.slice(0, 80),
-          text: visibleText.slice(0, 80),
-          href,
-        };
-      },
+      args: [toolName, idx, selector, textMatch, labelQuery, ""],
+      func: resolveTargetInPage,
     });
-    return res?.[0]?.result || { ok: false };
-  } catch {
-    return { ok: false };
+    descriptor = res?.[0]?.result || null;
+  } catch (error) {
+    return { ok: false, error: error?.message || "Could not describe the target element." };
   }
+  if (!descriptor?.ok) return descriptor || { ok: false, error: "Matching visible element not found." };
+
+  return {
+    ...descriptor,
+    tabId: tab.id,
+    url: tab.url || "",
+    origin: tabOrigin(tab.url),
+    fingerprint: buildElementFingerprint(descriptor),
+  };
 }
 
-async function executeBrowserTool(toolName, args, requestedTabId) {
+async function executeBrowserTool(toolName, args, requestedTabId, confirmation = null) {
+  const confirmed = Boolean(confirmation && typeof confirmation === "object");
+  const approvedFingerprint = confirmed ? buildElementFingerprint(confirmation.fingerprint) : null;
+
   if (toolName === "get_active_page") {
     const snap = await extractTabContext(requestedTabId, { compact: false });
     if (!snap.ok) return snap;
@@ -1432,12 +1393,18 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
         await chrome.windows.update(targetTab.windowId, { focused: true }).catch(() => {});
       }
     } else {
-      const tab = await resolveTargetTab(requestedTabId);
-      if (!tab) {
-        targetTab = await chrome.tabs.create({ url: rawUrl, active: true });
+      // H1: a confirmed navigation stays on the tab it was approved for.
+      let tab = null;
+      if (confirmed) {
+        const bound = await resolveConfirmedTab({ tabId: requestedTabId, getTab: getTabById });
+        if (!bound.ok) return { ok: false, error: bound.error };
+        tab = bound.tab;
       } else {
-        targetTab = await chrome.tabs.update(tab.id, { url: rawUrl, active: true });
+        tab = await resolveTargetTab(requestedTabId);
       }
+      targetTab = tab
+        ? await chrome.tabs.update(tab.id, { url: rawUrl, active: true })
+        : await chrome.tabs.create({ url: rawUrl, active: true });
     }
     await waitForTabLoad(targetTab.id, 8000);
     const updated = await chrome.tabs.get(targetTab.id).catch(() => targetTab);
@@ -1449,211 +1416,23 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
     };
   }
 
-  const tab = await resolveTargetTab(requestedTabId);
+  let tab = null;
+  if (confirmed) {
+    const bound = await resolveConfirmedTab({ tabId: requestedTabId, getTab: getTabById });
+    if (!bound.ok) return { ok: false, error: bound.error };
+    tab = bound.tab;
+  } else {
+    tab = await resolveTargetTab(requestedTabId);
+  }
   if (!isInjectable(tab)) {
-    return { ok: false, error: "Active tab cannot be scripted." };
+    return {
+      ok: false,
+      error: confirmed ? "The tab this action was approved for cannot be scripted." : "Active tab cannot be scripted.",
+    };
   }
 
-  if (toolName === "click_element") {
-    const idx = Number.isInteger(Number(args.index)) && Number(args.index) > 0 ? Number(args.index) : 0;
-    const selector = String(args.selector || "").trim();
-    const textMatch = String(args.text || "").trim().toLowerCase();
-    const res = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      args: [idx, selector, textMatch],
-      func: (indexArg, sel, txt) => {
-        const isVis = (el) => {
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
-        let target = null;
-        if (indexArg > 0) {
-          target = document.querySelector(`[data-bpa-idx="${indexArg}"]`);
-        }
-        if (!target && sel) {
-          const matches = Array.from(document.querySelectorAll(sel));
-          target = matches.find(isVis) || matches[0] || null;
-        }
-        if (!target && txt) {
-          const els = Array.from(
-            document.querySelectorAll(
-              'a, button, [role="button"], input[type="submit"], input[type="button"], summary',
-            ),
-          ).filter(isVis);
-          const labelsOf = (el) =>
-            [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("data-tooltip")]
-              .map((s) => String(s || "").trim().toLowerCase())
-              .filter(Boolean);
-          target =
-            els.find((el) => labelsOf(el).some((l) => l === txt)) ||
-            els.find((el) => labelsOf(el).some((l) => l.includes(txt))) ||
-            null;
-        }
-        if (!target) return { ok: false, error: "Matching visible element not found." };
-        target.scrollIntoView({ block: "center", behavior: "instant" });
-        const rect = target.getBoundingClientRect();
-        const evtOpts = {
-          bubbles: true,
-          cancelable: true,
-          view: window,
-          clientX: rect.left + rect.width / 2,
-          clientY: rect.top + rect.height / 2,
-        };
-        target.dispatchEvent(new PointerEvent("pointerdown", evtOpts));
-        target.dispatchEvent(new MouseEvent("mousedown", evtOpts));
-        target.dispatchEvent(new PointerEvent("pointerup", evtOpts));
-        target.dispatchEvent(new MouseEvent("mouseup", evtOpts));
-        target.click();
-        return {
-          ok: true,
-          clicked: (target.innerText || target.getAttribute("aria-label") || target.tagName).trim().slice(0, 80),
-        };
-      },
-    });
-    return res?.[0]?.result || { ok: false, error: "Click script failed." };
-  }
-
-  if (toolName === "fill_field") {
-    const idx = Number.isInteger(Number(args.index)) && Number(args.index) > 0 ? Number(args.index) : 0;
-    const selector = String(args.selector || "").trim();
-    const labelQuery = String(args.label || args.name || "").trim().toLowerCase();
-    const value = String(args.value ?? "");
-    const res = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      args: [
-        idx,
-        selector,
-        labelQuery,
-        value,
-        SENSITIVE_AUTOCOMPLETE_SOURCE,
-        SENSITIVE_FIELD_NAME_SOURCE,
-        SENSITIVE_NUMERIC_CODE_SOURCE,
-        ALLOWED_FILL_INPUT_TYPES,
-      ],
-      func: (indexArg, sel, lbl, val, acSource, nameSource, numericCodeSource, allowedInputTypes) => {
-        const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
-        const sensitiveAcRe = new RegExp(acSource);
-        const sensitiveNameRe = new RegExp(nameSource, "i");
-        const sensitiveNumericRe = new RegExp(numericCodeSource, "i");
-        const allowedTypes = new Set(allowedInputTypes);
-        const isVis = (el) => {
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
-        let target = null;
-        if (indexArg > 0) {
-          target = document.querySelector(`[data-bpa-idx="${indexArg}"]`);
-        }
-        if (!target && sel) {
-          const matches = Array.from(document.querySelectorAll(sel));
-          target = matches.find(isVis) || matches[0] || null;
-        }
-        if (!target && lbl) {
-          const inputs = document.querySelectorAll(
-            'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="textbox"]',
-          );
-          for (const el of inputs) {
-            if (!isVis(el)) continue;
-            const name = (el.name || "").toLowerCase();
-            const ph = (el.placeholder || "").toLowerCase();
-            const aria = (el.getAttribute("aria-label") || "").toLowerCase();
-            let textLbl = "";
-            if (el.id) {
-              const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-              if (l) textLbl = (l.innerText || "").toLowerCase();
-            }
-            if (name === lbl || textLbl.includes(lbl) || ph.includes(lbl) || aria.includes(lbl)) {
-              target = el;
-              break;
-            }
-          }
-        }
-        if (!target) return { ok: false, error: "Matching visible form field not found." };
-        let targetLabel = "";
-        if (target.id) {
-          const l = document.querySelector(`label[for="${CSS.escape(target.id)}"]`);
-          if (l) targetLabel = collapse(l.innerText);
-        }
-        if (!targetLabel) {
-          const parentLabel = target.closest("label");
-          if (parentLabel) targetLabel = collapse(parentLabel.innerText);
-        }
-        const labelContext = [
-          target.name || "",
-          target.id || "",
-          targetLabel,
-          target.getAttribute("aria-label") || "",
-          target.placeholder || "",
-        ].join(" ");
-        const isEditableControl =
-          target.isContentEditable ||
-          target instanceof HTMLSelectElement ||
-          target instanceof HTMLTextAreaElement ||
-          (target instanceof HTMLInputElement &&
-            allowedTypes.has(String(target.type || "text").toLowerCase()));
-        if (!isEditableControl) {
-          return {
-            ok: false,
-            error: "Refusing to fill non-textual input or unsupported element type.",
-          };
-        }
-
-        const ac = String(target.getAttribute("autocomplete") || "").toLowerCase();
-        const inputMode = String(target.getAttribute("inputmode") || "").toLowerCase();
-        if (
-          target.type === "password" ||
-          target.type === "hidden" ||
-          sensitiveAcRe.test(ac) ||
-          sensitiveNameRe.test(labelContext) ||
-          (inputMode === "numeric" && sensitiveNumericRe.test(labelContext))
-        ) {
-          return { ok: false, error: "Refusing to auto-fill sensitive password/OTP/payment fields." };
-        }
-        target.scrollIntoView({ block: "center", behavior: "instant" });
-        target.focus();
-        if (target.isContentEditable) {
-          const selection = window.getSelection();
-          if (selection) {
-            selection.selectAllChildren(target);
-          }
-          document.execCommand("insertText", false, val);
-          if (val && !String(target.innerText || "").trim()) {
-            target.innerText = val;
-            target.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
-          }
-          target.dispatchEvent(new Event("change", { bubbles: true }));
-          const readBack = String(target.innerText || "").trim();
-          if (val && !readBack) {
-            return { ok: false, error: "Editable field remained empty after filling." };
-          }
-          return { ok: true, filled: target.getAttribute("aria-label") || target.tagName, value: readBack.slice(0, 120) };
-        }
-        if (target instanceof HTMLSelectElement) {
-          const opt = Array.from(target.options).find(
-            (o) => o.value === val || o.text.toLowerCase().includes(val.toLowerCase()),
-          );
-          if (!opt) return { ok: false, error: `Option "${val}" not found.` };
-          target.value = opt.value;
-          target.dispatchEvent(new Event("change", { bubbles: true }));
-          return { ok: true, filled: opt.text, value: opt.value };
-        }
-        const proto =
-          target instanceof HTMLTextAreaElement
-            ? HTMLTextAreaElement.prototype
-            : HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-        if (setter) setter.call(target, val);
-        else target.value = val;
-        target.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
-        target.dispatchEvent(new Event("change", { bubbles: true }));
-        const readBack = String(target.value ?? "");
-        if (val && !readBack) {
-          return { ok: false, error: "Input field remained empty after filling." };
-        }
-        return { ok: true, filled: target.name || target.placeholder || target.tagName, value: readBack.slice(0, 120) };
-      },
-    });
-    return res?.[0]?.result || { ok: false, error: "Fill script failed." };
+  if (toolName === "click_element" || toolName === "fill_field") {
+    return runBoundElementAction({ toolName, tabId: tab.id, args, fingerprint: approvedFingerprint });
   }
 
   if (toolName === "scroll_page") {
@@ -1673,6 +1452,437 @@ async function executeBrowserTool(toolName, args, requestedTabId) {
 
   return { ok: false, error: `Unknown browser tool: ${toolName}` };
 }
+
+/**
+ * Page-side resolver + descriptor. Pins the resolved element with an unguessable
+ * binding token so execution acts on the exact node the user approved.
+ * Runs inside the target tab, so it must stay self-contained.
+ */
+function resolveTargetInPage(tool, indexArg, sel, txt, lbl, binding) {
+  const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const isVis = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+
+  let target = null;
+  if (indexArg > 0) {
+    target = document.querySelector(`[data-bpa-idx="${indexArg}"]`);
+  }
+  if (!target && sel) {
+    try {
+      const matches = Array.from(document.querySelectorAll(sel));
+      target = matches.find(isVis) || matches[0] || null;
+    } catch {
+      target = null;
+    }
+  }
+  if (!target && tool === "click_element" && txt) {
+    const els = Array.from(
+      document.querySelectorAll(
+        'a, button, [role="button"], input[type="submit"], input[type="button"], summary',
+      ),
+    ).filter(isVis);
+    const labelsOf = (el) =>
+      [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("data-tooltip")]
+        .map((s) => String(s || "").trim().toLowerCase())
+        .filter(Boolean);
+    target =
+      els.find((el) => labelsOf(el).some((l) => l === txt)) ||
+      els.find((el) => labelsOf(el).some((l) => l.includes(txt))) ||
+      null;
+  }
+  if (!target && tool === "fill_field" && lbl) {
+    const inputs = document.querySelectorAll(
+      'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="textbox"]',
+    );
+    for (const el of inputs) {
+      if (!isVis(el)) continue;
+      const name = (el.name || "").toLowerCase();
+      const ph = (el.placeholder || "").toLowerCase();
+      const aria = (el.getAttribute("aria-label") || "").toLowerCase();
+      let textLbl = "";
+      if (el.id) {
+        const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (l) textLbl = (l.innerText || "").toLowerCase();
+      }
+      if (name === lbl || textLbl.includes(lbl) || ph.includes(lbl) || aria.includes(lbl)) {
+        target = el;
+        break;
+      }
+    }
+  }
+  if (!target) {
+    return {
+      ok: false,
+      error:
+        tool === "click_element" ? "Matching visible element not found." : "Matching visible form field not found.",
+    };
+  }
+
+  if (binding) {
+    for (const stale of Array.from(document.querySelectorAll("[data-bpa-bind]"))) {
+      stale.removeAttribute("data-bpa-bind");
+    }
+    target.setAttribute("data-bpa-bind", binding);
+  }
+
+  const tagName = target.tagName.toLowerCase();
+  const inputType = tagName === "input" ? String(target.type || "text").toLowerCase() : "";
+  let assocLabel = "";
+  if (target.id) {
+    const l = document.querySelector(`label[for="${CSS.escape(target.id)}"]`);
+    if (l) assocLabel = collapse(l.innerText);
+  }
+  if (!assocLabel) {
+    const parentLbl = target.closest("label");
+    if (parentLbl) assocLabel = collapse(parentLbl.innerText);
+  }
+  const ariaLabel = collapse(target.getAttribute("aria-label") || "");
+  const visibleText = collapse(
+    tagName === "input" || tagName === "textarea"
+      ? target.placeholder || target.name || ""
+      : target.innerText || target.textContent || "",
+  );
+  const label = (assocLabel || ariaLabel || visibleText || target.name || "").slice(0, 120);
+  const href = tagName === "a" ? String(target.getAttribute("href") || "").slice(0, 160) : "";
+  const rect = target.getBoundingClientRect();
+
+  return {
+    ok: true,
+    tagName,
+    inputType,
+    label,
+    ariaLabel: ariaLabel.slice(0, 120),
+    text: visibleText.slice(0, 120),
+    href,
+    name: String(target.name || "").slice(0, 80),
+    index: indexArg > 0 ? indexArg : 0,
+    selector: sel || "",
+    matchedBy: indexArg > 0 ? "index" : sel ? "selector" : tool === "click_element" ? "text" : "label",
+    // Document-relative geometry, so scrolling the page does not look like a change.
+    rect: {
+      x: Math.round(rect.left + window.scrollX),
+      y: Math.round(rect.top + window.scrollY),
+      w: Math.round(rect.width),
+      h: Math.round(rect.height),
+    },
+  };
+}
+
+/**
+ * Bind, verify, then act (H1 step 2/3).
+ *
+ * The element is resolved and pinned first; its fingerprint is compared with the
+ * one the user approved before any click or keystroke happens. Anything that
+ * changed in between aborts the action.
+ */
+async function runBoundElementAction({ toolName, tabId, args, fingerprint = null }) {
+  const idx = Number.isInteger(Number(args.index)) && Number(args.index) > 0 ? Number(args.index) : 0;
+  const selector = String(args.selector || "").trim();
+  const textMatch = String(args.text || "").trim().toLowerCase();
+  const labelQuery = String(args.label || args.name || "").trim().toLowerCase();
+  const binding = `bpa-${crypto.randomUUID()}`;
+
+  if (fingerprint === null) {
+    return { ok: false, error: APPROVED_FINGERPRINT_REQUIRED_ERROR };
+  }
+
+  let prepared = null;
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [toolName, idx, selector, textMatch, labelQuery, binding],
+      func: resolveTargetInPage,
+    });
+    prepared = res?.[0]?.result || null;
+  } catch (error) {
+    return { ok: false, error: error?.message || "Could not inspect the target element." };
+  }
+  if (!prepared?.ok) {
+    await clearBoundTarget(tabId, binding);
+    return prepared || { ok: false, error: "Matching visible element not found." };
+  }
+
+  const verdict = verifyElementFingerprint(fingerprint, prepared);
+  if (!verdict.ok) {
+    await clearBoundTarget(tabId, binding);
+    return { ok: false, error: verdict.error };
+  }
+
+  const actArgs =
+    toolName === "fill_field"
+      ? [
+          binding,
+          fingerprint,
+          String(args.value ?? ""),
+          SENSITIVE_AUTOCOMPLETE_SOURCE,
+          SENSITIVE_FIELD_NAME_SOURCE,
+          SENSITIVE_NUMERIC_CODE_SOURCE,
+          ALLOWED_FILL_INPUT_TYPES,
+        ]
+      : [binding, fingerprint];
+
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId },
+      args: actArgs,
+      func: toolName === "fill_field" ? fillBoundTargetInPage : clickBoundTargetInPage,
+    });
+    return res?.[0]?.result || { ok: false, error: "Action script failed." };
+  } catch (error) {
+    await clearBoundTarget(tabId, binding);
+    return { ok: false, error: error?.message || "Action script failed." };
+  }
+}
+
+async function clearBoundTarget(tabId, binding) {
+  if (!binding) return;
+  await chrome.scripting
+    .executeScript({
+      target: { tabId },
+      args: [binding],
+      func: (token) => {
+        const el = document.querySelector(`[data-bpa-bind="${CSS.escape(token)}"]`);
+        if (el) el.removeAttribute("data-bpa-bind");
+      },
+    })
+    .catch(() => {});
+}
+
+/** Re-verify an approved element inside the page, immediately before acting. */
+function clickBoundTargetInPage(binding, approved) {
+  const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const el = document.querySelector(`[data-bpa-bind="${CSS.escape(binding)}"]`);
+  if (!el) {
+    return {
+      ok: false,
+      error: "Action aborted: the approved element is no longer in the page. Nothing was executed.",
+    };
+  }
+
+  const changed = [];
+  if (approved && typeof approved === "object") {
+    const tag = String(el.tagName || "").toLowerCase();
+    if (approved.tag && tag !== approved.tag) changed.push("identity");
+    if (approved.inputType && tag === "input" && String(el.type || "text").toLowerCase() !== approved.inputType) {
+      changed.push("identity");
+    }
+    let assocLabel = "";
+    if (el.id) {
+      const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (l) assocLabel = collapse(l.innerText);
+    }
+    if (!assocLabel) {
+      const parentLbl = el.closest("label");
+      if (parentLbl) assocLabel = collapse(parentLbl.innerText);
+    }
+    const ariaLabel = collapse(el.getAttribute("aria-label") || "");
+    const visibleText = collapse(
+      tag === "input" || tag === "textarea" ? el.placeholder || el.name || "" : el.innerText || el.textContent || "",
+    );
+    const label = (assocLabel || ariaLabel || visibleText || el.name || "").slice(0, 120);
+    if (approved.text && visibleText.slice(0, 120) !== approved.text) changed.push("text");
+    if (approved.label && label !== approved.label) changed.push("text");
+    const r = el.getBoundingClientRect();
+    const rect = {
+      x: Math.round(r.left + window.scrollX),
+      y: Math.round(r.top + window.scrollY),
+      w: Math.round(r.width),
+      h: Math.round(r.height),
+    };
+    for (const key of ["x", "y", "w", "h"]) {
+      const expected = approved.rect?.[key];
+      if (typeof expected === "number" && Math.abs(expected - rect[key]) > 4) {
+        changed.push("position");
+        break;
+      }
+    }
+  }
+  if (changed.length > 0) {
+    el.removeAttribute("data-bpa-bind");
+    return {
+      ok: false,
+      error: `Action aborted: the approved element changed before execution (${[...new Set(changed)].join(
+        ", ",
+      )}). Nothing was executed.`,
+    };
+  }
+
+  el.scrollIntoView({ block: "center", behavior: "instant" });
+  const rect = el.getBoundingClientRect();
+  const evtOpts = {
+    bubbles: true,
+    cancelable: true,
+    view: window,
+    clientX: rect.left + rect.width / 2,
+    clientY: rect.top + rect.height / 2,
+  };
+  el.dispatchEvent(new PointerEvent("pointerdown", evtOpts));
+  el.dispatchEvent(new MouseEvent("mousedown", evtOpts));
+  el.dispatchEvent(new PointerEvent("pointerup", evtOpts));
+  el.dispatchEvent(new MouseEvent("mouseup", evtOpts));
+  el.click();
+  el.removeAttribute("data-bpa-bind");
+  return {
+    ok: true,
+    clicked: (el.innerText || el.getAttribute("aria-label") || el.tagName).trim().slice(0, 80),
+  };
+}
+
+/** Fill the approved field, re-verifying it inside the page first (H1). */
+function fillBoundTargetInPage(binding, approved, val, acSource, nameSource, numericCodeSource, allowedInputTypes) {
+  const collapse = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const sensitiveAcRe = new RegExp(acSource);
+  const sensitiveNameRe = new RegExp(nameSource, "i");
+  const sensitiveNumericRe = new RegExp(numericCodeSource, "i");
+  const allowedTypes = new Set(allowedInputTypes);
+
+  const target = document.querySelector(`[data-bpa-bind="${CSS.escape(binding)}"]`);
+  if (!target) {
+    return {
+      ok: false,
+      error: "Action aborted: the approved field is no longer in the page. Nothing was executed.",
+    };
+  }
+
+  const changed = [];
+  if (approved && typeof approved === "object") {
+    const tag = String(target.tagName || "").toLowerCase();
+    if (approved.tag && tag !== approved.tag) changed.push("identity");
+    if (
+      approved.inputType &&
+      tag === "input" &&
+      String(target.type || "text").toLowerCase() !== approved.inputType
+    ) {
+      changed.push("identity");
+    }
+    let assocLabel = "";
+    if (target.id) {
+      const l = document.querySelector(`label[for="${CSS.escape(target.id)}"]`);
+      if (l) assocLabel = collapse(l.innerText);
+    }
+    if (!assocLabel) {
+      const parentLbl = target.closest("label");
+      if (parentLbl) assocLabel = collapse(parentLbl.innerText);
+    }
+    const ariaLabel = collapse(target.getAttribute("aria-label") || "");
+    const visibleText = collapse(
+      tag === "input" || tag === "textarea"
+        ? target.placeholder || target.name || ""
+        : target.innerText || target.textContent || "",
+    );
+    const label = (assocLabel || ariaLabel || visibleText || target.name || "").slice(0, 120);
+    if (approved.text && visibleText.slice(0, 120) !== approved.text) changed.push("text");
+    if (approved.label && label !== approved.label) changed.push("text");
+    const r = target.getBoundingClientRect();
+    const rect = {
+      x: Math.round(r.left + window.scrollX),
+      y: Math.round(r.top + window.scrollY),
+      w: Math.round(r.width),
+      h: Math.round(r.height),
+    };
+    for (const key of ["x", "y", "w", "h"]) {
+      const expected = approved.rect?.[key];
+      if (typeof expected === "number" && Math.abs(expected - rect[key]) > 4) {
+        changed.push("position");
+        break;
+      }
+    }
+  }
+  if (changed.length > 0) {
+    target.removeAttribute("data-bpa-bind");
+    return {
+      ok: false,
+      error: `Action aborted: the approved field changed before execution (${[...new Set(changed)].join(
+        ", ",
+      )}). Nothing was executed.`,
+    };
+  }
+
+  let targetLabel = "";
+  if (target.id) {
+    const l = document.querySelector(`label[for="${CSS.escape(target.id)}"]`);
+    if (l) targetLabel = collapse(l.innerText);
+  }
+  if (!targetLabel) {
+    const parentLabel = target.closest("label");
+    if (parentLabel) targetLabel = collapse(parentLabel.innerText);
+  }
+  const labelContext = [
+    target.name || "",
+    target.id || "",
+    targetLabel,
+    target.getAttribute("aria-label") || "",
+    target.placeholder || "",
+  ].join(" ");
+  const isEditableControl =
+    target.isContentEditable ||
+    target instanceof HTMLSelectElement ||
+    target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement && allowedTypes.has(String(target.type || "text").toLowerCase()));
+  if (!isEditableControl) {
+    target.removeAttribute("data-bpa-bind");
+    return {
+      ok: false,
+      error: "Refusing to fill non-textual input or unsupported element type.",
+    };
+  }
+
+  const ac = String(target.getAttribute("autocomplete") || "").toLowerCase();
+  const inputMode = String(target.getAttribute("inputmode") || "").toLowerCase();
+  if (
+    target.type === "password" ||
+    target.type === "hidden" ||
+    sensitiveAcRe.test(ac) ||
+    sensitiveNameRe.test(labelContext) ||
+    (inputMode === "numeric" && sensitiveNumericRe.test(labelContext))
+  ) {
+    target.removeAttribute("data-bpa-bind");
+    return { ok: false, error: "Refusing to auto-fill sensitive password/OTP/payment fields." };
+  }
+  target.scrollIntoView({ block: "center", behavior: "instant" });
+  target.focus();
+  target.removeAttribute("data-bpa-bind");
+  if (target.isContentEditable) {
+    const selection = window.getSelection();
+    if (selection) {
+      selection.selectAllChildren(target);
+    }
+    document.execCommand("insertText", false, val);
+    if (val && !String(target.innerText || "").trim()) {
+      target.innerText = val;
+      target.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
+    }
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    const readBack = String(target.innerText || "").trim();
+    if (val && !readBack) {
+      return { ok: false, error: "Editable field remained empty after filling." };
+    }
+    return { ok: true, filled: target.getAttribute("aria-label") || target.tagName, value: readBack.slice(0, 120) };
+  }
+  if (target instanceof HTMLSelectElement) {
+    const opt = Array.from(target.options).find(
+      (o) => o.value === val || o.text.toLowerCase().includes(val.toLowerCase()),
+    );
+    if (!opt) return { ok: false, error: `Option "${val}" not found.` };
+    target.value = opt.value;
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    return { ok: true, filled: opt.text, value: opt.value };
+  }
+  const proto = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+  if (setter) setter.call(target, val);
+  else target.value = val;
+  target.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
+  target.dispatchEvent(new Event("change", { bubbles: true }));
+  const readBack = String(target.value ?? "");
+  if (val && !readBack) {
+    return { ok: false, error: "Input field remained empty after filling." };
+  }
+  return { ok: true, filled: target.name || target.placeholder || target.tagName, value: readBack.slice(0, 120) };
+}
+
 
 // ---------------------------------------------------------------------------
 // Tab screenshot capture & worker-safe cropping
