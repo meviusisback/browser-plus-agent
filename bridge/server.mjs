@@ -20,7 +20,6 @@ import net from "node:net";
 import { execFile, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import {
-  chmodSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -96,6 +95,101 @@ const ALLOWED_HTTP_HOSTS = new Set([
   ...(PORT === 80 ? ["127.0.0.1", "localhost", "[::1]"] : []),
 ]);
 
+/**
+ * SECURITY (I1): the bridge token and its config directory are sensitive local state,
+ * so both are validated with `lstat` (never `stat`) and the token file is opened with
+ * `O_NOFOLLOW`. A symlinked token file would otherwise let another local user point the
+ * bridge at a file they control (or read a file they cannot read themselves).
+ */
+class TokenFileSecurityError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "TokenFileSecurityError";
+  }
+}
+
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const CURRENT_UID = typeof process.getuid === "function" ? process.getuid() : null;
+
+/** Reject anything that is not a plain, current-user-owned entry of the expected kind. */
+function assertSafeLocalPath(target, label, { directory = false } = {}) {
+  const stats = fs.lstatSync(target);
+  if (stats.isSymbolicLink()) {
+    throw new TokenFileSecurityError(`${label} must not be a symbolic link: ${target}`);
+  }
+  if (directory ? !stats.isDirectory() : !stats.isFile()) {
+    throw new TokenFileSecurityError(
+      `${label} must be a ${directory ? "directory" : "regular file"}: ${target}`,
+    );
+  }
+  if (CURRENT_UID !== null && stats.uid !== CURRENT_UID) {
+    throw new TokenFileSecurityError(
+      `${label} must be owned by uid ${CURRENT_UID} (found uid ${stats.uid}): ${target}`,
+    );
+  }
+  return stats;
+}
+
+/** Create the config dir (mode 0700) if needed and refuse symlinked/foreign-owned dirs. */
+function ensurePrivateConfigDir(configDir) {
+  try {
+    assertSafeLocalPath(configDir, "Bridge config directory", { directory: true });
+    return;
+  } catch (error) {
+    if (error instanceof TokenFileSecurityError) throw error;
+    if (error?.code !== "ENOENT") throw error;
+  }
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  assertSafeLocalPath(configDir, "Bridge config directory", { directory: true });
+}
+
+/** Read the token with O_NOFOLLOW + an fd-based ownership/permission check. */
+function readTokenFileSecure(tokenFile) {
+  assertSafeLocalPath(tokenFile, "Bridge token file");
+  const fd = openSync(tokenFile, fs.constants.O_RDONLY | O_NOFOLLOW);
+  try {
+    const stats = fs.fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new TokenFileSecurityError(`Bridge token file must be a regular file: ${tokenFile}`);
+    }
+    if (CURRENT_UID !== null && stats.uid !== CURRENT_UID) {
+      throw new TokenFileSecurityError(
+        `Bridge token file must be owned by uid ${CURRENT_UID} (found uid ${stats.uid}): ${tokenFile}`,
+      );
+    }
+    const text = readFileSync(fd, "utf8").trim();
+    // Tighten permissions through the descriptor: the path is never re-resolved, so a
+    // symlink swapped in after the checks above cannot be chmod'ed or read.
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      /* ignore on platforms without POSIX chmod */
+    }
+    return text;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Open a brand-new token file without ever following a symlink. */
+function createTokenFileExclusive(target, token) {
+  const fd = openSync(
+    target,
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    writeSync(fd, `${token}\n`, 0, "utf8");
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      /* ignore */
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function loadOrCreateBridgeToken() {
   const envToken = String(process.env.BPA_BRIDGE_TOKEN || "").trim();
   if (envToken) {
@@ -109,48 +203,42 @@ function loadOrCreateBridgeToken() {
     String(process.env.BPA_BRIDGE_TOKEN_FILE || "").trim() ||
     path.join(HOME, ".config", "browse-plus-agent", "bridge.token");
   const rotate = process.argv.includes("--rotate-token");
+  const configDir = path.dirname(tokenFile);
 
-  if (!rotate && existsSync(tokenFile)) {
+  // Validate before touching anything: a symlinked config dir or token file is fatal,
+  // never silently regenerated (regenerating would happily write through the link).
+  ensurePrivateConfigDir(configDir);
+
+  if (!rotate) {
     try {
-      const existing = readFileSync(tokenFile, "utf8").trim();
+      const existing = readTokenFileSecure(tokenFile);
       if (existing.length >= 16) {
-        try {
-          chmodSync(tokenFile, 0o600);
-        } catch {
-          /* ignore on platforms without POSIX chmod */
-        }
         return { token: existing, source: "file", file: tokenFile };
       }
-    } catch {
-      /* regenerate below */
+    } catch (error) {
+      if (error instanceof TokenFileSecurityError) throw error;
+      // ENOENT: create it. EACCES/EPERM: fall back to an atomic replace below.
+      if (error?.code !== "ENOENT" && error?.code !== "EACCES" && error?.code !== "EPERM") {
+        throw error;
+      }
     }
   }
 
   const token = crypto.randomBytes(32).toString("hex");
-  mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
 
   if (!rotate) {
     try {
-      const fd = openSync(tokenFile, "wx", 0o600);
-      try {
-        writeSync(fd, `${token}\n`, 0, "utf8");
-      } finally {
-        closeSync(fd);
-      }
-      try {
-        chmodSync(tokenFile, 0o600);
-      } catch {
-        /* ignore */
-      }
+      createTokenFileExclusive(tokenFile, token);
       return { token, source: "created", file: tokenFile };
     } catch (error) {
       if (error?.code === "EEXIST") {
         try {
-          const existing = readFileSync(tokenFile, "utf8").trim();
+          const existing = readTokenFileSecure(tokenFile);
           if (existing.length >= 16) {
             return { token: existing, source: "file", file: tokenFile };
           }
-        } catch {
+        } catch (readError) {
+          if (readError instanceof TokenFileSecurityError) throw readError;
           /* fall through to atomic replace */
         }
       } else {
@@ -161,17 +249,7 @@ function loadOrCreateBridgeToken() {
 
   const tmpFile = `${tokenFile}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   try {
-    const fd = openSync(tmpFile, "wx", 0o600);
-    try {
-      writeSync(fd, `${token}\n`, 0, "utf8");
-    } finally {
-      closeSync(fd);
-    }
-    try {
-      chmodSync(tmpFile, 0o600);
-    } catch {
-      /* ignore */
-    }
+    createTokenFileExclusive(tmpFile, token);
     renameSync(tmpFile, tokenFile);
   } catch (error) {
     try {
@@ -205,7 +283,13 @@ if (process.argv.includes("--rotate-token") && (await isPortInUse(PORT, HOST))) 
   process.exit(1);
 }
 
-let BRIDGE_AUTH = loadOrCreateBridgeToken();
+let BRIDGE_AUTH;
+try {
+  BRIDGE_AUTH = loadOrCreateBridgeToken();
+} catch (error) {
+  console.error(`Error: refusing to start: ${error.message || error}`);
+  process.exit(1);
+}
 let BRIDGE_TOKEN_BUF = Buffer.from(BRIDGE_AUTH.token, "utf8");
 
 /** Extra binary directories that non-login shells / desktop launchers often omit from PATH. */
@@ -2378,7 +2462,7 @@ if (process.platform !== "win32") {
       return;
     }
     try {
-      const reloaded = readFileSync(BRIDGE_AUTH.file, "utf8").trim();
+      const reloaded = readTokenFileSecure(BRIDGE_AUTH.file);
       if (reloaded.length < 16) {
         console.warn("SIGHUP ignored: token file must be at least 16 characters.");
         return;

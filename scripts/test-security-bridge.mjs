@@ -18,13 +18,15 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync as spawnSyncBridge } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -140,7 +142,8 @@ const authHeaders = (token, origin) => ({
 /** Spawn a bridge instance and wait until it answers `/api/health`. */
 async function startBridge({ env = {}, tokenFile } = {}) {
   const port = await freePort();
-  const token = "s".repeat(64);
+  // When a caller supplies a token file, its on-disk token is the bearer token.
+  const token = tokenFile ? readFileSync(tokenFile, "utf8").trim() : "s".repeat(64);
   const file = tokenFile || path.join(tmpRoot, `bridge-${port}.token`);
   if (!tokenFile) writeFileSync(file, `${token}\n`, { mode: 0o600 });
 
@@ -497,4 +500,110 @@ describe("AC-2 extension origin pinning is the default", () => {
       });
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// I1: token file / config dir are validated with lstat and opened with O_NOFOLLOW
+// ---------------------------------------------------------------------------
+
+describe("I1 token file and config dir symlink hardening", () => {
+  const runBridgeSync = (extraEnv) => {
+    const port = 1 + Math.floor(Math.random() * 1000) + 40000;
+    return spawnSyncBridge(process.execPath, [path.join(REPO_ROOT, "bridge", "server.mjs")], {
+      encoding: "utf8",
+      timeout: 10000,
+      env: {
+        ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("BPA_"))),
+        HOME: homeDir,
+        PORT: String(port),
+        PATH: childPath(),
+        ...extraEnv,
+      },
+    });
+  };
+
+  it("refuses to start when the token file is a symlink", () => {
+    const dir = mkdtempSync(path.join(tmpRoot, "i1-symlink-file-"));
+    const realToken = path.join(dir, "real.token");
+    writeFileSync(realToken, `${"r".repeat(64)}\n`, { mode: 0o600 });
+    const linkPath = path.join(dir, "bridge.token");
+    symlinkSync(realToken, linkPath);
+
+    const res = runBridgeSync({ BPA_BRIDGE_TOKEN_FILE: linkPath });
+    assert.notEqual(res.status, 0, "bridge must refuse a symlinked token file");
+    assert.match(String(res.stderr), /symbolic link/i, `stderr: ${res.stderr}`);
+    assert.match(String(res.stderr), /refusing to start/i);
+  });
+
+  it("refuses to start when the config directory is a symlink", () => {
+    const realDir = mkdtempSync(path.join(tmpRoot, "i1-real-dir-"));
+    const linkDir = path.join(tmpRoot, `i1-link-dir-${Date.now()}`);
+    symlinkSync(realDir, linkDir);
+
+    const res = runBridgeSync({ BPA_BRIDGE_TOKEN_FILE: path.join(linkDir, "bridge.token") });
+    assert.notEqual(res.status, 0, "bridge must refuse a symlinked config directory");
+    assert.match(String(res.stderr), /symbolic link/i, `stderr: ${res.stderr}`);
+  });
+
+  it("refuses to start when the token file is not a regular file", () => {
+    const dir = mkdtempSync(path.join(tmpRoot, "i1-fifo-"));
+    const dirAsToken = path.join(dir, "bridge.token");
+    mkdirSync(dirAsToken);
+
+    const res = runBridgeSync({ BPA_BRIDGE_TOKEN_FILE: dirAsToken });
+    assert.notEqual(res.status, 0, "bridge must refuse a non-regular token file");
+    assert.match(String(res.stderr), /regular file/i, `stderr: ${res.stderr}`);
+  });
+
+  it("tightens an existing over-permissive token file to 0600 and reuses its token", async () => {
+    const dir = mkdtempSync(path.join(tmpRoot, "i1-perms-"));
+    const tokenFile = path.join(dir, "bridge.token");
+    writeFileSync(tokenFile, `${"p".repeat(64)}\n`, { mode: 0o600 });
+    chmodSync(tokenFile, 0o644);
+
+    const bridge = await startBridge({ tokenFile });
+    try {
+      assert.ok(bridge.up, `bridge did not start with a 0644 token file:\n${bridge.log()}`);
+      assert.equal(statSync(tokenFile).mode & 0o777, 0o600, "token file must be narrowed to 0600");
+      // The bridge reused the on-disk token, so our bearer header must still work.
+      const res = await fetch(`http://127.0.0.1:${bridge.port}/api/health`, {
+        headers: authHeaders(bridge.token),
+      });
+      assert.equal(res.status, 200);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("reloads the token over SIGHUP only from a regular, non-symlinked file", async () => {
+    const dir = mkdtempSync(path.join(tmpRoot, "i1-sighup-"));
+    const tokenFile = path.join(dir, "bridge.token");
+    writeFileSync(tokenFile, `${"h".repeat(64)}\n`, { mode: 0o600 });
+
+    const bridge = await startBridge({ tokenFile });
+    try {
+      assert.ok(bridge.up, `bridge did not start:\n${bridge.log()}`);
+
+      // Replace the token file with a symlink: a reload must be refused, not followed.
+      const otherFile = path.join(dir, "other.token");
+      writeFileSync(otherFile, `${"z".repeat(64)}\n`, { mode: 0o600 });
+      rmSync(tokenFile, { force: true });
+      symlinkSync(otherFile, tokenFile);
+
+      bridge.child.kill("SIGHUP");
+      const warned = await waitFor(() => /SIGHUP failed to reload token file/i.test(bridge.log()), {
+        timeoutMs: 5000,
+      });
+      assert.ok(warned, `symlinked reload must be refused:\n${bridge.log()}`);
+      assert.match(bridge.log(), /symbolic link/i);
+
+      // The old token still authenticates; the symlink target's token never took effect.
+      const res = await fetch(`http://127.0.0.1:${bridge.port}/api/health`, {
+        headers: authHeaders(bridge.token),
+      });
+      assert.equal(res.status, 200);
+    } finally {
+      await bridge.stop();
+    }
+  });
 });
