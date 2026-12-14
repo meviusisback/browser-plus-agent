@@ -397,3 +397,183 @@ describe("L7 options page surfaces the failure and skips the write on save", () 
   });
 });
 
+// ---------------------------------------------------------------------------
+// L6 - side panel validates the sender of every runtime message
+// ---------------------------------------------------------------------------
+
+function makeSidePanelHarness(settings = {}) {
+  const calls = { captured: [], toasts: [], renders: 0, overlayRemovals: [] };
+  const state = {
+    settings: { ...DEFAULTS, mode: "native", ...settings },
+    activeTab: null,
+    attachTab: false,
+  };
+  const chrome = makeOptionsChrome();
+  const functions = loadFunctions(
+    SIDEPANEL,
+    [
+      "extensionOrigin",
+      "senderOrigin",
+      "configuredT3Origin",
+      "isTrustedExtensionPage",
+      "isTrustedEmbedContentSender",
+      "onRuntimeMessage",
+    ],
+    {
+      chrome,
+      state,
+      DEFAULTS,
+      SELF_EXT_PREFIX: EXT_PREFIX,
+      overlayStorageArea: {
+        remove: async (key) => {
+          calls.overlayRemovals.push(key);
+        },
+      },
+      PENDING_SCREENSHOT_KEY,
+      handleCapturedScreenshotPayload: (payload) => {
+        calls.captured.push(payload);
+      },
+      renderTabContext: () => {
+        calls.renders += 1;
+      },
+      renderBrowsePill: () => {},
+      flashDot: () => {},
+      toast: (message, isError = false) => {
+        calls.toasts.push({ message, isError });
+      },
+    },
+  );
+  return { ...functions, state, calls };
+}
+
+describe("L6 side panel accepts messages from the extension's own contexts", () => {
+  it("accepts the background service worker sender (no tab, no url)", () => {
+    const { onRuntimeMessage, state } = makeSidePanelHarness();
+
+    onRuntimeMessage(
+      { type: "ACTIVE_TAB_CHANGED", tab: { tabId: 7, url: "https://example.test/" } },
+      { id: EXT_ID },
+    );
+
+    assert.deepEqual(state.activeTab, { tabId: 7, url: "https://example.test/" });
+  });
+
+  it("accepts an extension page sender with a chrome-extension URL", () => {
+    const { onRuntimeMessage, state } = makeSidePanelHarness();
+
+    onRuntimeMessage(
+      { type: "ACTIVE_TAB_CHANGED", tab: { tabId: 8, url: "https://example.test/b" } },
+      { id: EXT_ID, url: `${EXT_PREFIX}sidepanel.html`, origin: `chrome-extension://${EXT_ID}` },
+    );
+
+    assert.equal(state.activeTab.tabId, 8);
+  });
+
+  it("accepts the captured-screenshot message from the background worker", () => {
+    const { onRuntimeMessage, calls } = makeSidePanelHarness();
+
+    onRuntimeMessage(
+      { type: "SCREENSHOT_CAPTURED", payload: { id: "shot-1" } },
+      { id: EXT_ID, url: `${EXT_PREFIX}background.js` },
+    );
+
+    assert.deepEqual(calls.captured, [{ id: "shot-1" }]);
+    assert.deepEqual(calls.overlayRemovals, [PENDING_SCREENSHOT_KEY]);
+  });
+
+  it("accepts CONTENT_INJECT_STATUS from the configured T3 embed origin", () => {
+    const origin = new URL(DEFAULTS.t3Url).origin;
+    const { onRuntimeMessage, calls } = makeSidePanelHarness({ mode: "embed" });
+
+    onRuntimeMessage(
+      { type: "CONTENT_INJECT_STATUS", ok: true, reason: "manual" },
+      {
+        id: EXT_ID,
+        url: `${origin}/chat/1`,
+        origin,
+        tab: { id: 3, url: `${origin}/chat/1` },
+      },
+    );
+
+    assert.equal(calls.toasts.length, 1);
+    assert.match(calls.toasts[0].message, /inserted/i);
+  });
+});
+
+describe("L6 side panel ignores forged runtime messages", () => {
+  it("ignores a message from a foreign extension id", () => {
+    const { onRuntimeMessage, state, calls } = makeSidePanelHarness();
+
+    onRuntimeMessage(
+      { type: "ACTIVE_TAB_CHANGED", tab: { tabId: 99, url: "https://evil.example/" } },
+      { id: "someotherextensionidhere", url: `chrome-extension://someotherextensionidhere/x.html` },
+    );
+
+    assert.equal(state.activeTab, null, "forged tab state must not be applied");
+    assert.equal(calls.renders, 0);
+  });
+
+  it("ignores a content-script sender that reuses our extension id", () => {
+    const { onRuntimeMessage, state, calls } = makeSidePanelHarness();
+
+    onRuntimeMessage(
+      { type: "ACTIVE_TAB_CHANGED", tab: { tabId: 42, url: "https://evil.example/" } },
+      {
+        id: EXT_ID,
+        url: "https://evil.example/",
+        origin: "https://evil.example",
+        tab: { id: 12, url: "https://evil.example/" },
+      },
+    );
+
+    assert.equal(state.activeTab, null);
+    assert.equal(calls.renders, 0);
+  });
+
+  it("ignores a forged screenshot message and does not clear the pending capture", () => {
+    const { onRuntimeMessage, calls } = makeSidePanelHarness();
+
+    onRuntimeMessage(
+      { type: "SCREENSHOT_CAPTURED", payload: { id: "forged" } },
+      { id: EXT_ID, url: "https://evil.example/", origin: "https://evil.example", tab: { id: 1 } },
+    );
+
+    assert.deepEqual(calls.captured, []);
+    assert.deepEqual(calls.overlayRemovals, [], "a forged message must not mutate session storage");
+  });
+
+  it("ignores a message with no sender at all", () => {
+    const { onRuntimeMessage, state } = makeSidePanelHarness();
+
+    onRuntimeMessage({ type: "ACTIVE_TAB_CHANGED", tab: { tabId: 5 } }, undefined);
+
+    assert.equal(state.activeTab, null);
+  });
+
+  it("ignores CONTENT_INJECT_STATUS from a page that is not the configured T3 origin", () => {
+    const { onRuntimeMessage, calls } = makeSidePanelHarness({ mode: "embed" });
+
+    for (const sender of [
+      { id: EXT_ID, url: "https://evil.example/", origin: "https://evil.example", tab: { id: 4 } },
+      { id: EXT_ID, url: "https://t3.evil.example/", origin: "https://t3.evil.example", tab: { id: 4 } },
+      { id: "someotherextensionidhere", url: `${new URL(DEFAULTS.t3Url).origin}/x` },
+    ]) {
+      onRuntimeMessage({ type: "CONTENT_INJECT_STATUS", ok: true, reason: "manual" }, sender);
+    }
+
+    assert.deepEqual(calls.toasts, []);
+  });
+
+  it("ignores CONTENT_INJECT_STATUS when embed mode is off", () => {
+    const origin = new URL(DEFAULTS.t3Url).origin;
+    const { onRuntimeMessage, calls } = makeSidePanelHarness({ mode: "native" });
+
+    onRuntimeMessage(
+      { type: "CONTENT_INJECT_STATUS", ok: true, reason: "manual" },
+      { id: EXT_ID, url: `${origin}/chat/1`, origin, tab: { id: 3, url: `${origin}/chat/1` } },
+    );
+
+    assert.deepEqual(calls.toasts, []);
+  });
+});
+

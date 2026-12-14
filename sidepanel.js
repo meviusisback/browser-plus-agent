@@ -42,6 +42,7 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SAVED_MESSAGES = 100;
 const sessionStorageArea = chrome.storage.session || null;
 const overlayStorageArea = sessionStorageArea || chrome.storage.local;
+const SELF_EXT_PREFIX = chrome.runtime.getURL("");
 
 /** Active page interactions that agents can execute via `browse` MCP. */
 const BROWSE_ACTIONS = [
@@ -830,29 +831,100 @@ function onStorageChanged(changes, area) {
   }
 }
 
-function onRuntimeMessage(message) {
-  if (message?.type === "SCREENSHOT_CAPTURED") {
-    overlayStorageArea.remove(PENDING_SCREENSHOT_KEY).catch(() => {});
-    handleCapturedScreenshotPayload(message.payload);
-    return;
-  }
+/** `chrome-extension://<id>` for this extension (URL.origin cannot derive it). */
+function extensionOrigin() {
+  return String(SELF_EXT_PREFIX || "").replace(/\/+$/, "");
+}
 
-  if (message?.type === "ACTIVE_TAB_CHANGED") {
-    state.activeTab = message.tab || null;
-    if (state.settings.autoSync) state.attachTab = true;
-    renderTabContext();
-    renderBrowsePill();
-    flashDot();
-    return;
+/** Origin of a sender, tolerating the chrome-extension: scheme and missing urls. */
+function senderOrigin(sender) {
+  if (typeof sender?.origin === "string" && sender.origin) return sender.origin;
+  if (typeof sender?.url !== "string" || !sender.url) return "";
+  if (sender.url.startsWith(SELF_EXT_PREFIX)) return extensionOrigin();
+  try {
+    return new URL(sender.url).origin;
+  } catch {
+    return "";
   }
+}
 
-  if (message?.type === "CONTENT_INJECT_STATUS" && state.settings.mode === "embed") {
+/** Target origin of the configured embedded Web UI. */
+function configuredT3Origin() {
+  try {
+    return new URL(state.settings.t3Url || DEFAULTS.t3Url).origin;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Privileged channels (SCREENSHOT_CAPTURED / ACTIVE_TAB_CHANGED) are only ever
+ * sent by this extension's own pages or its service worker. Content scripts
+ * always arrive with a `sender.tab`, and Chrome omits `sender.url` for messages
+ * sent by the extension service worker - so an absent url is trusted only when
+ * the sender is not a tab sender.
+ */
+function isTrustedExtensionPage(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (sender.tab && !(typeof sender.tab.url === "string" && sender.tab.url.startsWith(SELF_EXT_PREFIX))) {
+    return false;
+  }
+  if (typeof sender.url === "string" && sender.url) {
+    if (!sender.url.startsWith(SELF_EXT_PREFIX)) return false;
+  } else if (sender.tab) {
+    return false;
+  }
+  const origin = senderOrigin(sender);
+  return !origin || origin === extensionOrigin();
+}
+
+/**
+ * Only the embedded T3 page's content script may report CONTENT_INJECT_STATUS:
+ * it must carry this extension's id and come from the exact configured origin.
+ */
+function isTrustedEmbedContentSender(sender) {
+  if (sender?.id !== chrome.runtime.id) return false;
+  if (state.settings.mode !== "embed") return false;
+  const targetOrigin = configuredT3Origin();
+  if (!targetOrigin) return false;
+  return senderOrigin(sender) === targetOrigin;
+}
+
+function onRuntimeMessage(message, sender) {
+  const type = message?.type;
+  if (typeof type !== "string") return false;
+
+  // The embed content script is the only non-extension context allowed to post
+  // here, and only for its own status channel.
+  if (type === "CONTENT_INJECT_STATUS") {
+    if (!isTrustedEmbedContentSender(sender)) return false;
     if (!message.ok) {
       toast("Prompt not found in Web UI: open a chat and try again.", true);
     } else if (message.reason === "manual") {
       toast("Active tab inserted into prompt.");
     }
+    return false;
   }
+
+  // Everything else is a privileged background -> side panel channel.
+  if (!isTrustedExtensionPage(sender)) return false;
+
+  if (type === "SCREENSHOT_CAPTURED") {
+    overlayStorageArea.remove(PENDING_SCREENSHOT_KEY).catch(() => {});
+    handleCapturedScreenshotPayload(message.payload);
+    return false;
+  }
+
+  if (type === "ACTIVE_TAB_CHANGED") {
+    state.activeTab = message.tab || null;
+    if (state.settings.autoSync) state.attachTab = true;
+    renderTabContext();
+    renderBrowsePill();
+    flashDot();
+    return false;
+  }
+
+  return false;
 }
 
 function flashDot() {
