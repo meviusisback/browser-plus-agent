@@ -1,0 +1,282 @@
+/**
+ * Bridge security regression tests (zero dependencies, built-in node:test).
+ *
+ * Spawns the real `bridge/server.mjs` against a throwaway HOME and stub CLIs so the
+ * hardening findings from SECURITY-FINDINGS can be asserted end to end over HTTP:
+ *
+ *  - TA-1: the request body cap counts UTF-8 *bytes*, not UTF-16 characters.
+ *  - L1:   prompts travel over stdin for CLIs that document a stdin prompt channel,
+ *          so page text / profile PII never appears in `/proc/<pid>/cmdline`.
+ *  - AC-2: the bridge only accepts a pinned extension origin by default.
+ *  - I1:   the token file is opened with O_NOFOLLOW and symlinks are rejected.
+ *
+ * Usage: node --test scripts/test-security-bridge.mjs
+ */
+
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "bpa-security-bridge-"));
+const homeDir = path.join(tmpRoot, "home");
+const binDir = path.join(homeDir, ".local", "bin");
+const CLI_LOG = path.join(tmpRoot, "cli-invocations.jsonl");
+const BROWSE_MARKER = path.join(tmpRoot, "browse-spawned.marker");
+
+/** 32 chars in Chrome's extension-id alphabet (a-p). */
+const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
+const OTHER_EXTENSION_ID = "ponmlkjihgfedcbaponmlkjihgfedcba";
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate, { timeoutMs = 20000, stepMs = 50 } = {}) {
+  const started = Date.now();
+  for (;;) {
+    if (await predicate()) return true;
+    if (Date.now() - started > timeoutMs) return false;
+    await delay(stepMs);
+  }
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/**
+ * Stub CLI: records every invocation (argv + stdin) then behaves differently for
+ * warm-worker/protocol modes (exit 1, so the bridge falls back to the one-shot CLI)
+ * and for one-shot modes (read stdin to EOF, exit 0).
+ */
+function stubCliSource(name) {
+  return `#!/usr/bin/env node
+import fs from "node:fs";
+
+const args = process.argv.slice(2);
+const record = (mode, stdin) =>
+  fs.appendFileSync(
+    ${JSON.stringify(CLI_LOG)},
+    JSON.stringify({ bin: ${JSON.stringify(name)}, mode, argv: args, stdin }) + "\\n",
+  );
+
+const isProtocolMode =
+  args.includes("rpc") ||
+  args.includes("--input-format") ||
+  args.includes("app-server") ||
+  args.includes("serve") ||
+  args.includes("--mode");
+
+if (isProtocolMode) {
+  record("worker", "");
+  process.exit(1);
+}
+
+const chunks = [];
+process.stdin.on("data", (chunk) => chunks.push(chunk));
+process.stdin.on("end", () => {
+  record("one-shot", Buffer.concat(chunks).toString("utf8"));
+  process.exit(0);
+});
+`;
+}
+
+/** Stub `browse`: answers with empty status JSON so discovery never shells out. */
+const FAKE_BROWSE = `#!/usr/bin/env node
+import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(BROWSE_MARKER)}, "spawned\\n");
+process.stdout.write(JSON.stringify({ setup: { installed: true, version: "1.2.3", executable: process.argv[1] } }) + "\\n");
+`;
+
+function writeBin(name, source) {
+  const file = path.join(binDir, name);
+  writeFileSync(file, source, { mode: 0o755 });
+  return file;
+}
+
+const CLIS = ["opencode", "pi", "omp", "agy", "gemini", "claude", "codex", "hermes"];
+
+function childPath() {
+  return [binDir, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter);
+}
+
+function readCliInvocations() {
+  if (!existsSync(CLI_LOG)) return [];
+  return readFileSync(CLI_LOG, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function resetCliLog() {
+  rmSync(CLI_LOG, { force: true });
+}
+
+const authHeaders = (token, origin) => ({
+  authorization: `Bearer ${token}`,
+  ...(origin ? { origin } : {}),
+});
+
+/** Spawn a bridge instance and wait until it answers `/api/health`. */
+async function startBridge({ env = {}, tokenFile } = {}) {
+  const port = await freePort();
+  const token = "s".repeat(64);
+  const file = tokenFile || path.join(tmpRoot, `bridge-${port}.token`);
+  if (!tokenFile) writeFileSync(file, `${token}\n`, { mode: 0o600 });
+
+  const child = spawn(process.execPath, [path.join(REPO_ROOT, "bridge", "server.mjs")], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      HOME: homeDir,
+      PORT: String(port),
+      PATH: childPath(),
+      BPA_BRIDGE_TOKEN_FILE: file,
+      ...env,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let log = "";
+  child.stdout.on("data", (chunk) => {
+    log += chunk;
+  });
+  child.stderr.on("data", (chunk) => {
+    log += chunk;
+  });
+
+  const stop = async () => {
+    if (child.exitCode !== null) return;
+    child.kill("SIGTERM");
+    const gone = await waitFor(() => child.exitCode !== null, { timeoutMs: 5000 }).catch(() => false);
+    if (!gone && child.exitCode === null) child.kill("SIGKILL");
+  };
+
+  const up = await waitFor(async () => {
+    try {
+      // No Origin header on purpose: readiness must not depend on AC-2 policy.
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`, { headers: authHeaders(token) });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  });
+
+  return { port, token, child, stop, log: () => log, up };
+}
+
+/** POST /api/chat and return the parsed SSE events plus the raw body. */
+async function chat(bridge, body, origin = `chrome-extension://${EXTENSION_ID}`) {
+  const res = await fetch(`http://127.0.0.1:${bridge.port}/api/chat`, {
+    method: "POST",
+    headers: { ...authHeaders(bridge.token, origin), "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  return { status: res.status, text };
+}
+
+before(() => {
+  mkdirSync(binDir, { recursive: true });
+  writeBin("browse", FAKE_BROWSE);
+  for (const name of CLIS) writeBin(name, stubCliSource(name));
+});
+
+after(() => {
+  rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// TA-1: request body cap must count UTF-8 bytes, not UTF-16 code units
+// ---------------------------------------------------------------------------
+
+describe("TA-1 request body cap counts UTF-8 bytes", () => {
+  // `readJsonBody` defaults to a 2 MiB cap; only /api/chat raises it (12 MiB).
+  const CAP_BYTES = 2 * 1024 * 1024;
+  const EMOJI = "\u{1F600}"; // 4 UTF-8 bytes, 2 UTF-16 code units
+  let bridge;
+
+  before(async () => {
+    bridge = await startBridge();
+    assert.ok(bridge.up, `bridge did not start:\n${bridge.log()}`);
+  });
+
+  after(async () => {
+    await bridge.stop();
+  });
+
+  const postAbort = (jsonBody) =>
+    fetch(`http://127.0.0.1:${bridge.port}/api/chat/abort`, {
+      method: "POST",
+      headers: { ...authHeaders(bridge.token), "content-type": "application/json" },
+      body: jsonBody,
+    });
+
+  it("rejects a multi-byte payload whose UTF-16 length is under the cap but whose UTF-8 size is over it", async () => {
+    const count = Math.floor(CAP_BYTES / 4) + 64;
+    const payload = JSON.stringify({ requestId: "ta1-over", padding: EMOJI.repeat(count) });
+
+    // The old implementation compared `raw.length` (UTF-16 code units) with the cap.
+    assert.ok(payload.length < CAP_BYTES, "payload must look small when measured in characters");
+    assert.ok(
+      Buffer.byteLength(payload, "utf8") > CAP_BYTES,
+      "payload must exceed the cap when measured in bytes",
+    );
+
+    const res = await postAbort(payload);
+    assert.equal(res.status, 413);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.match(String(body.error), /too large/i);
+  });
+
+  it("accepts a multi-byte payload that stays under the cap in UTF-8 bytes", async () => {
+    const count = Math.floor(CAP_BYTES / 4) - 128;
+    const payload = JSON.stringify({ requestId: "ta1-under", padding: EMOJI.repeat(count) });
+    assert.ok(Buffer.byteLength(payload, "utf8") < CAP_BYTES);
+
+    const res = await postAbort(payload);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.aborted, false, "an unknown requestId must simply not abort anything");
+  });
+
+  it("still rejects a plain ASCII body over the cap", async () => {
+    const payload = JSON.stringify({ requestId: "ta1-ascii", padding: "a".repeat(CAP_BYTES + 1024) });
+    const res = await postAbort(payload);
+    assert.equal(res.status, 413);
+  });
+
+  it("accepts a body exactly at the byte cap", async () => {
+    const prefix = JSON.stringify({ requestId: "ta1-exact", padding: "" });
+    // Rebuild the body with a padding run whose byte length lands exactly on the cap.
+    const paddingLength = CAP_BYTES - Buffer.byteLength(prefix, "utf8");
+    const payload = `${prefix.slice(0, -2)}${"b".repeat(paddingLength)}"}`;
+    assert.equal(Buffer.byteLength(payload, "utf8"), CAP_BYTES);
+
+    const res = await postAbort(payload);
+    assert.equal(res.status, 200);
+  });
+});

@@ -2147,21 +2147,33 @@ function readJsonBody(req, { maxBytes = 2 * 1024 * 1024 } = {}) {
   }
 
   return new Promise((resolve, reject) => {
-    let raw = "";
+    // SECURITY (TA-1): bound the request by *bytes received*, never by decoded
+    // string length. A string-length cap counts UTF-16 code units, so a payload of
+    // 4-byte UTF-8 characters (emoji, CJK, ...) would hold ~2x the cap in
+    // characters but up to ~4x in memory once buffered/decoded.
+    const chunks = [];
+    let totalBytes = 0;
     let settled = false;
-    req.setEncoding("utf8");
     req.on("data", (chunk) => {
       if (settled) return;
-      raw += chunk;
-      if (raw.length > maxBytes) {
+      // Chunks are Buffers on a real socket; tolerate string chunks from mocks.
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
         settled = true;
         reject(createHttpError(413, "Request body too large"));
-        req.destroy();
+        // Discard the rest instead of buffering it: dropping the socket here would
+        // turn the 413 into a bare connection reset for the caller.
+        chunks.length = 0;
+        req.resume();
+        return;
       }
+      chunks.push(buf);
     });
     req.on("end", () => {
       if (settled) return;
       settled = true;
+      const raw = Buffer.concat(chunks).toString("utf8");
       if (!raw.trim()) return resolve({});
       try {
         const parsed = JSON.parse(raw);
