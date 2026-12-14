@@ -497,7 +497,14 @@ async function onSaveApiKeys() {
     return;
   }
 
-  await ensureOriginPermission(openaiBaseUrl);
+  if (!(await ensureOriginPermission(openaiBaseUrl))) {
+    setStatus(
+      ui.keysStatus,
+      `Host permission for ${openaiBaseUrl} is required to save this base URL. Nothing was saved - allow access and save again.`,
+      "error",
+    );
+    return;
+  }
 
   const nextOpenAi = ui.openaiKey.value.trim();
   const nextAnthropic = ui.anthropicKey.value.trim();
@@ -1176,8 +1183,17 @@ async function onSave(event) {
     return;
   }
 
+  const denied = [];
   for (const endpointUrl of [bridgeUrl, t3Url, ollamaUrl, llamaCppUrl, opencodeServeUrl]) {
-    await ensureOriginPermission(endpointUrl);
+    if (!(await ensureOriginPermission(endpointUrl))) denied.push(endpointUrl);
+  }
+  if (denied.length > 0) {
+    setStatus(
+      ui.status,
+      `Host permission was denied for ${denied.join(", ")}. Settings were not saved - allow access and save again.`,
+      "error",
+    );
+    return;
   }
 
   const autoSync = ui.autoSync.checked;

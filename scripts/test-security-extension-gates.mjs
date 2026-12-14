@@ -702,3 +702,213 @@ describe("I4 background embed-content sender gate", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// L3 - a denied host permission aborts the save
+// ---------------------------------------------------------------------------
+
+function makeOptionsUi(overrides = {}) {
+  const ui = {
+    status: makeStatusEl(),
+    keysStatus: makeStatusEl(),
+    bridgeUrl: { value: "http://127.0.0.1:4773", focus() {} },
+    t3Url: { value: "http://127.0.0.1:3773" },
+    ollamaUrl: { value: "http://127.0.0.1:11434" },
+    llamaCppUrl: { value: "http://127.0.0.1:8080" },
+    opencodeServeUrl: { value: "http://127.0.0.1:4747" },
+    openaiBaseUrl: { value: "https://api.example.test/v1" },
+    openaiKey: { value: "sk-live-123" },
+    anthropicKey: { value: "" },
+    geminiKey: { value: "" },
+    bridgeToken: { value: "" },
+    tagTemplate: { value: DEFAULTS.tagTemplate },
+    ollamaNumCtx: { value: "4096" },
+    autoSync: { checked: true },
+    allowRemoteEmbedCookies: { checked: false },
+    includePageContext: { checked: true },
+    persistChatHistory: { checked: true },
+    conciseMode: { checked: false },
+  };
+  return Object.assign(ui, overrides);
+}
+
+describe("L3 options save aborts when the host permission is denied", () => {
+  function loadSave(options) {
+    const { chrome, ui, ensureOriginPermission } = options;
+    const syncWrites = [];
+    const localWrites = [];
+    chrome.storage.sync.set = async (patch) => {
+      syncWrites.push(patch);
+    };
+    chrome.storage.local.set = async (patch) => {
+      localWrites.push(patch);
+    };
+    const functions = loadFunctions(OPTIONS, ["ensureSecretsStorageAccess", "writeSecretsLocal", "onSave"], {
+      chrome,
+      ui,
+      ensureOriginPermission,
+      settings: { ...DEFAULTS },
+      savedBridgeUrl: "http://127.0.0.1:4773",
+      bridgeToken: "",
+      confirmOriginChange: () => true,
+      normalizeT3Url,
+      normalizeOllamaNumCtx,
+      isPlaintextRemoteUrl,
+      sameOrigin,
+      hydrateForm: () => {},
+      scanAndAutoConfigure: async () => {},
+      setStatus: (el, message, kind = "success") => {
+        el.textContent = message;
+        el.kind = kind;
+      },
+      DEFAULTS,
+      BRIDGE_TOKEN_KEY,
+      LAST_SESSION_KEY: "lastChatSession",
+    });
+    return { ...functions, syncWrites, localWrites };
+  }
+
+  it("leaves stored settings untouched and explains why", async () => {
+    const ui = makeOptionsUi();
+    ui.bridgeToken.value = "nope-should-not-be-saved";
+    const { onSave, syncWrites, localWrites } = loadSave({
+      chrome: makeOptionsChrome(),
+      ui,
+      ensureOriginPermission: async (url) => !String(url).includes("3773"),
+    });
+
+    await onSave({ preventDefault() {} });
+
+    assert.equal(syncWrites.length, 0, "settings must not be saved");
+    assert.equal(localWrites.length, 0, "the bridge token must not be saved");
+    assert.equal(ui.status.kind, "error");
+    assert.match(ui.status.textContent, /permission/i);
+    assert.match(ui.status.textContent, /not saved/i);
+  });
+
+  it("saves normally when every endpoint is granted", async () => {
+    const ui = makeOptionsUi();
+    ui.bridgeToken.value = "bridge-token-abc";
+    const { onSave, syncWrites, localWrites } = loadSave({
+      chrome: makeOptionsChrome(),
+      ui,
+      ensureOriginPermission: async () => true,
+    });
+
+    await onSave({ preventDefault() {} });
+
+    assert.equal(syncWrites.length, 1);
+    assert.equal(localWrites.length, 1);
+    assert.equal(localWrites[0][BRIDGE_TOKEN_KEY], "bridge-token-abc");
+  });
+
+  it("aborts the API-key save when its base URL permission is denied", async () => {
+    const keysStatus = makeStatusEl();
+    const ui = makeOptionsUi({ keysStatus });
+    const localWrites = [];
+    const chrome = makeOptionsChrome({ local: makeStorageStub().area });
+    chrome.storage.local.set = async (patch) => {
+      localWrites.push(patch);
+    };
+
+    const { onSaveApiKeys } = loadFunctions(OPTIONS, ["ensureSecretsStorageAccess", "writeSecretsLocal", "onSaveApiKeys"], {
+      chrome,
+      ui,
+      ensureOriginPermission: async () => false,
+      settings: { ...DEFAULTS },
+      savedOpenAiBaseUrl: "",
+      apiKeys: {},
+      confirmOriginChange: () => true,
+      normalizeT3Url,
+      isPlaintextRemoteUrl,
+      sameOrigin,
+      hydrateForm: () => {},
+      scanAndAutoConfigure: async () => {},
+      setStatus: (el, message, kind = "success") => {
+        el.textContent = message;
+        el.kind = kind;
+      },
+      DEFAULTS,
+      API_KEYS_KEY,
+    });
+
+    await onSaveApiKeys();
+
+    assert.equal(localWrites.length, 0);
+    assert.equal(keysStatus.kind, "error");
+    assert.match(keysStatus.textContent, /permission/i);
+  });
+
+  it("saves the API keys when the base URL permission is granted", async () => {
+    const keysStatus = makeStatusEl();
+    const ui = makeOptionsUi({ keysStatus });
+    const localWrites = [];
+    const chrome = makeOptionsChrome({ local: makeStorageStub().area });
+    chrome.storage.local.set = async (patch) => {
+      localWrites.push(patch);
+    };
+
+    const { onSaveApiKeys } = loadFunctions(OPTIONS, ["ensureSecretsStorageAccess", "writeSecretsLocal", "onSaveApiKeys"], {
+      chrome,
+      ui,
+      ensureOriginPermission: async () => true,
+      settings: { ...DEFAULTS },
+      savedOpenAiBaseUrl: "",
+      apiKeys: {},
+      confirmOriginChange: () => true,
+      normalizeT3Url,
+      isPlaintextRemoteUrl,
+      sameOrigin,
+      hydrateForm: () => {},
+      scanAndAutoConfigure: async () => {},
+      setStatus: (el, message, kind = "success") => {
+        el.textContent = message;
+        el.kind = kind;
+      },
+      DEFAULTS,
+      API_KEYS_KEY,
+    });
+
+    await onSaveApiKeys();
+
+    assert.equal(localWrites.length, 1);
+    assert.equal(localWrites[0][API_KEYS_KEY]["openai-api"], "sk-live-123");
+  });
+});
+
+describe("L3 ensureOriginPermission reports denial instead of throwing", () => {
+  const load = (permissions) =>
+    loadFunctions(OPTIONS, ["ensureOriginPermission"], { chrome: makeOptionsChrome({ permissions }) });
+
+  it("returns true when the permission is already granted", async () => {
+    const { ensureOriginPermission } = load({
+      contains: async () => true,
+      request: async () => {
+        throw new Error("must not be called");
+      },
+    });
+    assert.equal(await ensureOriginPermission("https://api.example.test/v1"), true);
+  });
+
+  it("returns false when the user denies the request", async () => {
+    const { ensureOriginPermission } = load({
+      contains: async () => false,
+      request: async () => false,
+    });
+    assert.equal(await ensureOriginPermission("https://api.example.test/v1"), false);
+  });
+
+  it("returns false when the request throws", async () => {
+    const { ensureOriginPermission } = load({
+      contains: async () => false,
+      request: async () => {
+        throw new Error("User gesture required.");
+      },
+    });
+    assert.equal(await ensureOriginPermission("https://api.example.test/v1"), false);
+  });
+
+  it("returns false for a non-http endpoint", async () => {
+    const { ensureOriginPermission } = load({ contains: async () => true, request: async () => true });
+    assert.equal(await ensureOriginPermission("chrome-extension://abc/x"), false);
+  });
+});
