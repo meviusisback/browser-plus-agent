@@ -40,6 +40,22 @@ const TOAST_MS = 2600;
 const LAST_SESSION_KEY = "lastChatSession";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SAVED_MESSAGES = 100;
+
+/**
+ * L4: hard ceiling on one streamed assistant message.
+ *
+ * Generous (a 250k-character answer is far beyond any useful reply) but firm
+ * enough that a runaway backend stream cannot exhaust side-panel memory or make
+ * the thread impossible to re-render. Anything past it is dropped and the reply
+ * ends with ASSISTANT_TRUNCATION_MARKER exactly once.
+ */
+const MAX_ASSISTANT_MESSAGE_CHARS = 250_000;
+const ASSISTANT_TRUNCATION_MARKER = "\n\n[Response truncated: maximum message length reached]";
+// Adaptive repaint window for streaming deltas (see computeStreamRenderInterval).
+const STREAM_RENDER_MIN_INTERVAL_MS = 60;
+const STREAM_RENDER_MAX_INTERVAL_MS = 320;
+const STREAM_RENDER_MIN_CHARS = 4_000;
+const STREAM_RENDER_MAX_CHARS = 200_000;
 const sessionStorageArea = chrome.storage.session || null;
 const overlayStorageArea = sessionStorageArea || chrome.storage.local;
 const SELF_EXT_PREFIX = chrome.runtime.getURL("");
@@ -209,8 +225,6 @@ const state = {
   probeTimer: 0,
   warmupSignature: "",
   warmupAt: 0,
-  renderFrame: 0,
-  renderFrameIsRaf: false,
   browsePollTimer: 0,
   runBrowsePollTimer: 0,
   agentRunHeartbeatTimer: 0,
@@ -2408,43 +2422,121 @@ function renderMessageActions(container, msg, index) {
   );
 }
 
-function cancelScheduledRenderMessages() {
-  if (!state.renderFrame) return;
-  const frame = state.renderFrame;
-  state.renderFrame = 0;
-  if (state.renderFrameIsRaf && typeof cancelAnimationFrame === "function") {
-    cancelAnimationFrame(frame);
-  } else {
-    clearTimeout(frame);
-  }
-  state.renderFrameIsRaf = false;
+/**
+ * Bounded accumulator for one streamed assistant message.
+ *
+ * A runaway (or just very long) stream must never grow side-panel memory without
+ * limit, so text stops at `maxChars`, a one-time truncation marker is appended,
+ * and every later delta is ignored. Ignoring later deltas also keeps the hot
+ * path from repeatedly re-copying the whole message string.
+ */
+function createAssistantStreamBuffer({
+  maxChars = MAX_ASSISTANT_MESSAGE_CHARS,
+  marker = ASSISTANT_TRUNCATION_MARKER,
+} = {}) {
+  const limit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : MAX_ASSISTANT_MESSAGE_CHARS;
+  let text = "";
+  let truncated = false;
+  return {
+    append(chunk) {
+      if (truncated || typeof chunk !== "string" || chunk.length === 0) return false;
+      const room = limit - text.length;
+      if (chunk.length <= room) {
+        text += chunk;
+        return true;
+      }
+      if (room > 0) text += chunk.slice(0, room);
+      text += marker;
+      truncated = true;
+      return true;
+    },
+    get text() {
+      return text;
+    },
+    get truncated() {
+      return truncated;
+    },
+    get length() {
+      return text.length;
+    },
+  };
 }
 
 /**
- * Coalesce token-streaming renders to at most one per animation frame.
- * Final/status/error renders must call renderMessages() directly: it cancels
- * any pending scheduled frame so the latest state is painted immediately.
+ * Adaptive re-render interval for a streaming answer.
+ *
+ * Re-rendering the whole thread parses that much Markdown, so the cost per paint
+ * is proportional to the text length. Holding a fixed 16 ms frame loop therefore
+ * makes a long stream quadratic (and pins the CPU); scaling the interval with the
+ * accumulated length keeps total paint work near-linear while small answers still
+ * feel live.
  */
-function scheduleRenderMessages() {
-  if (state.renderFrame) return;
-  if (typeof requestAnimationFrame === "function") {
-    state.renderFrameIsRaf = true;
-    state.renderFrame = requestAnimationFrame(() => {
-      state.renderFrame = 0;
-      state.renderFrameIsRaf = false;
-      renderMessages();
-    });
-    return;
-  }
-  state.renderFrameIsRaf = false;
-  state.renderFrame = setTimeout(() => {
-    state.renderFrame = 0;
-    renderMessages();
-  }, 16);
+function computeStreamRenderInterval(charCount) {
+  const length = Number.isFinite(charCount) && charCount > 0 ? charCount : 0;
+  if (length <= STREAM_RENDER_MIN_CHARS) return STREAM_RENDER_MIN_INTERVAL_MS;
+  if (length >= STREAM_RENDER_MAX_CHARS) return STREAM_RENDER_MAX_INTERVAL_MS;
+  const t = (length - STREAM_RENDER_MIN_CHARS) / (STREAM_RENDER_MAX_CHARS - STREAM_RENDER_MIN_CHARS);
+  return Math.round(STREAM_RENDER_MIN_INTERVAL_MS + t * (STREAM_RENDER_MAX_INTERVAL_MS - STREAM_RENDER_MIN_INTERVAL_MS));
+}
+
+/**
+ * Per-message streaming controller: bounds the accumulated text and coalesces
+ * repaints into the adaptive interval above.
+ *
+ *  - `append(delta)` buffers a delta and schedules at most one pending paint.
+ *  - `finish()` cancels the pending paint and paints the final (possibly
+ *    truncated) state exactly once, so the last deltas are never dropped.
+ *  - `dispose()` cancels the pending paint without touching the message, for
+ *    error/abort paths that already replaced the text.
+ */
+function createAssistantStreamController({
+  target,
+  render,
+  maxChars = MAX_ASSISTANT_MESSAGE_CHARS,
+  marker = ASSISTANT_TRUNCATION_MARKER,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+} = {}) {
+  const buffer = createAssistantStreamBuffer({ maxChars, marker });
+  let pending = 0;
+  const cancelPending = () => {
+    if (!pending) return;
+    clearTimer(pending);
+    pending = 0;
+  };
+  const paint = () => {
+    // Never erase a fallback/error text the caller already set (empty stream).
+    if (buffer.length > 0) target.text = buffer.text;
+    render();
+  };
+  return {
+    append(chunk) {
+      if (!buffer.append(chunk)) return false;
+      if (!pending) {
+        pending = setTimer(() => {
+          pending = 0;
+          paint();
+        }, computeStreamRenderInterval(buffer.length));
+      }
+      return true;
+    },
+    finish() {
+      cancelPending();
+      paint();
+    },
+    dispose() {
+      cancelPending();
+    },
+    get text() {
+      return buffer.text;
+    },
+    get truncated() {
+      return buffer.truncated;
+    },
+  };
 }
 
 function renderMessages() {
-  cancelScheduledRenderMessages();
   if (state.messages.length === 0) {
     const agentId = getEffectiveActiveAgentId();
     const key = `${agentId}`;
@@ -2832,6 +2924,8 @@ async function sendMessage() {
     createdAt: now,
   };
   state.messages.push(assistantMsg);
+  // L4: one bounded, throttled accumulator per streamed answer.
+  const stream = createAssistantStreamController({ target: assistantMsg, render: renderMessages });
   setStreaming(true);
   renderMessages();
   saveLastSession();
@@ -2885,8 +2979,7 @@ async function sendMessage() {
         signal: state.abortController.signal,
         onDelta: (text) => {
           assistantMsg.status = "";
-          assistantMsg.text += text;
-          scheduleRenderMessages();
+          stream.append(text);
         },
         onStatus: (text) => {
           assistantMsg.status = text;
@@ -2906,6 +2999,8 @@ async function sendMessage() {
         assistantMsg.text = error.message || "Direct API request failed.";
       }
     } finally {
+      if (assistantMsg.isError) stream.dispose();
+      else stream.finish();
       assistantMsg.streaming = false;
       state.abortController = null;
       setStreaming(false);
@@ -2932,8 +3027,7 @@ async function sendMessage() {
         signal: state.abortController.signal,
         onDelta: (text) => {
           assistantMsg.status = "";
-          assistantMsg.text += text;
-          scheduleRenderMessages();
+          stream.append(text);
         },
         onStatus: (text) => {
           assistantMsg.status = text;
@@ -2950,6 +3044,8 @@ async function sendMessage() {
         assistantMsg.text = error.message || "OpenCode Serve request failed.";
       }
     } finally {
+      if (assistantMsg.isError) stream.dispose();
+      else stream.finish();
       assistantMsg.streaming = false;
       state.abortController = null;
       setStreaming(false);
@@ -3047,8 +3143,7 @@ async function sendMessage() {
 
         if (eventName === "delta" && payload.text) {
           assistantMsg.status = "";
-          assistantMsg.text += payload.text;
-          scheduleRenderMessages();
+          stream.append(payload.text);
         } else if (eventName === "status" && payload.text) {
           assistantMsg.status = payload.text;
           renderMessages();
@@ -3056,6 +3151,8 @@ async function sendMessage() {
           if (payload.sessionId) setActiveSessionId(payload.sessionId, agentId, activeProfile);
           assistantMsg.status = "";
           assistantMsg.streaming = false;
+          // Flush the bounded stream text before deciding on the empty fallback.
+          stream.finish();
           if (!assistantMsg.text) assistantMsg.text = "(No text output returned.)";
           renderMessages();
         } else if (eventName === "error") {
@@ -3076,6 +3173,8 @@ async function sendMessage() {
       assistantMsg.text = error.message || "Failed to reach local bridge.";
     }
   } finally {
+    if (assistantMsg.isError) stream.dispose();
+    else stream.finish();
     assistantMsg.streaming = false;
     state.abortController = null;
     state.activeRequestId = "";
