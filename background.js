@@ -69,10 +69,68 @@ const embedContentPorts = new Set();
 const agentRunPorts = new Set();
 let latestPublishedTab = null;
 
-// Restrict chrome.storage.local (API keys, bridge token, user profile) to trusted extension contexts only.
-chrome.storage.local
-  ?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" })
-  .catch((error) => console.warn("[Browse Plus Agent] setAccessLevel failed:", error));
+// ---------------------------------------------------------------------------
+// Secrets storage lockdown
+// ---------------------------------------------------------------------------
+
+/**
+ * chrome.storage.local holds secrets: API keys, the bridge token, the user
+ * profile and T3 cookie backups. They must never be readable by content
+ * scripts, so the area is pinned to TRUSTED_CONTEXTS.
+ *
+ * Fail closed: the level is enforced AND verified, and every secrets write
+ * below refuses to persist when the lockdown could not be applied.
+ *
+ * Enforce + verify TRUSTED_CONTEXTS. Never throws; resolves to `{ ok, error }`.
+ */
+async function checkTrustedStorageAccess() {
+  const area = chrome.storage?.local;
+  const setAccessLevel = area?.setAccessLevel?.bind(area);
+  if (typeof setAccessLevel !== "function") {
+    return {
+      ok: false,
+      error:
+        "chrome.storage.local.setAccessLevel is unavailable, so stored secrets cannot be hidden from content scripts.",
+    };
+  }
+  try {
+    await setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  } catch (error) {
+    return {
+      ok: false,
+      error: `chrome.storage.local could not be restricted to trusted contexts: ${error?.message || error}`,
+    };
+  }
+  if (typeof area.getAccessLevel === "function") {
+    let level = "";
+    try {
+      level = await area.getAccessLevel();
+    } catch {
+      level = "";
+    }
+    if (typeof level === "string" && level && level !== "TRUSTED_CONTEXTS") {
+      return {
+        ok: false,
+        error: `chrome.storage.local access level is ${level}, not TRUSTED_CONTEXTS.`,
+      };
+    }
+  }
+  return { ok: true, error: "" };
+}
+
+async function ensureSecretsStorageAccess() {
+  const state = await checkTrustedStorageAccess();
+  if (!state.ok) {
+    console.error("[Browse Plus Agent] Secrets storage is not locked down:", state.error);
+  }
+  return state;
+}
+
+// Verify the lockdown at startup so a failure is reported immediately instead
+// of at the first secrets write (or never).
+ensureSecretsStorageAccess().catch((error) => {
+  console.error("[Browse Plus Agent] Secrets storage check failed:", error);
+});
 
 // ---------------------------------------------------------------------------
 // Side panel behaviour
@@ -340,14 +398,24 @@ async function getSavedCookieOriginals() {
 }
 
 async function setSavedCookieOriginals(map) {
+  const empty = !map || Object.keys(map).length === 0;
+  if (!empty) {
+    const access = await ensureSecretsStorageAccess();
+    if (!access.ok) {
+      console.warn("[Browse Plus Agent] Refusing to persist the cookie backup:", access.error);
+      return false;
+    }
+  }
   try {
-    if (!map || Object.keys(map).length === 0) {
+    if (empty) {
       await chrome.storage.local.remove(UPGRADED_COOKIES_KEY);
     } else {
       await chrome.storage.local.set({ [UPGRADED_COOKIES_KEY]: map });
     }
-  } catch {
-    /* ignore */
+    return true;
+  } catch (error) {
+    console.warn("[Browse Plus Agent] Could not persist the cookie backup:", error);
+    return false;
   }
 }
 
@@ -381,7 +449,12 @@ async function upgradeCookieForIframe(cookie, fallbackOrigin) {
       expirationDate: typeof cookie.expirationDate === "number" ? cookie.expirationDate : null,
       storeId: cookie.storeId,
     };
-    await setSavedCookieOriginals(originals);
+    // Never upgrade a cookie we could not back up: the restore path needs it.
+    const saved = await setSavedCookieOriginals(originals);
+    if (!saved) {
+      console.warn("[Browse Plus Agent] Cookie upgrade aborted: the original could not be stored.");
+      return false;
+    }
   }
 
   const details = {

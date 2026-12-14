@@ -27,6 +27,65 @@ import {
 const BRIDGE_ONBOARDING_DISMISSED_KEY = "bridgeOnboardingDismissed";
 const LAST_SESSION_KEY = "lastChatSession";
 
+// ---------------------------------------------------------------------------
+// Secrets storage lockdown
+// ---------------------------------------------------------------------------
+
+/**
+ * chrome.storage.local holds secrets: API keys, the bridge token and the user
+ * profile. They must never be readable by content scripts, so the area is
+ * pinned to TRUSTED_CONTEXTS before every secrets write.
+ *
+ * Fail closed: if the access level cannot be enforced, the value is NOT stored
+ * and the caller reports the error in the UI.
+ */
+async function ensureSecretsStorageAccess() {
+  const area = chrome.storage?.local;
+  const setAccessLevel = area?.setAccessLevel?.bind(area);
+  if (typeof setAccessLevel !== "function") {
+    return {
+      ok: false,
+      error:
+        "chrome.storage.local.setAccessLevel is unavailable, so stored secrets cannot be hidden from content scripts.",
+    };
+  }
+  try {
+    await setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  } catch (error) {
+    return {
+      ok: false,
+      error: `chrome.storage.local could not be restricted to trusted contexts: ${error?.message || error}`,
+    };
+  }
+  if (typeof area.getAccessLevel === "function") {
+    let level = "";
+    try {
+      level = await area.getAccessLevel();
+    } catch {
+      level = "";
+    }
+    if (typeof level === "string" && level && level !== "TRUSTED_CONTEXTS") {
+      return {
+        ok: false,
+        error: `chrome.storage.local access level is ${level}, not TRUSTED_CONTEXTS.`,
+      };
+    }
+  }
+  return { ok: true, error: "" };
+}
+
+/** Persist secrets only once content scripts can no longer read them. */
+async function writeSecretsLocal(patch) {
+  const access = await ensureSecretsStorageAccess();
+  if (!access.ok) return access;
+  try {
+    await chrome.storage.local.set(patch);
+  } catch (error) {
+    return { ok: false, error: `Could not save locally: ${error?.message || error}` };
+  }
+  return { ok: true, error: "" };
+}
+
 const AGENT_SETUP_PROMPT = `Install and start the Browse Plus Agent local bridge on this machine:
 
 1. Check that Node.js 18+ is installed (\`node -v\`). If missing or older than 18, install or switch to Node.js 18+.
@@ -444,14 +503,19 @@ async function onSaveApiKeys() {
   const nextAnthropic = ui.anthropicKey.value.trim();
   const nextGemini = ui.geminiKey.value.trim();
 
-  apiKeys = {
+  const nextApiKeys = {
     "openai-api": nextOpenAi || apiKeys["openai-api"] || "",
     "anthropic-api": nextAnthropic || apiKeys["anthropic-api"] || "",
     "gemini-api": nextGemini || apiKeys["gemini-api"] || "",
   };
 
   try {
-    await chrome.storage.local.set({ [API_KEYS_KEY]: apiKeys });
+    const written = await writeSecretsLocal({ [API_KEYS_KEY]: nextApiKeys });
+    if (!written.ok) {
+      setStatus(ui.keysStatus, `Not saved: ${written.error}`, "error");
+      return;
+    }
+    apiKeys = nextApiKeys;
     settings.openaiBaseUrl = openaiBaseUrl;
     savedOpenAiBaseUrl = openaiBaseUrl;
     await chrome.storage.sync.set({ openaiBaseUrl });
@@ -507,7 +571,11 @@ async function onSaveProfile() {
   }
   userProfile = { ...PROFILE_DEFAULTS, ...next };
   try {
-    await chrome.storage.local.set({ [USER_PROFILE_KEY]: userProfile });
+    const written = await writeSecretsLocal({ [USER_PROFILE_KEY]: userProfile });
+    if (!written.ok) {
+      setStatus(ui.profileStatus, `Not saved: ${written.error}`, "error");
+      return;
+    }
     setStatus(ui.profileStatus, "Personal details saved locally (never synced).");
   } catch (error) {
     setStatus(ui.profileStatus, `Save failed: ${error.message || error}`, "error");
@@ -1121,8 +1189,12 @@ async function onSave(event) {
 
   try {
     if (enteredBridgeToken) {
+      const written = await writeSecretsLocal({ [BRIDGE_TOKEN_KEY]: enteredBridgeToken });
+      if (!written.ok) {
+        setStatus(ui.status, `Not saved: ${written.error}`, "error");
+        return;
+      }
       bridgeToken = enteredBridgeToken;
-      await chrome.storage.local.set({ [BRIDGE_TOKEN_KEY]: bridgeToken });
     }
     if (!persistChatHistory) {
       await chrome.storage.local.remove(LAST_SESSION_KEY).catch(() => {});
