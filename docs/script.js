@@ -32,9 +32,9 @@
     revealItems.forEach((el) => observer.observe(el));
   }
 
-  /* Gentle parallax on the hero product shot */
+  /* Gentle parallax on the hero product shot (desktop only) */
   const browser = document.querySelector(".browser");
-  if (browser && !reduced) {
+  if (browser && !reduced && window.matchMedia("(min-width: 761px)").matches) {
     let ticking = false;
     const update = () => {
       const y = Math.min(window.scrollY, 900);
