@@ -3,17 +3,17 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Browse Plus Agent — Your active tab, already in the prompt</title>
-  <meta name="description" content="A Chrome and Vivaldi side-panel extension that brings local AI coding agents into your browser, with automatic active-tab context and Browse MCP integration." />
+  <title>Browse Plus Agent</title>
+  <meta name="description" content="Local AI coding agents in your Chrome or Vivaldi side panel, with the active tab already in the prompt and Browse MCP integration." />
   <meta name="theme-color" content="#000000" />
   <link rel="canonical" href="https://meviusisback.github.io/browser-plus-agent/" />
   <link rel="icon" type="image/png" href="assets/icon128.png" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="Browse Plus Agent" />
   <meta property="og:description" content="Your active tab, already in the prompt." />
-  <meta property="og:image" content="https://meviusisback.github.io/browser-plus-agent/assets/logo-dark.png" />
+  <meta property="og:image" content="https://meviusisback.github.io/browser-plus-agent/assets/icon128.png" />
   <meta property="og:url" content="https://meviusisback.github.io/browser-plus-agent/" />
-  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:card" content="summary" />
   <script type="application/ld+json">
     {
       "@context": "https://schema.org",
@@ -25,12 +25,12 @@
       "codeRepository": "https://github.com/meviusisback/browser-plus-agent",
       "license": "https://opensource.org/licenses/MIT",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-      "description": "A Chrome and Vivaldi side-panel extension that brings local AI coding agents into your browser, with automatic active-tab context and Browse MCP integration."
+      "description": "Local AI coding agents in your Chrome or Vivaldi side panel, with the active tab already in the prompt and Browse MCP integration."
     }
   </script>
   <link rel="preload" href="assets/fonts/inter-var.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="styles.css" />
-  <noscript><style>[data-reveal] { opacity: 1; transform: none; } .marquee-track { animation: none; }</style></noscript>
+  <noscript><style>[data-reveal] { opacity: 1; transform: none; filter: none; } .marquee-track { animation: none; }</style></noscript>
 </head>
 <body>
 
@@ -44,8 +44,7 @@
     <nav class="nav-links" aria-label="Primary">
       <a href="#modes">Modes</a>
       <a href="#features">Features</a>
-      <a href="#agents">Agents</a>
-      <a href="#security">Security</a>
+      <a href="#security">Privacy</a>
       <a href="#install">Install</a>
     </nav>
     <a class="nav-cta" href="https://github.com/meviusisback/browser-plus-agent" target="_blank" rel="noopener">
@@ -56,27 +55,26 @@
 
   <main id="main">
 
-    <!-- ───────────────────────── Hero ───────────────────────── -->
+    <!-- Hero -->
     <section class="hero" id="top">
       <div class="hero-glow" aria-hidden="true"></div>
 
       <p class="eyebrow hero-eyebrow" data-reveal>
         <span class="status-dot" aria-hidden="true"></span>
-        Manifest V3 · Chrome &amp; Vivaldi side panel
+        Chrome &amp; Vivaldi side panel
       </p>
 
-      <h1 class="hero-title" data-reveal style="--d:.05s">
+      <h1 class="hero-title" data-reveal style="--d:.06s">
         Your active tab.
         <span class="gradient-text">Already in the prompt.</span>
       </h1>
 
-      <p class="hero-sub" data-reveal style="--d:.1s">
-        Browse Plus Agent puts local AI coding agents in your browser's side panel.
-        Switch tabs and the context follows. Ask your agent to read, click or fill,
-        and Browse MCP lets it actually use the page.
+      <p class="hero-sub" data-reveal style="--d:.12s">
+        Local AI coding agents in your browser side panel, with the active tab
+        already in the prompt.
       </p>
 
-      <div class="hero-actions" data-reveal style="--d:.15s">
+      <div class="hero-actions" data-reveal style="--d:.18s">
         <a class="btn btn-primary" href="#install">Get started</a>
         <a class="btn btn-ghost" href="https://github.com/meviusisback/browser-plus-agent" target="_blank" rel="noopener">
           View on GitHub
@@ -84,10 +82,9 @@
         </a>
       </div>
 
-      <p class="hero-meta" data-reveal style="--d:.2s">Free and open source · MIT · Local-first</p>
+      <p class="hero-meta" data-reveal style="--d:.24s">Free · Open source · MIT</p>
 
-      <!-- Product shot -->
-      <div class="hero-stage" data-reveal style="--d:.2s">
+      <div class="hero-stage" data-reveal style="--d:.24s">
         <div class="browser" role="img" aria-label="The Browse Plus Agent side panel open next to a web page, with the active tab tag inserted into the prompt.">
           <div class="browser-bar">
             <span class="dots" aria-hidden="true"><span class="dot dot-r"></span><span class="dot dot-y"></span><span class="dot dot-g"></span></span>
@@ -104,14 +101,10 @@
                 <span class="page-mock-pill">API reference</span>
               </div>
               <h2 class="page-mock-title">Build with the API</h2>
-              <p class="page-mock-lede">Everything you need to authenticate, paginate and stream responses.</p>
               <div class="skeleton skeleton-lg"></div>
               <div class="skeleton"></div>
               <div class="skeleton skeleton-sm"></div>
-              <div class="page-mock-code">
-                <span class="code-key">GET</span> /v1/messages
-                <span class="code-dim">{ "limit": 20 }</span>
-              </div>
+              <div class="page-mock-code"><span class="code-key">GET</span> /v1/messages <span class="code-dim">{ "limit": 20 }</span></div>
               <div class="prompt-chip">
                 <span class="prompt-chip-text">[Active Tab: "Docs – API" (https://example.com/api)]</span>
                 <span class="caret" aria-hidden="true"></span>
@@ -122,51 +115,43 @@
             </aside>
           </div>
         </div>
-        <p class="stage-caption">Native chat, embedded in your browser. Your tab arrives with the message.</p>
       </div>
     </section>
 
-    <!-- ───────────────────── Agent marquee ───────────────────── -->
-    <section class="marquee-section" aria-label="Supported agents">
-      <p class="marquee-label" data-reveal>Works with the agents you already run</p>
-      <div class="marquee" data-reveal>
-        <div class="marquee-track">
-          <span class="marquee-group">
-            <span>OpenCode</span><i></i><span>Hermes Agent</span><i></i><span>Claude Code</span><i></i><span>Codex CLI</span><i></i><span>Gemini CLI</span><i></i><span>Antigravity</span><i></i><span>Ollama</span><i></i><span>llama.cpp</span><i></i><span>Pi</span><i></i><span>OMP</span><i></i><span>T3 Code</span><i></i><span>Orca</span><i></i>
-          </span>
-          <span class="marquee-group" aria-hidden="true">
-            <span>OpenCode</span><i></i><span>Hermes Agent</span><i></i><span>Claude Code</span><i></i><span>Codex CLI</span><i></i><span>Gemini CLI</span><i></i><span>Antigravity</span><i></i><span>Ollama</span><i></i><span>llama.cpp</span><i></i><span>Pi</span><i></i><span>OMP</span><i></i><span>T3 Code</span><i></i><span>Orca</span><i></i>
-          </span>
-        </div>
+    <!-- Agent marquee -->
+    <div class="marquee" aria-label="Supported agents">
+      <div class="marquee-track">
+        <span class="marquee-group">
+          <span>OpenCode</span><i></i><span>Hermes</span><i></i><span>Claude Code</span><i></i><span>Codex</span><i></i><span>Gemini CLI</span><i></i><span>Antigravity</span><i></i><span>Ollama</span><i></i><span>llama.cpp</span><i></i><span>Pi</span><i></i><span>OMP</span><i></i><span>T3 Code</span><i></i><span>Orca</span><i></i>
+        </span>
+        <span class="marquee-group" aria-hidden="true">
+          <span>OpenCode</span><i></i><span>Hermes</span><i></i><span>Claude Code</span><i></i><span>Codex</span><i></i><span>Gemini CLI</span><i></i><span>Antigravity</span><i></i><span>Ollama</span><i></i><span>llama.cpp</span><i></i><span>Pi</span><i></i><span>OMP</span><i></i><span>T3 Code</span><i></i><span>Orca</span><i></i>
+        </span>
       </div>
-    </section>
+    </div>
 
-    <!-- ───────────────────────── Modes ───────────────────────── -->
+    <!-- Modes -->
     <section class="section" id="modes">
       <div class="section-inner">
         <header class="section-head" data-reveal>
           <p class="eyebrow">Two modes</p>
-          <h2 class="section-title">Two ways to work.<br /><span class="dim">One side panel.</span></h2>
-          <p class="section-sub">Switch between them anytime from Settings. Both share the same active-tab context.</p>
+          <h2 class="section-title">Chat, or your<br /><span class="dim">own Web UI.</span></h2>
+          <p class="section-sub">Switch anytime in Settings.</p>
         </header>
 
         <div class="modes-grid">
           <article class="mode-card" data-reveal>
             <div class="mode-copy">
               <p class="mode-label">Mode 01</p>
-              <h3>Native Multi-Agent Chat</h3>
-              <p>A clean, built-in chat that talks straight to your local agents through a zero-dependency bridge.</p>
-              <ul class="chip-row" aria-label="Supported agents in chat mode">
+              <h3>Native chat</h3>
+              <p>Talk to local agents through a zero-dependency bridge.</p>
+              <ul class="chip-row" aria-label="Some supported agents">
                 <li class="chip">OpenCode</li>
                 <li class="chip">Hermes</li>
-                <li class="chip">Pi</li>
-                <li class="chip">OMP</li>
                 <li class="chip">Claude Code</li>
                 <li class="chip">Codex</li>
                 <li class="chip">Gemini</li>
-                <li class="chip">Antigravity</li>
                 <li class="chip">Ollama</li>
-                <li class="chip">llama.cpp</li>
               </ul>
             </div>
             <div class="mode-visual chat-mock" aria-hidden="true">
@@ -175,12 +160,12 @@
                 <span class="chat-live"><span class="status-dot"></span>Local</span>
               </div>
               <div class="chat-body">
-                <div class="chat-bubble chat-user">Summarize this page and list the endpoints.</div>
+                <div class="chat-bubble chat-user">Summarize this page.</div>
                 <div class="chat-bubble chat-agent-msg">
                   <span class="agent-name">OpenCode</span>
-                  This page documents the API. Main endpoints: <code>/v1/messages</code>, <code>/v1/files</code>, <code>/v1/models</code>…
+                  It documents the API: <code>/v1/messages</code>, <code>/v1/files</code>, <code>/v1/models</code>.
                 </div>
-                <div class="chat-typing" aria-hidden="true"><span></span><span></span><span></span></div>
+                <div class="chat-typing"><span></span><span></span><span></span></div>
               </div>
               <div class="chat-input">
                 <span class="chat-tag">[Active Tab: Docs – API]</span>
@@ -194,10 +179,9 @@
             <div class="mode-copy">
               <p class="mode-label">Mode 02</p>
               <h3>Embedded Web UI</h3>
-              <p>Embeds T3 Code (or any web UI) full-screen in the panel, handles the cookie and iframe plumbing, and syncs your tab into the prompt.</p>
-              <ul class="chip-row" aria-label="Embedded web UI details">
+              <p>Run T3 Code, or any web UI, full-screen in the panel.</p>
+              <ul class="chip-row" aria-label="Embedded web UI options">
                 <li class="chip">T3 Code</li>
-                <li class="chip">127.0.0.1:3773</li>
                 <li class="chip">Any web UI</li>
               </ul>
             </div>
@@ -209,7 +193,6 @@
               <div class="webui-body">
                 <div class="webui-side">
                   <div class="webui-side-item is-active">New thread</div>
-                  <div class="webui-side-item">Side panel polish</div>
                   <div class="webui-side-item">Bridge token</div>
                   <div class="webui-side-item">MCP setup</div>
                 </div>
@@ -228,248 +211,73 @@
       </div>
     </section>
 
-    <!-- ──────────────────────── Features ─────────────────────── -->
-    <section class="section section-tight" id="features">
+    <!-- Features -->
+    <section class="section" id="features">
       <div class="section-inner">
         <header class="section-head" data-reveal>
           <p class="eyebrow">Features</p>
-          <h2 class="section-title">Small extension.<br /><span class="dim">Big leverage.</span></h2>
+          <h2 class="section-title">Everything you need.<br /><span class="dim">Nothing you don't.</span></h2>
         </header>
-
-        <div class="feature" data-reveal>
-          <div class="feature-copy">
-            <p class="eyebrow">Context</p>
-            <h3>The page comes with you.</h3>
-            <p>Title and URL update on tab switch, navigation, title change and window focus. Pause it with Auto-sync, or attach the current tab to a single message with + Tab.</p>
-            <ul class="check-list">
-              <li>Works in both chat and Web UI modes</li>
-              <li>Safe tag updates that never touch your draft</li>
-              <li>Per-message tab attachment when you want it</li>
-            </ul>
-          </div>
-          <div class="feature-visual">
-            <div class="mock tab-mock" aria-hidden="true">
-              <div class="tab-strip">
-                <span class="tab is-active">Docs – API</span>
-                <span class="tab">Pricing</span>
-                <span class="tab">Blog</span>
-              </div>
-              <div class="tab-address">
-                <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
-                https://example.com/api
-              </div>
-              <div class="tab-page">
-                <div class="skeleton skeleton-lg"></div>
-                <div class="skeleton"></div>
-                <div class="skeleton skeleton-sm"></div>
-                <div class="prompt-chip prompt-chip-small">
-                  <span class="prompt-chip-text">[Active Tab: "Docs – API" (https://example.com/api)]</span>
-                  <span class="caret"></span>
-                </div>
-              </div>
-              <div class="tab-toggle">
-                <span>Auto-sync</span>
-                <span class="switch is-on" role="presentation"><span class="switch-knob"></span></span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="feature feature-flip" data-reveal>
-          <div class="feature-copy">
-            <p class="eyebrow">Browse MCP</p>
-            <h3>Let your agent actually browse.</h3>
-            <p>Pair with <code>browse</code> and your agent gets real browser tools: snapshot the page, click, fill fields, take a screenshot. Settings checks the CLI, the relay and the extension pairing for you.</p>
-            <ul class="check-list">
-              <li>Browse health check with a 3-step guide</li>
-              <li>One-click MCP auto-configure for your agents</li>
-            </ul>
-          </div>
-          <div class="feature-visual">
-            <div class="mock terminal-mock" aria-hidden="true">
-              <div class="terminal-head"><span class="dots"><span class="dot dot-r"></span><span class="dot dot-y"></span><span class="dot dot-g"></span></span><span class="terminal-title">browse · pairing</span><span class="terminal-badge">connected</span></div>
-              <div class="terminal-body">
-                <p><span class="t-dim">$</span> browse health</p>
-                <p><span class="t-ok">✓</span> CLI installed <span class="t-dim">opencode-browse</span></p>
-                <p><span class="t-ok">✓</span> Relay <span class="t-dim">127.0.0.1:19988</span></p>
-                <p><span class="t-ok">✓</span> Extension paired</p>
-                <p class="t-gap"><span class="t-dim">$</span> browse mcp install -y</p>
-                <p><span class="t-ok">✓</span> Agent configs updated</p>
-                <div class="terminal-actions">
-                  <span class="action-pill">snapshot</span>
-                  <span class="action-pill">click</span>
-                  <span class="action-pill">fill</span>
-                  <span class="action-pill">screenshot</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="feature" data-reveal>
-          <div class="feature-copy">
-            <p class="eyebrow">Discovery</p>
-            <h3>It finds your stack.</h3>
-            <p>Scan &amp; Auto-Configure detects the agents you already have installed, checks your Browse setup, and links MCP configs in one click.</p>
-            <ul class="check-list">
-              <li>OpenCode, Hermes, Pi, OMP, Claude, Codex, Gemini, Antigravity, Ollama, llama.cpp</li>
-              <li>T3 Code and Orca detection too</li>
-            </ul>
-          </div>
-          <div class="feature-visual">
-            <div class="mock scan-mock" aria-hidden="true">
-              <div class="scan-head">
-                <span>Scanning your machine…</span>
-                <span class="scan-count">12 found</span>
-              </div>
-              <ul class="scan-list">
-                <li><span class="scan-orb orb-violet">O</span> OpenCode <span class="scan-check">✓</span></li>
-                <li><span class="scan-orb orb-blue">H</span> Hermes Agent <span class="scan-check">✓</span></li>
-                <li><span class="scan-orb orb-green">C</span> Claude Code <span class="scan-check">✓</span></li>
-                <li><span class="scan-orb orb-orange">X</span> Codex CLI <span class="scan-check">✓</span></li>
-                <li><span class="scan-orb orb-teal">G</span> Gemini CLI <span class="scan-check">✓</span></li>
-                <li><span class="scan-orb orb-pink">O</span> Ollama <span class="scan-check">✓</span></li>
-              </ul>
-              <div class="scan-progress"><span></span></div>
-              <div class="scan-foot">Auto-configure agents <span class="scan-btn">Install</span></div>
-            </div>
-          </div>
-        </div>
 
         <div class="grid-features">
           <article class="feature-card" data-reveal>
+            <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 4v5"/></svg></div>
+            <h3>Active tab, automatically</h3>
+            <p>Title and URL follow every switch, update and focus change.</p>
+          </article>
+          <article class="feature-card" data-reveal style="--d:.05s">
+            <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/></svg></div>
+            <h3>Browse MCP ready</h3>
+            <p>Pair with <code>browse</code> and your agent can snapshot, click, fill and screenshot the page.</p>
+          </article>
+          <article class="feature-card" data-reveal style="--d:.1s">
+            <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.5"/></svg></div>
+            <h3>Finds your stack</h3>
+            <p>One scan detects your installed agents and your Browse setup.</p>
+          </article>
+          <article class="feature-card" data-reveal>
             <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m8 6-6 6 6 6M16 6l6 6-6 6"/></svg></div>
             <h3>Zero dependencies</h3>
-            <p>Plain HTML, CSS and modern JavaScript. No framework, no bundler, no build step needed to load the extension.</p>
+            <p>Plain HTML, CSS and JavaScript. No framework, no bundler.</p>
           </article>
           <article class="feature-card" data-reveal style="--d:.05s">
             <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></div>
             <h3>Safe prompt updates</h3>
-            <p>Only the leading <code>[Active Tab: …]</code> tag is replaced. React textareas and Lexical / ProseMirror composers are supported.</p>
+            <p>Only the tab tag is replaced, never your draft.</p>
           </article>
           <article class="feature-card" data-reveal style="--d:.1s">
-            <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.5 0 4.8 1 6.5 2.6M21 4v5h-5"/></svg></div>
-            <h3>Offline, not broken</h3>
-            <p>Clear cards with copyable commands and Retry buttons when the bridge or T3 Code isn't running.</p>
-          </article>
-          <article class="feature-card" data-reveal>
-            <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></div>
-            <h3>Light &amp; dark</h3>
-            <p>A theme toggle that matches the rest of your setup, with a toolbar you can collapse out of the way.</p>
-          </article>
-          <article class="feature-card" data-reveal style="--d:.05s">
-            <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/><circle cx="12" cy="12" r="3"/></svg></div>
-            <h3>Screenshot shortcut</h3>
-            <p><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> captures a region of the active tab straight into chat.</p>
-          </article>
-          <article class="feature-card" data-reveal style="--d:.1s">
-            <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg></div>
-            <h3>Durable event bus</h3>
-            <p><code>chrome.storage.local</code> keeps tab context flowing across service-worker restarts.</p>
+            <div class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
+            <h3>Local by default</h3>
+            <p>Bridge token, pinned origin, ephemeral history.</p>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- ──────────────────────── Statement ────────────────────── -->
-    <section class="statement" aria-label="Engineering philosophy">
-      <div class="statement-inner" data-reveal>
-        <p class="eyebrow">Under the hood</p>
-        <p class="statement-line">
-          No frameworks.<br />
-          No bundler.<br />
-          <span class="statement-accent">No dependencies.</span>
-        </p>
-        <p class="statement-sub">Plain HTML, CSS and modern JavaScript. Load it unpacked and go.</p>
-      </div>
-    </section>
-
-    <!-- ───────────────────────── Agents ──────────────────────── -->
-    <section class="section" id="agents">
-      <div class="section-inner">
-        <header class="section-head" data-reveal>
-          <p class="eyebrow">Compatibility</p>
-          <h2 class="section-title">Plays well with<br /><span class="dim">your stack.</span></h2>
-          <p class="section-sub">Local agents, embedded UIs and direct APIs. Mix them however you work.</p>
-        </header>
-
-        <div class="agents-grid">
-          <div class="agents-col" data-reveal>
-            <h3><span class="legend-dot dot-violet"></span>Local &amp; CLI agents</h3>
-            <ul class="agent-list">
-              <li>OpenCode</li>
-              <li>Hermes Agent</li>
-              <li>Pi</li>
-              <li>OMP (Oh My Pi)</li>
-              <li>Claude Code</li>
-              <li>Codex CLI</li>
-              <li>Gemini CLI</li>
-              <li>Antigravity (agy)</li>
-              <li>Ollama</li>
-              <li>llama.cpp</li>
-            </ul>
-          </div>
-          <div class="agents-col" data-reveal style="--d:.05s">
-            <h3><span class="legend-dot dot-sky"></span>Embedded web UIs</h3>
-            <ul class="agent-list">
-              <li>T3 Code</li>
-              <li>Orca</li>
-              <li>Any web UI over HTTP</li>
-            </ul>
-            <h3 class="agents-col-second"><span class="legend-dot dot-green"></span>Direct API providers</h3>
-            <ul class="agent-list">
-              <li>OpenAI</li>
-              <li>Anthropic</li>
-              <li>Gemini</li>
-              <li>OpenAI-compatible endpoints</li>
-            </ul>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ──────────────────────── Security ─────────────────────── -->
+    <!-- Privacy -->
     <section class="section security" id="security">
       <div class="security-glow" aria-hidden="true"></div>
-      <div class="section-inner">
-        <header class="section-head" data-reveal>
-          <p class="eyebrow">Security</p>
-          <h2 class="section-title">Yours stays yours.</h2>
-          <p class="section-sub">Local-first defaults, with the sharp edges filed off.</p>
-        </header>
-
-        <div class="security-grid">
-          <article class="security-card" data-reveal>
-            <div class="security-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.5 8-10V5l-8-3-8 3v7c0 6.5 8 10 8 10Z"/></svg></div>
-            <h3>A bridge with a bearer token</h3>
-            <p>A 256-bit token is generated on first start. Host and Content-Type are validated, and only the extension origin you pin can talk to it.</p>
-          </article>
-          <article class="security-card" data-reveal style="--d:.05s">
-            <div class="security-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
-            <h3>Context is opt-in</h3>
-            <p>Live page snapshots and personal form details need explicit consent before they're sent anywhere.</p>
-          </article>
-          <article class="security-card" data-reveal style="--d:.1s">
-            <div class="security-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M3 12h18"/><circle cx="12" cy="12" r="9"/></svg></div>
-            <h3>Mutations ask first</h3>
-            <p>Navigate, click and fill require per-action confirmation. The bridge never passes auto-approve flags like <code>--yolo</code>.</p>
-          </article>
-          <article class="security-card" data-reveal style="--d:.15s">
-            <div class="security-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg></div>
-            <h3>History is ephemeral</h3>
-            <p>Chat history isn't persisted by default. API keys and tokens stay in local storage, never in sync.</p>
-          </article>
+      <div class="section-inner security-inner">
+        <div class="security-copy" data-reveal>
+          <p class="eyebrow">Privacy</p>
+          <h2 class="security-title">Local by default.</h2>
+          <p class="security-sub">Your pages, keys and prompts stay on your machine unless you send them somewhere.</p>
         </div>
+        <ul class="security-list" data-reveal style="--d:.08s">
+          <li><span>Bearer-token bridge</span><span class="security-note">loopback only</span></li>
+          <li><span>Pinned extension origin</span><span class="security-note">no open CORS</span></li>
+          <li><span>Opt-in page context</span><span class="security-note">snapshots &amp; profile</span></li>
+          <li><span>Ephemeral chat history</span><span class="security-note">keys stay local</span></li>
+        </ul>
       </div>
     </section>
 
-    <!-- ───────────────────────── Install ─────────────────────── -->
+    <!-- Install -->
     <section class="section" id="install">
       <div class="section-inner">
         <header class="section-head" data-reveal>
           <p class="eyebrow">Get started</p>
-          <h2 class="section-title">Up and running<br /><span class="dim">in minutes.</span></h2>
-          <p class="section-sub">Load it unpacked, start the bridge, and let the panel configure the rest.</p>
+          <h2 class="section-title">Three steps.</h2>
         </header>
 
         <div class="install-grid">
@@ -477,22 +285,22 @@
             <li class="step" data-reveal>
               <span class="step-num">01</span>
               <div>
-                <h3>Load the extension</h3>
-                <p>Open <code>chrome://extensions</code>, turn on Developer mode, and choose <strong>Load unpacked</strong> from this repository.</p>
+                <h3>Load unpacked</h3>
+                <p>Open <code>chrome://extensions</code>, enable Developer mode, and choose <strong>Load unpacked</strong> from this repository.</p>
               </div>
             </li>
             <li class="step" data-reveal style="--d:.05s">
               <span class="step-num">02</span>
               <div>
                 <h3>Start the bridge</h3>
-                <p>Run <code>npm run bridge</code> with Node 18+, then paste the token into <strong>Settings → Local Bridge Token</strong>.</p>
+                <p>Run <code>npm run bridge</code> with Node 18+, then paste the token into <strong>Settings</strong>.</p>
               </div>
             </li>
             <li class="step" data-reveal style="--d:.1s">
               <span class="step-num">03</span>
               <div>
-                <h3>Scan &amp; auto-configure</h3>
-                <p>One click finds your agents, checks your Browse setup, and wires up MCP configs.</p>
+                <h3>Scan &amp; configure</h3>
+                <p>One click finds your agents and wires up MCP configs.</p>
               </div>
             </li>
           </ol>
@@ -503,26 +311,23 @@
               <span class="code-title">terminal</span>
               <button class="copy-btn" type="button" data-copy="npm run bridge">Copy</button>
             </div>
-            <pre class="code-body"><code><span class="c-dim"># start the local bridge (zero dependencies)</span>
+            <pre class="code-body"><code><span class="c-dim"># start the local bridge</span>
 npm run bridge
 
-<span class="c-dim"># then paste the token into Settings</span>
+<span class="c-dim"># paste this into Settings</span>
 cat ~/.config/browse-plus-agent/bridge.token</code></pre>
-            <div class="code-foot">
-              <span class="status-dot"></span>
-              Listening on <code>127.0.0.1:4773</code>
-            </div>
+            <div class="code-foot"><span class="status-dot"></span>Listening on <code>127.0.0.1:4773</code></div>
           </div>
         </div>
 
         <div class="install-actions" data-reveal>
           <a class="btn btn-primary" href="https://github.com/meviusisback/browser-plus-agent" target="_blank" rel="noopener">Get the code</a>
           <a class="btn btn-ghost" href="https://github.com/meviusisback/browser-plus-agent#readme" target="_blank" rel="noopener">
-            Read the full setup guide
+            Setup guide
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </a>
         </div>
-        <p class="requirements" data-reveal>Chromium 116+ · Node 18+ only for the bridge · T3 Code optional</p>
+        <p class="requirements" data-reveal>Chromium 116+ · Node 18+ for the bridge · T3 Code optional</p>
       </div>
     </section>
 
@@ -539,10 +344,10 @@ cat ~/.config/browse-plus-agent/bridge.token</code></pre>
           <a href="https://github.com/meviusisback/browser-plus-agent" target="_blank" rel="noopener">GitHub</a>
           <a href="https://github.com/meviusisback/browser-plus-agent#readme" target="_blank" rel="noopener">README</a>
           <a href="https://github.com/meviusisback/browser-plus-agent/issues" target="_blank" rel="noopener">Issues</a>
-          <a href="https://github.com/meviusisback/browser-plus-agent/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+          <a href="https://github.com/meviusisback/browser-plus-agent/blob/main/LICENSE" target="_blank" rel="noopener">MIT</a>
         </nav>
       </div>
-      <p class="footer-fine">© 2026 Browse Plus Agent · Built with plain HTML, CSS and JavaScript.</p>
+      <p class="footer-fine">© 2026 Browse Plus Agent</p>
     </div>
   </footer>
 
