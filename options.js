@@ -156,6 +156,12 @@ const ui = {
   chkAgentsDetail: document.getElementById("chkAgentsDetail"),
   browseActionStatus: document.getElementById("browseActionStatus"),
   browseGuide: document.getElementById("browseGuide"),
+  // Ardia native CLI provider
+  chkArdiaCliBadge: document.getElementById("chkArdiaCliBadge"),
+  chkArdiaCliDetail: document.getElementById("chkArdiaCliDetail"),
+  chkArdiaCtlBadge: document.getElementById("chkArdiaCtlBadge"),
+  chkArdiaCtlDetail: document.getElementById("chkArdiaCtlDetail"),
+  ardiaGuide: document.getElementById("ardiaGuide"),
   mcpSnippet: document.getElementById("mcpSnippet"),
   copyMcpSnippet: document.getElementById("copyMcpSnippet"),
   // Direct API keys (stored locally)
@@ -832,6 +838,7 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
 
     renderAgentList(allAgents);
     renderBrowseHealth(bridgeData.browse, true);
+    renderArdiaHealth(bridgeData.ardia, true);
 
     setStatus(
       ui.scanStatus,
@@ -928,6 +935,7 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
       },
       false,
     );
+    renderArdiaHealth(null, false);
 
     setStatus(
       ui.scanStatus,
@@ -1202,6 +1210,64 @@ function renderBrowseHealth(browse, hasBridge) {
   ui.configureBrowseBtn.hidden = !cliOk;
   // Auto-collapse the guide when everything is healthy; keep open when anything needs attention.
   ui.browseGuide.open = !(cliOk && relayOk && extOk && configured.length > 0);
+}
+
+function renderArdiaHealth(ardia, hasBridge) {
+  if (!ui.chkArdiaCliBadge || !ui.chkArdiaCtlBadge) return;
+  if (!hasBridge) {
+    setTile(ui.chkArdiaCliBadge, ui.chkArdiaCliDetail, "warn", "Needs bridge", "Run `npm run bridge` to check");
+    setTile(
+      ui.chkArdiaCtlBadge,
+      ui.chkArdiaCtlDetail,
+      "warn",
+      "Unknown",
+      "Start bridge to inspect Ardia CLI status",
+    );
+    if (ui.ardiaGuide) ui.ardiaGuide.open = true;
+    return;
+  }
+
+  const installed = Boolean(ardia?.installed);
+  const ready = ardia?.status === "ready";
+  const cliOff = ardia?.status === "cli-control-off";
+
+  setTile(
+    ui.chkArdiaCliBadge,
+    ui.chkArdiaCliDetail,
+    installed ? "ok" : "warn",
+    installed ? "Installed" : "Not installed",
+    installed ? ardia?.executable || "ardia on PATH" : "Install Ardia or add `ardia` to PATH / ~/.local/bin",
+  );
+
+  if (ready) {
+    setTile(
+      ui.chkArdiaCtlBadge,
+      ui.chkArdiaCtlDetail,
+      "ok",
+      "Connected",
+      `${ardia?.tabCount || 0} tab${ardia?.tabCount === 1 ? "" : "s"} via Ardia CLI`,
+    );
+  } else if (cliOff) {
+    setTile(
+      ui.chkArdiaCtlBadge,
+      ui.chkArdiaCtlDetail,
+      "warn",
+      "CLI control off",
+      'Enable "Let the ardia command control Ardia" in Ardia Settings',
+    );
+  } else if (!installed) {
+    setTile(ui.chkArdiaCtlBadge, ui.chkArdiaCtlDetail, "warn", "Not available", "Install Ardia first");
+  } else {
+    setTile(
+      ui.chkArdiaCtlBadge,
+      ui.chkArdiaCtlDetail,
+      "err",
+      "Error",
+      ardia?.message || "Ardia CLI did not respond",
+    );
+  }
+
+  if (ui.ardiaGuide) ui.ardiaGuide.open = !ready;
 }
 
 async function onConfigureBrowse() {

@@ -60,11 +60,13 @@ function defaultExecAsync(bin, args, { timeout = 4000, cwd = os.homedir() } = {}
     execFile(
       bin,
       args,
-      { env: process.env, timeout, cwd, maxBuffer: 2 * 1024 * 1024 },
+      { env: process.env, timeout, cwd, maxBuffer: 2 * 1024 * 1024, shell: false },
       (error, stdout, stderr) => {
         resolve({
           ok: !error,
           code: error?.code ?? 0,
+          timedOut: Boolean(error?.killed && error?.signal === "SIGTERM"),
+          signal: error?.signal ?? null,
           stdout: String(stdout || ""),
           stderr: String(stderr || ""),
         });
@@ -658,4 +660,435 @@ export function createFastBrowseDiscoverer({
   }
 
   return { discover, invalidateSetup };
+}
+
+// ---------------------------------------------------------------------------
+// Native Ardia CLI provider
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_ARDIA_TTL_MS = 10_000;
+export const DEFAULT_ARDIA_TIMEOUT_MS = 2_000;
+export const DEFAULT_ARDIA_ACTIVATE_TIMEOUT_MS = 5_000;
+export const ARDIA_CLI_CONTROL_TOGGLE = "Let the ardia command control Ardia";
+export const ARDIA_SETUP_HINT = `Open Ardia → Settings and enable "${ARDIA_CLI_CONTROL_TOGGLE}".`;
+export const ARDIA_CLI_CONTROL_OFF_MESSAGE = `Ardia CLI control is off or Ardia is unreachable. ${ARDIA_SETUP_HINT}`;
+
+const ARDIA_TAB_ID_PATTERN = /^tab-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Locate the Ardia CLI without spawning anything.
+ *
+ * Searches PATH plus the XDG and per-user locations Ardia installs its
+ * launcher/CLI into (`~/.local/bin`, `$XDG_BIN_HOME`, and the
+ * `ardia-gpui/ProgramsV3/cli` data directory).
+ *
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   home?: string,
+ *   exists?: (candidate: string) => boolean,
+ * }} [options]
+ * @returns {string | null}
+ */
+export function findArdiaBinary({
+  env = process.env,
+  home = os.homedir(),
+  exists = existsSync,
+} = {}) {
+  const pathDirs = String(env.PATH || "")
+    .split(path.delimiter)
+    .filter(Boolean);
+  const xdgBinHome = String(env.XDG_BIN_HOME || "").trim() || path.join(home, ".local", "bin");
+  const xdgDataHome = String(env.XDG_DATA_HOME || "").trim() || path.join(home, ".local", "share");
+
+  const plainDirs = Array.from(
+    new Set([
+      xdgBinHome,
+      path.join(home, ".local", "bin"),
+      ...pathDirs,
+      "/usr/local/bin",
+      "/usr/bin",
+      "/opt/ardia/bin",
+    ]),
+  );
+  for (const dir of plainDirs) {
+    const candidate = path.join(dir, "ardia");
+    try {
+      if (exists(candidate)) return candidate;
+    } catch {
+      /* try the next candidate */
+    }
+  }
+
+  const cliDirs = Array.from(
+    new Set([
+      path.join(xdgDataHome, "ardia-gpui", "ProgramsV3", "cli"),
+      path.join(home, ".local", "share", "ardia-gpui", "ProgramsV3", "cli"),
+      path.join(xdgDataHome, "ardia", "cli"),
+    ]),
+  );
+  for (const dir of cliDirs) {
+    for (const name of [".browser-launcher", "ardia"]) {
+      const candidate = path.join(dir, name);
+      try {
+        if (exists(candidate)) return candidate;
+      } catch {
+        /* try the next candidate */
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse and normalise `ardia tabs --flat --json` output into the extension's
+ * tab model (the same canonical fields as relay tabs, plus Ardia metadata).
+ *
+ * @param {string} stdout
+ * @returns {{
+ *   ok: boolean,
+ *   error?: string,
+ *   tabs: any[],
+ *   activeTabId: string | null,
+ *   windows: number,
+ *   profiles: string[],
+ * }}
+ */
+export function parseArdiaTabs(stdout) {
+  const text = typeof stdout === "string" ? stdout.trim() : "";
+  if (!text) {
+    return {
+      ok: false,
+      error: "ardia tabs returned empty output.",
+      tabs: [],
+      activeTabId: null,
+      windows: 0,
+      profiles: [],
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return {
+      ok: false,
+      error: "ardia tabs returned malformed JSON.",
+      tabs: [],
+      activeTabId: null,
+      windows: 0,
+      profiles: [],
+    };
+  }
+  if (!Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: "ardia tabs JSON must be an array.",
+      tabs: [],
+      activeTabId: null,
+      windows: 0,
+      profiles: [],
+    };
+  }
+
+  const tabs = [];
+  const windows = new Set();
+  const profiles = new Set();
+  let activeTabId = null;
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (entry.type !== undefined && entry.type !== "tab") continue;
+    const id = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : null;
+    if (!id) continue;
+    const customTitle = typeof entry.customTitle === "string" ? entry.customTitle : "";
+    const rawTitle = typeof entry.title === "string" ? entry.title : "";
+    const title = customTitle.trim() || rawTitle;
+    const windowId = typeof entry.window === "string" ? entry.window : "";
+    const profile = typeof entry.profile === "string" ? entry.profile : "";
+    const index = Number(entry.index);
+    const active = Boolean(entry.active);
+    if (windowId) windows.add(windowId);
+    if (profile) profiles.add(profile);
+    if (active && !activeTabId) activeTabId = id;
+    tabs.push({
+      id,
+      url: typeof entry.url === "string" ? entry.url : "",
+      title,
+      lent: false,
+      owner: "ardia",
+      lastUsed: "",
+      busy: false,
+      active,
+      index: Number.isFinite(index) ? index : 0,
+      window: windowId,
+      profile,
+      pinned: Boolean(entry.pinned),
+      muted: Boolean(entry.muted),
+      asleep: Boolean(entry.asleep),
+      section: typeof entry.section === "string" ? entry.section : "",
+      customTitle,
+    });
+  }
+
+  return {
+    ok: true,
+    tabs,
+    activeTabId: activeTabId || tabs.find((t) => t.active)?.id || null,
+    windows: windows.size,
+    profiles: Array.from(profiles),
+  };
+}
+
+/**
+ * Create the cached Ardia provider discoverer.
+ *
+ * `status()` is backed by a stale-while-revalidate TTL cache so the side panel's
+ * 1-4s poll never spawns the CLI on every poll; an initial/forced read is
+ * bounded by `timeoutMs` and a stale read answers immediately. `activateTab()`
+ * always runs a fresh `ardia tabs activate --json <id>` with an argument array.
+ *
+ * @param {{
+ *   findBinary?: () => string | null,
+ *   execAsync?: (bin: string, args: string[], options?: { timeout?: number }) => Promise<{ ok: boolean, code?: number | string, stdout?: string, stderr?: string, timedOut?: boolean }>,
+ *   ttlMs?: number,
+ *   minForceIntervalMs?: number,
+ *   timeoutMs?: number,
+ *   activateTimeoutMs?: number,
+ *   now?: () => number,
+ * }} options
+ */
+export function createArdiaDiscoverer({
+  findBinary = () => findArdiaBinary(),
+  execAsync = defaultExecAsync,
+  ttlMs = DEFAULT_ARDIA_TTL_MS,
+  minForceIntervalMs = DEFAULT_MIN_FORCE_INTERVAL_MS,
+  timeoutMs = DEFAULT_ARDIA_TIMEOUT_MS,
+  activateTimeoutMs = DEFAULT_ARDIA_ACTIVATE_TIMEOUT_MS,
+  now = () => Date.now(),
+} = {}) {
+  const statusCache = createStaleWhileRevalidateCache({
+    ttlMs,
+    minForceIntervalMs,
+    now,
+    fetcher: () => fetchStatus(),
+  });
+
+  function currentBinary() {
+    try {
+      return findBinary() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function baseStatus(executable) {
+    return {
+      provider: "ardia",
+      installed: Boolean(executable),
+      executable: executable || null,
+      connected: false,
+      cliControl: null,
+      status: executable ? "unreachable" : "not-installed",
+      message: executable
+        ? "Checking Ardia CLI…"
+        : "Ardia CLI not found. Install Ardia or add the `ardia` command to PATH.",
+      nextStep: executable
+        ? null
+        : "Install Ardia and make sure `ardia` is on PATH or in ~/.local/bin.",
+      tabs: [],
+      activeTabId: null,
+      tabCount: 0,
+      windows: 0,
+      profiles: [],
+    };
+  }
+
+  function cliOffStatus(executable) {
+    return {
+      ...baseStatus(executable),
+      cliControl: false,
+      status: "cli-control-off",
+      message: ARDIA_CLI_CONTROL_OFF_MESSAGE,
+      nextStep: ARDIA_SETUP_HINT,
+    };
+  }
+
+  function failureStatus(executable, status, message, nextStep = ARDIA_SETUP_HINT) {
+    return {
+      ...baseStatus(executable),
+      status,
+      message,
+      nextStep,
+    };
+  }
+
+  async function fetchStatus() {
+    const executable = currentBinary();
+    if (!executable) return baseStatus(null);
+
+    let res = null;
+    try {
+      res = await execAsync(executable, ["tabs", "--flat", "--json"], { timeout: timeoutMs });
+    } catch (error) {
+      return failureStatus(
+        executable,
+        "error",
+        `Could not run ardia: ${error?.message || String(error)}`,
+      );
+    }
+
+    if (res?.timedOut) {
+      return failureStatus(
+        executable,
+        "unreachable",
+        `ardia tabs timed out after ${timeoutMs}ms. ${ARDIA_SETUP_HINT}`,
+      );
+    }
+    if (res?.ok === false && Number(res?.code) === 2) {
+      return cliOffStatus(executable);
+    }
+    if (!res?.ok) {
+      const code = res?.code ?? "unknown";
+      const detail = String(res?.stderr || "")
+        .trim()
+        .split(/\r?\n/)[0]
+        .slice(0, 200);
+      return failureStatus(
+        executable,
+        "error",
+        `ardia tabs failed (exit ${code})${detail ? `: ${detail}` : "."}`,
+      );
+    }
+
+    const parsed = parseArdiaTabs(String(res?.stdout || ""));
+    if (!parsed.ok) {
+      return failureStatus(executable, "error", parsed.error);
+    }
+    return {
+      ...baseStatus(executable),
+      connected: true,
+      cliControl: true,
+      status: "ready",
+      message: parsed.tabs.length
+        ? `${parsed.tabs.length} Ardia tab${parsed.tabs.length === 1 ? "" : "s"} available.`
+        : "Ardia is reachable (no open tabs).",
+      nextStep: null,
+      tabs: parsed.tabs,
+      activeTabId: parsed.activeTabId,
+      tabCount: parsed.tabs.length,
+      windows: parsed.windows,
+      profiles: parsed.profiles,
+    };
+  }
+
+  /** @param {{ force?: boolean }} [options] */
+  async function status({ force = false } = {}) {
+    return statusCache.get({ force });
+  }
+
+  /** Explicit fresh check (invalidates the cache first). */
+  async function refresh() {
+    statusCache.invalidate();
+    return statusCache.get();
+  }
+
+  function invalidate() {
+    statusCache.invalidate();
+  }
+
+  function peek() {
+    return statusCache.peek();
+  }
+
+  /**
+   * Focus/show one Ardia tab in its window (`ardia tabs activate --json <id>`).
+   * The tab id is validated as an Ardia `tab-…` id and passed as one argument.
+   *
+   * @param {string} tabId
+   * @param {{ timeout?: number }} [options]
+   */
+  async function activateTab(tabId, { timeout = activateTimeoutMs } = {}) {
+    const id = typeof tabId === "string" ? tabId.trim() : "";
+    if (!ARDIA_TAB_ID_PATTERN.test(id)) {
+      return {
+        ok: false,
+        status: "error",
+        error: "Invalid Ardia tab id.",
+        nextStep: null,
+      };
+    }
+    const executable = currentBinary();
+    if (!executable) {
+      return {
+        ok: false,
+        status: "not-installed",
+        error: "Ardia CLI not found. Install Ardia or add the `ardia` command to PATH.",
+        nextStep: "Install Ardia and make sure `ardia` is on PATH or in ~/.local/bin.",
+      };
+    }
+
+    let res = null;
+    try {
+      res = await execAsync(executable, ["tabs", "activate", "--json", id], { timeout });
+    } catch (error) {
+      return {
+        ok: false,
+        status: "error",
+        error: `Could not run ardia: ${error?.message || String(error)}`,
+        nextStep: ARDIA_SETUP_HINT,
+      };
+    }
+    if (res?.timedOut) {
+      return {
+        ok: false,
+        status: "unreachable",
+        error: `ardia tabs activate timed out after ${timeout}ms. ${ARDIA_SETUP_HINT}`,
+        nextStep: ARDIA_SETUP_HINT,
+      };
+    }
+    if (res?.ok === false && Number(res?.code) === 2) {
+      return {
+        ok: false,
+        status: "cli-control-off",
+        code: 2,
+        error: ARDIA_CLI_CONTROL_OFF_MESSAGE,
+        nextStep: ARDIA_SETUP_HINT,
+      };
+    }
+    if (!res?.ok) {
+      const code = res?.code ?? "unknown";
+      const detail = String(res?.stderr || "")
+        .trim()
+        .split(/\r?\n/)[0]
+        .slice(0, 200);
+      return {
+        ok: false,
+        status: "error",
+        code: typeof res?.code === "number" ? res.code : code,
+        error: `ardia tabs activate failed (exit ${code})${detail ? `: ${detail}` : "."}`,
+        nextStep: ARDIA_SETUP_HINT,
+      };
+    }
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(res?.stdout || ""));
+    } catch {
+      parsed = null;
+    }
+    if (parsed && typeof parsed === "object" && parsed.ok === false) {
+      return {
+        ok: false,
+        status: "error",
+        error: "Ardia refused to activate the tab.",
+        nextStep: ARDIA_SETUP_HINT,
+      };
+    }
+    return {
+      ok: true,
+      status: "ready",
+      tabId: id,
+      applied: Number.isFinite(Number(parsed?.applied)) ? Number(parsed.applied) : 1,
+    };
+  }
+
+  return { status, refresh, activateTab, invalidate, peek };
 }

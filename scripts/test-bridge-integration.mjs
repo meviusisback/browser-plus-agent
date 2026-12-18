@@ -32,6 +32,44 @@ const EXTENSION_ID = "a".repeat(32);
 const OTHER_EXTENSION_ID = "b".repeat(32);
 
 const BROWSER_MARKER = path.join(tmpRoot, "browse-cli-spawned.marker");
+const ARDIA_LOG = path.join(tmpRoot, "ardia-invocations.jsonl");
+const ARDIA_EXIT2_FLAG = path.join(tmpRoot, "ardia-exit2.flag");
+const ARDIA_MALFORMED_FLAG = path.join(tmpRoot, "ardia-malformed.flag");
+const ARDIA_EMPTY_FLAG = path.join(tmpRoot, "ardia-empty.flag");
+
+const ARDIA_TABS_FIXTURE = [
+  {
+    type: "tab",
+    id: "tab-it-1",
+    url: "https://example.test/one",
+    title: "One",
+    customTitle: null,
+    pinned: false,
+    active: false,
+    muted: false,
+    asleep: false,
+    index: 0,
+    window: "w-it-1",
+    profile: "default",
+    section: "Tabs",
+  },
+  {
+    type: "tab",
+    id: "tab-it-2",
+    url: "https://example.test/two",
+    title: "Two original",
+    customTitle: "Two custom",
+    pinned: true,
+    active: true,
+    muted: false,
+    asleep: false,
+    index: 1,
+    window: "w-it-1",
+    profile: "default",
+    section: "Top Apps",
+  },
+];
+const ARDIA_TABS_JSON = JSON.stringify(ARDIA_TABS_FIXTURE);
 
 /**
  * Stub `claude`:
@@ -99,6 +137,31 @@ if (!isWorker) {
   });
   rl.on("close", () => process.exit(0));
 }
+`;
+
+/** Stub `ardia`: records argv, serves tabs JSON, activates tabs, and can exit 2. */
+const FAKE_ARDIA = `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(ARDIA_LOG)}, JSON.stringify(args) + "\\n");
+if (fs.existsSync(${JSON.stringify(ARDIA_EXIT2_FLAG)})) {
+  process.stderr.write("Ardia unreachable or disconnected\\n");
+  process.exit(2);
+}
+if (args[0] === "tabs" && args.includes("--flat")) {
+  if (fs.existsSync(${JSON.stringify(ARDIA_MALFORMED_FLAG)})) {
+    process.stdout.write("not json");
+    process.exit(0);
+  }
+  if (fs.existsSync(${JSON.stringify(ARDIA_EMPTY_FLAG)})) process.exit(0);
+  process.stdout.write(${JSON.stringify(ARDIA_TABS_JSON)});
+  process.exit(0);
+}
+if (args[0] === "tabs" && args[1] === "activate") {
+  process.stdout.write(JSON.stringify({ ok: true, applied: 1 }));
+  process.exit(0);
+}
+process.exit(1);
 `;
 
 /** Stub `browse`: records that it was spawned, then answers with empty status JSON. */
@@ -174,6 +237,15 @@ const authHeaders = () => ({
   origin: `chrome-extension://${EXTENSION_ID}`,
 });
 
+function readArdiaLog() {
+  if (!existsSync(ARDIA_LOG)) return [];
+  return readFileSync(ARDIA_LOG, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
 async function chat(agentId, message, requestId) {
   const res = await fetch(`http://127.0.0.1:${PORT}/api/chat`, {
     method: "POST",
@@ -189,6 +261,7 @@ before(async () => {
   mkdirSync(binDir, { recursive: true });
   writeBin("claude", FAKE_CLAUDE);
   writeBin("browse", FAKE_BROWSE);
+  writeBin("ardia", FAKE_ARDIA);
 
   PORT = await freePort();
   TOKEN = "t".repeat(64);
@@ -264,6 +337,10 @@ describe("/api/browse/status fast path", () => {
     // that a 1-4s poll must be served entirely from cache + an HTTP relay probe.
     const warm = await fetch(`http://127.0.0.1:${PORT}/api/browse/status`, { headers: authHeaders() });
     assert.equal(warm.status, 200);
+    // Let the bridge's startup background discovery finish its one setup spawn
+    // before clearing the marker, so this test only measures poll behaviour.
+    const discovered = await fetch(`http://127.0.0.1:${PORT}/api/discover`, { headers: authHeaders() });
+    assert.equal(discovered.status, 200);
     rmSync(BROWSER_MARKER, { force: true });
 
     for (let i = 0; i < 3; i += 1) {
@@ -312,6 +389,159 @@ describe("POST /api/chat worker fallback", () => {
     assert.equal(deltas.join(""), "Hello");
     assert.equal(events.filter((e) => e.event === "done").length, 1);
     assert.equal(events.filter((e) => e.event === "error").length, 0);
+  });
+});
+
+describe("native Ardia CLI provider", () => {
+  const ardiaStatus = (query = "") =>
+    fetch(`http://127.0.0.1:${PORT}/api/ardia/status${query}`, { headers: authHeaders() });
+  const activate = (body) =>
+    fetch(`http://127.0.0.1:${PORT}/api/ardia/tabs/activate`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify(body),
+    });
+
+  it("discovers ardia, maps tabs JSON, and reports provider status in /api/discover", async () => {
+    const statusRes = await ardiaStatus("?refresh=1");
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json();
+    assert.equal(statusBody.ok, true);
+    assert.equal(statusBody.ardia.installed, true);
+    assert.equal(statusBody.ardia.connected, true);
+    assert.equal(statusBody.ardia.cliControl, true);
+    assert.equal(statusBody.ardia.status, "ready");
+    assert.equal(statusBody.ardia.tabCount, 2);
+    assert.equal(statusBody.ardia.activeTabId, "tab-it-2");
+    assert.equal(statusBody.ardia.tabs[1].title, "Two custom");
+    assert.equal(statusBody.ardia.tabs[1].pinned, true);
+    assert.equal(statusBody.ardia.tabs[1].owner, "ardia");
+
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/discover`, { headers: authHeaders() });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.ardia.provider, "ardia");
+    assert.equal(body.ardia.status, "ready");
+    assert.equal(body.ardia.tabCount, 2);
+  });
+
+  it("serves repeat /api/ardia/status and /api/browse/status polls without spawning ardia", async () => {
+    const warm = await ardiaStatus("?refresh=1");
+    assert.equal((await warm.json()).ardia.status, "ready");
+    rmSync(ARDIA_LOG, { force: true });
+
+    for (let i = 0; i < 4; i += 1) {
+      const res = await ardiaStatus();
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(body.ardia.status, "ready");
+    }
+    for (let i = 0; i < 3; i += 1) {
+      const res = await fetch(`http://127.0.0.1:${PORT}/api/browse/status`, { headers: authHeaders() });
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(body.ardia.status, "ready");
+    }
+    assert.equal(existsSync(ARDIA_LOG), false, "status polls must not spawn ardia");
+  });
+
+  it("focuses a tab through POST /api/ardia/tabs/activate with an argv array", async () => {
+    rmSync(ARDIA_LOG, { force: true });
+    const res = await activate({ tabId: "tab-it-2" });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.tabId, "tab-it-2");
+    assert.equal(body.applied, 1);
+    assert.deepEqual(readArdiaLog(), [["tabs", "activate", "--json", "tab-it-2"]]);
+
+    const before = readArdiaLog().length;
+    const bad = await activate({ tabId: "--help" });
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).ok, false);
+    assert.equal(readArdiaLog().length, before, "invalid tab ids must not spawn ardia");
+  });
+
+  it("surfaces exit status 2 (CLI control off) with the Settings toggle guidance", async () => {
+    writeFileSync(ARDIA_EXIT2_FLAG, "1");
+    try {
+      const res = await ardiaStatus("?refresh=1");
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ardia.status, "cli-control-off");
+      assert.equal(body.ardia.cliControl, false);
+      assert.equal(body.ardia.connected, false);
+      assert.match(body.ardia.message, /Let the ardia command control Ardia/);
+      assert.match(body.ardia.nextStep, /Let the ardia command control Ardia/);
+
+      const act = await activate({ tabId: "tab-it-2" });
+      assert.equal(act.status, 503);
+      const actBody = await act.json();
+      assert.equal(actBody.ok, false);
+      assert.equal(actBody.status, "cli-control-off");
+      assert.equal(actBody.code, 2);
+      assert.match(actBody.error, /Let the ardia command control Ardia/);
+    } finally {
+      rmSync(ARDIA_EXIT2_FLAG, { force: true });
+    }
+    const restored = await ardiaStatus("?refresh=1");
+    assert.equal((await restored.json()).ardia.status, "ready");
+  });
+
+  it("handles malformed JSON and empty output from ardia gracefully", async () => {
+    writeFileSync(ARDIA_MALFORMED_FLAG, "1");
+    try {
+      const res = await ardiaStatus("?refresh=1");
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ardia.status, "error");
+      assert.match(body.ardia.message, /malformed JSON/i);
+      assert.deepEqual(body.ardia.tabs, []);
+    } finally {
+      rmSync(ARDIA_MALFORMED_FLAG, { force: true });
+    }
+
+    writeFileSync(ARDIA_EMPTY_FLAG, "1");
+    try {
+      const res = await ardiaStatus("?refresh=1");
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ardia.status, "error");
+      assert.match(body.ardia.message, /empty output/i);
+    } finally {
+      rmSync(ARDIA_EMPTY_FLAG, { force: true });
+      await ardiaStatus("?refresh=1");
+    }
+  });
+
+  it("keeps bearer-token and Origin checks on the new Ardia endpoints", async () => {
+    const noToken = await fetch(`http://127.0.0.1:${PORT}/api/ardia/status`);
+    assert.equal(noToken.status, 401);
+
+    const foreignOrigin = await fetch(`http://127.0.0.1:${PORT}/api/ardia/status`, {
+      headers: { ...authHeaders(), origin: "https://evil.example" },
+    });
+    assert.equal(foreignOrigin.status, 403);
+
+    const otherExtension = await fetch(`http://127.0.0.1:${PORT}/api/ardia/status`, {
+      headers: { ...authHeaders(), origin: `chrome-extension://${OTHER_EXTENSION_ID}` },
+    });
+    assert.equal(otherExtension.status, 403);
+
+    const postNoToken = await fetch(`http://127.0.0.1:${PORT}/api/ardia/tabs/activate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tabId: "tab-it-2" }),
+    });
+    assert.equal(postNoToken.status, 401);
+
+    const postForeign = await fetch(`http://127.0.0.1:${PORT}/api/ardia/tabs/activate`, {
+      method: "POST",
+      headers: { ...authHeaders(), origin: "https://evil.example" },
+      body: JSON.stringify({ tabId: "tab-it-2" }),
+    });
+    assert.equal(postForeign.status, 403);
   });
 });
 

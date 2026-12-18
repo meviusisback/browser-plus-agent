@@ -173,6 +173,7 @@ const ui = {
   effortSection: document.getElementById("effortSection"),
   effortPills: document.getElementById("effortPills"),
   browsePill: document.getElementById("browsePill"),
+  ardiaPill: document.getElementById("ardiaPill"),
   newChat: document.getElementById("newChat"),
   workflowsToggle: document.getElementById("workflowsToggle"),
   workflowsRunDot: document.getElementById("workflowsRunDot"),
@@ -224,6 +225,7 @@ const state = {
   discoveredAgents: [],
   backendsProbed: false,
   browseStatus: null,
+  ardiaStatus: null,
   activeTab: null,
   attachTab: true,
   attachProfile: false,
@@ -545,6 +547,35 @@ function bindEvents() {
       }
     }
     openOptions();
+  });
+  ui.ardiaPill?.addEventListener("click", async () => {
+    const ardia = state.ardiaStatus;
+    if (!state.bridgeOnline || !ardia || ardia.status !== "ready") {
+      openOptions();
+      return;
+    }
+    const targetId =
+      ardia.activeTabId ||
+      (Array.isArray(ardia.tabs) ? (ardia.tabs.find((t) => t.active) || ardia.tabs[0])?.id : null);
+    if (!targetId) {
+      toast("No Ardia tab is open to focus.", true);
+      return;
+    }
+    const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+    const res = await fetchBridgeJson(
+      `${bridgeUrl}/api/ardia/tabs/activate`,
+      4000,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tabId: targetId }),
+      },
+    );
+    if (res?.ok) {
+      toast("Focused the Ardia tab.");
+      return;
+    }
+    toast(res?.error || "Could not focus the Ardia tab.", true);
   });
   ui.retry.addEventListener("click", () => probeEmbedServer({ loadFrame: true }));
 
@@ -1243,13 +1274,15 @@ function bridgeHeaders(targetUrl, extra = {}) {
   return buildBridgeHeaders(targetUrl, state.bridgeToken, extra);
 }
 
-async function fetchBridgeJson(url, timeoutMs = 2000) {
+async function fetchBridgeJson(url, timeoutMs = 2000, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       cache: "no-store",
-      headers: bridgeHeaders(url),
+      method: options.method || "GET",
+      headers: bridgeHeaders(url, options.headers || {}),
+      body: options.body,
       signal: controller.signal,
     });
     if (res.status === 401) {
@@ -1258,7 +1291,10 @@ async function fetchBridgeJson(url, timeoutMs = 2000) {
     if (res.status === 403) {
       return { ok: false, forbidden: true };
     }
-    if (!res.ok) return null;
+    if (!res.ok) {
+      // Preserve a structured error body (e.g. Ardia CLI control off) when present.
+      return await res.json().catch(() => null);
+    }
     return await res.json();
   } catch {
     return null;
@@ -1321,11 +1357,13 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   if (state.bridgeOnline) {
     state.discoveredAgents = [...directApiAgents, ...(bridgeRes.agents || [])];
     state.browseStatus = bridgeRes.browse || null;
+    state.ardiaStatus = bridgeRes.ardia || null;
     ui.bridgeBanner.hidden = true;
     setStatusDot("online", `Bridge connected (${bridgeUrl})`);
   } else if (state.bridgeAuthFailed) {
     state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
+    state.ardiaStatus = null;
     ui.bridgeBanner.hidden = false;
     if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge token required";
     if (ui.bridgeBannerDetail) {
@@ -1337,6 +1375,7 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
     const envLine = `Environment=BPA_ALLOWED_EXTENSION_ID=${chrome.runtime.id}`;
     state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
+    state.ardiaStatus = null;
     ui.bridgeBanner.hidden = false;
     if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge rejected extension origin";
     if (ui.bridgeBannerDetail) {
@@ -1347,6 +1386,7 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   } else {
     state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
+    state.ardiaStatus = null;
     if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge offline";
     if (ui.bridgeBannerDetail) {
       ui.bridgeBannerDetail.innerHTML = "Run <code>npm run bridge</code> in the extension folder.";
@@ -1363,6 +1403,7 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   state.backendsProbed = true;
   renderAgentSelect();
   renderBrowsePill();
+  renderArdiaPill();
   if (state.messages.length === 0) renderMessages();
   if (state.bridgeOnline) warmupActiveAgent();
 }
@@ -2049,7 +2090,9 @@ async function refreshBrowseStatus({ finalCheck = false } = {}) {
   const res = await fetchBridgeJson(`${bridgeUrl}/api/browse/status`, 1800);
   if (res?.ok && res.browse) {
     state.browseStatus = res.browse;
+    if (res.ardia) state.ardiaStatus = res.ardia;
     renderBrowsePill();
+    renderArdiaPill();
     maybeFocusNewRelayTab(res.browse, { finalCheck });
   }
 }
@@ -2127,6 +2170,47 @@ function renderBrowsePill() {
     ui.browsePill.dataset.tooltip =
       "Opencode Browse extension is NOT clicked ON in any tab.\nClick the Opencode Browse icon on the page if the agent needs to control an open tab.";
   }
+}
+
+function renderArdiaPill() {
+  if (!ui.ardiaPill) return;
+  const ardia = state.ardiaStatus;
+  ui.ardiaPill.classList.remove("is-ok", "is-warn", "is-err");
+  ui.ardiaPill.removeAttribute("title");
+
+  if (!state.bridgeOnline || !ardia) {
+    ui.ardiaPill.hidden = true;
+    return;
+  }
+  ui.ardiaPill.hidden = false;
+
+  if (ardia.status === "ready") {
+    ui.ardiaPill.textContent = "Ardia";
+    ui.ardiaPill.classList.add("is-ok");
+    ui.ardiaPill.dataset.tooltip =
+      `Ardia CLI provider connected (${ardia.tabCount || 0} tab${ardia.tabCount === 1 ? "" : "s"}).\nClick to focus the active Ardia tab.\nOpenCode Browse works alongside this provider.`;
+    return;
+  }
+
+  if (ardia.status === "cli-control-off") {
+    ui.ardiaPill.textContent = "Ardia off";
+    ui.ardiaPill.classList.add("is-warn");
+    ui.ardiaPill.dataset.tooltip =
+      `Ardia CLI control is off or Ardia is unreachable.\nOpen Ardia → Settings and enable "Let the ardia command control Ardia".\nClick to open Settings.`;
+    return;
+  }
+
+  if (!ardia.installed || ardia.status === "not-installed") {
+    ui.ardiaPill.textContent = "Ardia Setup";
+    ui.ardiaPill.classList.add("is-warn");
+    ui.ardiaPill.dataset.tooltip =
+      "Ardia CLI not found. Install Ardia or make sure `ardia` is on PATH or in ~/.local/bin.\nClick to open Settings.";
+    return;
+  }
+
+  ui.ardiaPill.textContent = "Ardia";
+  ui.ardiaPill.classList.add("is-err");
+  ui.ardiaPill.dataset.tooltip = `${ardia.message || "Ardia CLI status unavailable."}\nClick to open Settings.`;
 }
 
 function buildThinkingHtml(label = "Thinking") {
