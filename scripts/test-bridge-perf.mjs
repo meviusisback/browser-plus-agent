@@ -475,8 +475,8 @@ const CLI_STATUS_STDOUT = JSON.stringify({
 
 function makeProbe({ text = NESTED_RELAY_TEXT, reachable = true } = {}) {
   const calls = [];
-  const probeHttp = async (url, timeoutMs) => {
-    calls.push({ url, timeoutMs });
+  const probeHttp = async (url, timeoutMs, headers) => {
+    calls.push({ url, timeoutMs, headers });
     return { reachable, status: reachable ? 200 : 0, text: reachable ? text : "" };
   };
   return { probeHttp, calls };
@@ -664,6 +664,52 @@ describe("createFastBrowseDiscoverer", () => {
 
     assert.equal(calls, 1);
     for (const payload of results) assert.equal(payload.installed, true);
+  });
+
+  it("authenticates live relay polls and maps targets without 5-minute tab caching", async () => {
+    let lent = false;
+    const calls = [];
+    const probeHttp = async (url, timeoutMs, headers) => {
+      calls.push({ url, timeoutMs, headers });
+      return {
+        reachable: true,
+        status: 200,
+        text: JSON.stringify({
+          connected: true,
+          browsers: [{ id: "chrome-omarchy", name: "Chrome", connected: true, tabs: 1 }],
+          targets: [
+            {
+              tab: 42,
+              url: "https://news.test/",
+              title: "News",
+              lent,
+              owner: "user",
+              lastUsed: "2026-12-18T11:49:10.219Z",
+              busy: false,
+            },
+          ],
+        }),
+      };
+    };
+    const exec = makeExec();
+    const discoverer = createFastBrowseDiscoverer({
+      probeHttp,
+      readRelayToken: () => "relay-secret",
+      findBinary: () => "/opt/browse",
+      execAsync: exec.execAsync,
+    });
+
+    const off = await discoverer.discover();
+    assert.equal(exec.calls.length, 0, "live relay must bypass the CLI cache");
+    assert.equal(calls[0].url, DEFAULT_RELAY_URL);
+    assert.equal(calls[0].headers.Authorization, "Bearer relay-secret");
+    assert.equal(off.tabs[0].id, 42);
+    assert.equal(off.tabs[0].lent, false);
+
+    lent = true;
+    const on = await discoverer.discover();
+    assert.equal(exec.calls.length, 0);
+    assert.equal(on.tabs[0].lent, true, "toggling Browse ON must appear on the very next poll");
   });
 
   it("supports the flat relay payload shape", async () => {

@@ -13,11 +13,11 @@
  */
 
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const DEFAULT_RELAY_URL = "http://127.0.0.1:19988/status";
+export const DEFAULT_RELAY_URL = "http://127.0.0.1:19988/extension/status";
 export const DEFAULT_SETUP_TTL_MS = 5 * 60 * 1000;
 export const DEFAULT_MIN_FORCE_INTERVAL_MS = 2000;
 
@@ -74,11 +74,36 @@ function defaultExecAsync(bin, args, { timeout = 4000, cwd = os.homedir() } = {}
 }
 
 /**
+ * Read the local browse relay bearer token (stored next to the relay state).
+ * @returns {string}
+ */
+function defaultReadRelayToken() {
+  const dataDirs = [
+    process.env.OPENCODE_BROWSER_HOME ? path.join(process.env.OPENCODE_BROWSER_HOME, "browse") : "",
+    process.env.OPENCODE_BROWSER_HOME || "",
+    process.env.XDG_DATA_HOME ? path.join(process.env.XDG_DATA_HOME, "browse") : "",
+    path.join(os.homedir(), ".local", "share", "browse"),
+  ].filter(Boolean);
+  for (const dir of dataDirs) {
+    try {
+      const file = path.join(dir, "relay-token");
+      if (!existsSync(file)) continue;
+      const token = readFileSync(file, "utf8").trim();
+      if (token) return token;
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return "";
+}
+
+/**
  * @param {string} url
  * @param {number} [timeoutMs]
+ * @param {Record<string, string>} [headers]
  * @returns {Promise<{ reachable: boolean, status: number, text: string }>}
  */
-async function defaultProbeHttp(url, timeoutMs = 1500) {
+async function defaultProbeHttp(url, timeoutMs = 1500, headers = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -86,6 +111,7 @@ async function defaultProbeHttp(url, timeoutMs = 1500) {
       signal: controller.signal,
       cache: "no-store",
       redirect: "manual",
+      headers,
     });
     const text = await res.text().catch(() => "");
     return { reachable: res.status >= 200 && res.status < 500, status: res.status, text };
@@ -304,6 +330,7 @@ function parseRelayBody(text) {
 function relayHasShape(relay) {
   if (!relay || typeof relay !== "object") return false;
   if (Array.isArray(relay.tabs)) return true;
+  if (Array.isArray(relay.targets)) return true;
   if (Array.isArray(relay.browsers)) return true;
   if (relay.extension && typeof relay.extension === "object" && !Array.isArray(relay.extension)) {
     return true;
@@ -333,11 +360,13 @@ function readRelayFields(relay) {
   const tabs = normalizeTabs(
     Array.isArray(relay.tabs)
       ? relay.tabs
-      : Array.isArray(relay.tabList)
-        ? relay.tabList
-        : Array.isArray(extension.tabs)
-          ? extension.tabs
-          : [],
+      : Array.isArray(relay.targets)
+        ? relay.targets
+        : Array.isArray(relay.tabList)
+          ? relay.tabList
+          : Array.isArray(extension.tabs)
+            ? extension.tabs
+            : [],
   );
 
   return {
@@ -410,7 +439,8 @@ function buildBrowsePayload({ setupMeta, relayInfo, relayRunning, fallbackEndpoi
  *
  * @param {{
  *   relayUrl?: string,
- *   probeHttp?: (url: string, timeoutMs?: number) => Promise<{ reachable: boolean, status?: number, text?: string }>,
+ *   probeHttp?: (url: string, timeoutMs?: number, headers?: Record<string, string>) => Promise<{ reachable: boolean, status?: number, text?: string }>,
+ *   readRelayToken?: () => string,
  *   findBinary?: (names: string[]) => string | null,
  *   execAsync?: (bin: string, args: string[], options?: { timeout?: number }) => Promise<{ ok: boolean, stdout?: string, stderr?: string }>,
  *   setupTtlMs?: number,
@@ -424,6 +454,7 @@ function buildBrowsePayload({ setupMeta, relayInfo, relayRunning, fallbackEndpoi
 export function createFastBrowseDiscoverer({
   relayUrl = DEFAULT_RELAY_URL,
   probeHttp = defaultProbeHttp,
+  readRelayToken = defaultReadRelayToken,
   findBinary = defaultFindBinary,
   execAsync = defaultExecAsync,
   setupTtlMs = DEFAULT_SETUP_TTL_MS,
@@ -431,6 +462,39 @@ export function createFastBrowseDiscoverer({
 } = {}) {
   const ttl = Number.isFinite(setupTtlMs) && setupTtlMs > 0 ? Number(setupTtlMs) : 0;
   const fallbackEndpoint = endpointFromUrl(relayUrl);
+
+  function relayStatusUrls() {
+    const urls = [relayUrl];
+    try {
+      const parsed = new URL(relayUrl);
+      // Current browse relays expose `/extension/status`; older builds used `/status`.
+      if (parsed.pathname === "/extension/status") {
+        parsed.pathname = "/status";
+        urls.push(parsed.toString());
+      }
+    } catch {
+      /* keep the configured URL only */
+    }
+    return urls;
+  }
+
+  function relayAuthHeaders() {
+    let token = "";
+    try {
+      token = String(readRelayToken?.() || "").trim();
+    } catch {
+      token = "";
+    }
+    if (!token) return {};
+    try {
+      const host = new URL(relayUrl).hostname.toLowerCase();
+      const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+      if (!loopback) return {};
+    } catch {
+      return {};
+    }
+    return { Authorization: `Bearer ${token}` };
+  }
 
   let setup = null; // { at, meta, relay }
   let setupInflight = null;
@@ -445,15 +509,21 @@ export function createFastBrowseDiscoverer({
   }
 
   async function probeRelay() {
-    let res;
-    try {
-      res = await probeHttp(relayUrl, 800);
-    } catch {
-      res = null;
+    const headers = relayAuthHeaders();
+    let reachable = false;
+    for (const url of relayStatusUrls()) {
+      let res = null;
+      try {
+        res = await probeHttp(url, 800, headers);
+      } catch {
+        res = null;
+      }
+      if (res?.reachable) reachable = true;
+      const relay = res?.reachable ? parseRelayBody(res?.text) : null;
+      if (relayHasShape(relay)) return { reachable: true, relay };
+      if (res?.status === 401 || res?.status === 403) break;
     }
-    const reachable = Boolean(res?.reachable);
-    const relay = reachable ? parseRelayBody(res?.text) : null;
-    return { reachable, relay };
+    return { reachable, relay: null };
   }
 
   /**

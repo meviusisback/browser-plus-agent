@@ -790,11 +790,16 @@ function execAsync(bin, args, { timeout = 4000, cwd = HOME } = {}) {
   });
 }
 
-async function probeHttp(url, timeoutMs = 1500) {
+async function probeHttp(url, timeoutMs = 1500, headers = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal, cache: "no-store", redirect: "manual" });
+    const res = await fetch(url, {
+      signal: controller.signal,
+      cache: "no-store",
+      redirect: "manual",
+      headers,
+    });
     const text = await res.text().catch(() => "");
     return { reachable: res.status >= 200 && res.status < 500, status: res.status, text };
   } catch {

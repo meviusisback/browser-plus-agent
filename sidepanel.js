@@ -127,6 +127,13 @@ const ui = {
   insertNow: document.getElementById("insertNow"),
   refreshPanel: document.getElementById("refreshPanel"),
   themeToggle: document.getElementById("themeToggle"),
+  themeToggleIcon: document.getElementById("themeToggleIcon"),
+  themeToggleLabel: document.getElementById("themeToggleLabel"),
+  toolbarMenuWrap: document.getElementById("toolbarMenuWrap"),
+  toolbarMenuBtn: document.getElementById("toolbarMenuBtn"),
+  toolbarMenu: document.getElementById("toolbarMenu"),
+  toolbarMenuWorkflowDivider: document.getElementById("toolbarMenuWorkflowDivider"),
+  workflowHelpBtn: document.getElementById("workflowHelpBtn"),
   openOptions: document.getElementById("openOptions"),
   offlineOptions: document.getElementById("offlineOptions"),
   switchToNative: document.getElementById("switchToNative"),
@@ -429,6 +436,13 @@ async function init() {
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
   document.addEventListener("visibilitychange", () => {
+    if (state.settings.mode === "native") {
+      if (!document.hidden) {
+        refreshActiveTab().catch(() => {});
+        refreshBrowseStatus().catch(() => {});
+      }
+      return;
+    }
     if (state.settings.mode !== "embed") return;
     if (document.hidden) {
       disconnectEmbedPort();
@@ -532,6 +546,25 @@ function bindEvents() {
   });
   ui.retry.addEventListener("click", () => probeEmbedServer({ loadFrame: true }));
 
+  ui.toolbarMenuBtn?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = ui.toolbarMenu.hidden;
+    closePopovers();
+    if (open) {
+      ui.toolbarMenu.hidden = false;
+      ui.toolbarMenuBtn.setAttribute("aria-expanded", "true");
+      ui.toolbarMenuBtn.classList.add("is-open");
+    }
+  });
+
+  ui.toolbarMenu?.addEventListener("click", (event) => {
+    if (event.target instanceof Element && event.target.closest(".toolbar-menu-item")) {
+      closeToolbarMenu();
+    }
+  });
+
+  ui.workflowHelpBtn?.addEventListener("click", () => state.workflowUI?.openHelp());
+
   ui.collapse.addEventListener("click", () => setToolbarCollapsed(true));
   ui.expand.addEventListener("click", () => setToolbarCollapsed(false));
 
@@ -587,7 +620,8 @@ function bindEvents() {
     if (
       !ui.agentDropdown.contains(event.target) &&
       !ui.profileDropdown.contains(event.target) &&
-      !ui.modelDropdown.contains(event.target)
+      !ui.modelDropdown.contains(event.target) &&
+      !ui.toolbarMenuWrap?.contains(event.target)
     ) {
       closePopovers();
     }
@@ -773,6 +807,12 @@ function bindEvents() {
     if (event.target === ui.imageLightbox) closeImageLightbox();
   });
   document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && ui.toolbarMenu && !ui.toolbarMenu.hidden) {
+      event.preventDefault();
+      closeToolbarMenu();
+      ui.toolbarMenuBtn?.focus();
+      return;
+    }
     if (event.key === "Escape" && ui.imageLightbox && !ui.imageLightbox.hidden) {
       event.preventDefault();
       closeImageLightbox();
@@ -827,6 +867,8 @@ function renderToolbar() {
   ui.insertNow.hidden = isNative;
   ui.newChat.hidden = !isNative;
   if (ui.workflowsToggle) ui.workflowsToggle.hidden = !isNative;
+  if (ui.workflowHelpBtn) ui.workflowHelpBtn.hidden = !isNative;
+  if (ui.toolbarMenuWorkflowDivider) ui.toolbarMenuWorkflowDivider.hidden = !isNative;
 }
 
 const SUN_ICON_SVG =
@@ -838,7 +880,12 @@ function applyTheme(theme) {
   const value = theme === "dark" ? "dark" : "light";
   document.documentElement.dataset.theme = value;
   if (ui.themeToggle) {
-    ui.themeToggle.innerHTML = value === "dark" ? SUN_ICON_SVG : MOON_ICON_SVG;
+    if (ui.themeToggleIcon) {
+      ui.themeToggleIcon.innerHTML = value === "dark" ? SUN_ICON_SVG : MOON_ICON_SVG;
+    }
+    if (ui.themeToggleLabel) {
+      ui.themeToggleLabel.textContent = value === "dark" ? "Light mode" : "Dark mode";
+    }
     ui.themeToggle.title = value === "dark" ? "Switch to light mode" : "Switch to dark mode";
   }
   syncOverlayAgentsMeta();
@@ -893,7 +940,9 @@ async function applyMode() {
     renderTabContext();
     renderMessages();
     await probeNativeBackends();
-    state.browsePollTimer = setInterval(refreshBrowseStatus, 4000);
+    state.browsePollTimer = setInterval(() => {
+      if (!document.hidden) refreshBrowseStatus().catch(() => {});
+    }, 2000);
   } else {
     state.workflowUI?.close();
     connectEmbedPort();
@@ -1381,6 +1430,14 @@ function getAvailableChatAgents() {
   return AGENT_CATALOG.filter((a) => a.directApi || a.id === "opencode");
 }
 
+function closeToolbarMenu() {
+  if (ui.toolbarMenu) ui.toolbarMenu.hidden = true;
+  if (ui.toolbarMenuBtn) {
+    ui.toolbarMenuBtn.setAttribute("aria-expanded", "false");
+    ui.toolbarMenuBtn.classList.remove("is-open");
+  }
+}
+
 function closePopovers() {
   ui.agentMenu.hidden = true;
   ui.agentTrigger.setAttribute("aria-expanded", "false");
@@ -1388,6 +1445,7 @@ function closePopovers() {
   ui.profileTrigger.setAttribute("aria-expanded", "false");
   ui.modelMenu.hidden = true;
   ui.modelTrigger.setAttribute("aria-expanded", "false");
+  closeToolbarMenu();
 }
 
 function getAgentModel(agentId) {
@@ -2013,8 +2071,9 @@ function renderBrowsePill() {
 
   const isCurrentTabOn = tabs.some(
     (t) =>
-      (typeof activeTabId === "number" && t.id === activeTabId && t.lent) ||
-      (activeUrl && t.url && t.url === activeUrl && (t.lent || tabs.some((x) => x.url === activeUrl))),
+      Boolean(t.lent) &&
+      ((typeof activeTabId === "number" && Number(t.id) === activeTabId) ||
+        Boolean(activeUrl && t.url && t.url === activeUrl)),
   );
   const lentElsewhere = tabs.filter((t) => t.lent);
 
