@@ -25,6 +25,8 @@ import {
 } from "./lib/config.js";
 import { buildToolConfirmationView, runDirectChat } from "./lib/direct-llm.js";
 import { escapeHtml, renderMarkdownLite } from "./lib/markdown.js";
+import { createWorkflowUI } from "./lib/workflow-ui.js";
+import { WORKFLOWS_KEY } from "./lib/workflows.js";
 import {
   ALLOWED_IMAGE_MIME_TYPES,
   MAX_SCREENSHOT_ATTACHMENTS,
@@ -164,6 +166,10 @@ const ui = {
   effortPills: document.getElementById("effortPills"),
   browsePill: document.getElementById("browsePill"),
   newChat: document.getElementById("newChat"),
+  workflowsToggle: document.getElementById("workflowsToggle"),
+  workflowsRunDot: document.getElementById("workflowsRunDot"),
+  workflowRunBanner: document.getElementById("workflowRunBanner"),
+  workflowPanel: document.getElementById("workflowPanel"),
   bridgeBanner: document.getElementById("bridgeBanner"),
   bridgeBannerTitle: document.getElementById("bridgeBannerTitle"),
   bridgeBannerDetail: document.getElementById("bridgeBannerDetail"),
@@ -217,6 +223,8 @@ const state = {
   sessionAgentId: "",
   sessionProfile: "",
   streaming: false,
+  workflowUI: null,
+  workflowRunning: false,
   abortController: null,
   activeRequestId: "",
   pendingToolConfirm: null,
@@ -304,6 +312,119 @@ async function init() {
   renderToolbar();
   await refreshActiveTab();
 
+  state.workflowUI = createWorkflowUI({
+    panelEl: ui.workflowPanel,
+    bannerEl: ui.workflowRunBanner,
+    toggleBtnEl: ui.workflowsToggle,
+    runDotEl: ui.workflowsRunDot,
+    loadWorkflows: async () => {
+      const stored = await chrome.storage.local.get(WORKFLOWS_KEY);
+      return stored?.[WORKFLOWS_KEY] || [];
+    },
+    saveWorkflows: async (list) => {
+      await chrome.storage.local.set({ [WORKFLOWS_KEY]: list });
+    },
+    getAvailableAgents: () =>
+      getAvailableChatAgents().map((a) => ({ id: a.id, name: a.name || a.id })),
+    getActiveTab: async () => {
+      await refreshActiveTab();
+      if (state.activeTab) {
+        return {
+          tabId: state.activeTab.tabId,
+          url: state.activeTab.url || "",
+          title: state.activeTab.title || "",
+        };
+      }
+      const tabs = await chrome.tabs
+        .query({ active: true, lastFocusedWindow: true })
+        .catch(() => []);
+      const tab = Array.isArray(tabs) ? tabs[0] : null;
+      if (tab) {
+        return { tabId: tab.id, url: tab.url || "", title: tab.title || "" };
+      }
+      return null;
+    },
+    isChatBusy: () => Boolean(state.streaming),
+    runAgentStep: async ({
+      prompt,
+      attachTab,
+      includeProfile,
+      agentId,
+      signal,
+      workflow,
+      stepIndex,
+      totalSteps,
+    }) => {
+      const result = await executeAgentPromptTurn({
+        rawPrompt: prompt,
+        displayPrompt: prompt,
+        attachTab,
+        includeProfile,
+        agentIdOverride: agentId,
+        userLabel: `${workflow?.name || "Workflow"} · Step ${stepIndex + 1}/${totalSteps}`,
+        signal,
+      });
+      if (result.aborted) {
+        const error = new Error(result.error || "Agent step aborted.");
+        error.name = "AbortError";
+        throw error;
+      }
+      if (!result.ok) {
+        throw new Error(result.error || "Agent step failed.");
+      }
+      return result.text;
+    },
+    confirmBrowserStep: async ({ tool, args, tabId }) => {
+      let boundTabId = Number.isInteger(Number(tabId)) && Number(tabId) > 0 ? Number(tabId) : 0;
+      if (
+        !boundTabId &&
+        Number.isInteger(Number(state.activeTab?.tabId)) &&
+        Number(state.activeTab.tabId) > 0
+      ) {
+        boundTabId = Number(state.activeTab.tabId);
+      }
+      if (!boundTabId) {
+        const tabs = await chrome.tabs
+          .query({ active: true, lastFocusedWindow: true })
+          .catch(() => []);
+        const tab = Array.isArray(tabs) ? tabs[0] : null;
+        if (tab && Number.isInteger(Number(tab.id)) && Number(tab.id) > 0) {
+          boundTabId = Number(tab.id);
+        }
+      }
+      return requestToolConfirmation({ tool, args, tabId: boundTabId || null });
+    },
+    runBrowserTool: async ({ tool, args, tabId, confirmation }) => {
+      const res = await chrome.runtime
+        .sendMessage({
+          type: "EXECUTE_BROWSER_TOOL",
+          tool,
+          args,
+          tabId,
+          confirmation,
+        })
+        .catch((error) => ({ ok: false, error: error?.message || String(error) }));
+      if (tool === "navigate_tab" && res?.ok) {
+        await refreshActiveTab();
+      }
+      return res;
+    },
+    onRunStateChange: (runState) => {
+      const active =
+        runState?.status === "running" || runState?.status === "paused";
+      state.workflowRunning = active;
+      if (active) {
+        connectAgentRunPort();
+        chrome.runtime.sendMessage({ type: "AGENT_RUN_STATE", active: true }).catch(() => {});
+      } else if (!state.streaming) {
+        disconnectAgentRunPort();
+        chrome.runtime.sendMessage({ type: "AGENT_RUN_STATE", active: false }).catch(() => {});
+      }
+    },
+    toast,
+  });
+  await state.workflowUI.init();
+
   chrome.storage.onChanged.addListener(onStorageChanged);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
@@ -321,6 +442,7 @@ async function init() {
   });
 
   const releasePanelLeases = () => {
+    state.workflowUI?.abortRun("Panel closed.");
     disconnectEmbedPort();
     disconnectAgentRunPort();
     if (state.streaming) {
@@ -473,6 +595,8 @@ function bindEvents() {
 
   ui.newChat.addEventListener("click", () => {
     abortActiveStream();
+    state.workflowUI?.abortRun("New chat started.");
+    state.workflowUI?.close();
     state.messages = [];
     state.pendingScreenshots = [];
     renderScreenshotTray();
@@ -702,6 +826,7 @@ function renderToolbar() {
   // Keep toolbar lean: + Tab is only needed in Embedded Web UI mode; + New is Chat-only.
   ui.insertNow.hidden = isNative;
   ui.newChat.hidden = !isNative;
+  if (ui.workflowsToggle) ui.workflowsToggle.hidden = !isNative;
 }
 
 const SUN_ICON_SVG =
@@ -770,6 +895,7 @@ async function applyMode() {
     await probeNativeBackends();
     state.browsePollTimer = setInterval(refreshBrowseStatus, 4000);
   } else {
+    state.workflowUI?.close();
     connectEmbedPort();
     if (state.bridgeOnline) warmupActiveAgent();
     await probeEmbedServer({ loadFrame: true });
@@ -814,6 +940,10 @@ function onStorageChanged(changes, area) {
       probeNativeBackends();
     }
     return;
+  }
+
+  if (area === "local" && changes[WORKFLOWS_KEY]) {
+    state.workflowUI?.reloadWorkflows(changes[WORKFLOWS_KEY].newValue || []);
   }
 
   if (area === "local" && changes[USER_PROFILE_KEY]) {
@@ -2579,8 +2709,19 @@ function renderMessages() {
       grid.appendChild(card);
     }
 
+    const workflowsRow = document.createElement("div");
+    workflowsRow.className = "empty-workflows-row";
+    const workflowsBtn = document.createElement("button");
+    workflowsBtn.type = "button";
+    workflowsBtn.className = "btn btn-tonal btn-sm empty-workflows-btn";
+    workflowsBtn.textContent = "Automate with Workflows";
+    workflowsBtn.title = "Build multi-step workflows";
+    workflowsBtn.addEventListener("click", () => state.workflowUI?.open("list"));
+    workflowsRow.appendChild(workflowsBtn);
+
     empty.appendChild(header);
     empty.appendChild(grid);
+    empty.appendChild(workflowsRow);
     ui.chatMessages.appendChild(empty);
     return;
   }
@@ -2804,7 +2945,11 @@ async function requestToolConfirmation({ tool, args, tabId }) {
   });
 }
 
-async function buildOptimizedPrompt(rawPrompt, agentId, { includeProfile = false } = {}) {
+async function buildOptimizedPrompt(
+  rawPrompt,
+  agentId,
+  { includeProfile = false, attachTab = state.attachTab } = {},
+) {
   const agent = getAvailableChatAgents().find((a) => a.id === agentId);
   const usesBrowseMcp =
     agent && (agent.browseSupport === "mcp" || agent.browseSupport === "builtin+mcp") && Boolean(agent.browseConfigured);
@@ -2825,7 +2970,7 @@ async function buildOptimizedPrompt(rawPrompt, agentId, { includeProfile = false
   }
 
   let header = "";
-  if (state.attachTab && state.activeTab?.url) {
+  if (attachTab && state.activeTab?.url) {
     const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, state.activeTab);
     let pageBlock = "";
     // Live page content is strictly opt-in via includePageContext (defaults to false).
@@ -2874,20 +3019,32 @@ async function buildOptimizedPrompt(rawPrompt, agentId, { includeProfile = false
   return `${header}${hintBlock}${rawPrompt}`;
 }
 
-async function sendMessage() {
-  const rawPrompt = ui.chatInput.value.trim();
-  if ((!rawPrompt && state.pendingScreenshots.length === 0) || state.streaming) return;
-
-  const attachedImages = state.pendingScreenshots.slice();
-  state.pendingScreenshots = [];
-  renderScreenshotTray();
-
-  const agentId = getEffectiveActiveAgentId();
-  if (state.settings.activeAgent !== agentId) {
-    state.settings.activeAgent = agentId;
-    chrome.storage.sync.set({ activeAgent: agentId }).catch(() => {});
+async function executeAgentPromptTurn({
+  rawPrompt,
+  displayPrompt,
+  images = [],
+  attachTab,
+  includeProfile = false,
+  agentIdOverride = "",
+  userLabel = "You",
+  signal = null,
+}) {
+  const attachedImages = Array.isArray(images) ? images.slice() : [];
+  const availableAgents = getAvailableChatAgents();
+  const overrideId = String(agentIdOverride || "").trim();
+  let agentId;
+  if (overrideId) {
+    agentId = availableAgents.some((a) => a.id === overrideId)
+      ? overrideId
+      : getEffectiveActiveAgentId();
+  } else {
+    agentId = getEffectiveActiveAgentId();
+    if (state.settings.activeAgent !== agentId) {
+      state.settings.activeAgent = agentId;
+      chrome.storage.sync.set({ activeAgent: agentId }).catch(() => {});
+    }
   }
-  const rawAgentName = getAvailableChatAgents().find((a) => a.id === agentId)?.name || agentId;
+  const rawAgentName = availableAgents.find((a) => a.id === agentId)?.name || agentId;
   const agentName = AGENT_SHORT_NAMES[agentId] || rawAgentName;
   const savedAgent = state.settings.configuredAgents?.[agentId] || {};
   const activeProfile = agentSupportsProfiles(agentId, state.discoveredAgents)
@@ -2900,16 +3057,14 @@ async function sendMessage() {
   const activeSessionId = getBoundSessionId(agentId, activeProfile);
   const modelShort = savedAgent.model ? formatModelShort(savedAgent.model) : "";
 
-  const includeProfile = Boolean(state.attachProfile);
+  const resolvedAttachTab = attachTab === undefined ? state.attachTab : Boolean(attachTab);
   const pageContextAllowed = Boolean(state.settings.includePageContext);
-  state.attachProfile = false;
-  renderTabContext();
-  if (pageContextAllowed && state.attachTab && state.activeTab?.url) {
-    triggerTabPagePulse();
-  }
 
   const effectivePrompt = rawPrompt || "Describe and analyze the attached screenshot.";
-  const finalPrompt = await buildOptimizedPrompt(effectivePrompt, agentId, { includeProfile });
+  const finalPrompt = await buildOptimizedPrompt(effectivePrompt, agentId, {
+    includeProfile,
+    attachTab: resolvedAttachTab,
+  });
   const imagesPayload = attachedImages.map(({ dataUrl, mimeType, base64, width, height }) => ({
     dataUrl,
     mimeType,
@@ -2918,14 +3073,11 @@ async function sendMessage() {
     height,
   }));
 
-  ui.chatInput.value = "";
-  autoSizeInput();
-
   const now = Date.now();
   state.messages.push({
     role: "user",
-    label: "You",
-    text: rawPrompt,
+    label: userLabel,
+    text: displayPrompt ?? rawPrompt,
     images: attachedImages,
     createdAt: now,
   });
@@ -2947,6 +3099,47 @@ async function sendMessage() {
   renderMessages();
   saveLastSession();
 
+  let aborted = false;
+  let failure = "";
+
+  let externalAbortHandler = null;
+  const attachExternalAbort = (controller) => {
+    state.abortController = controller;
+    if (!signal) return;
+    const abortTurn = () => {
+      if (controller.signal.aborted) return;
+      resolveToolConfirmation(false, "Stopped by user.");
+      controller.abort(signal.reason);
+      const reqId = state.activeRequestId;
+      if (reqId && state.bridgeOnline) {
+        const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+        fetch(`${bridgeUrl}/api/chat/abort`, {
+          method: "POST",
+          headers: bridgeHeaders(bridgeUrl, { "Content-Type": "application/json" }),
+          body: JSON.stringify({ requestId: reqId }),
+        }).catch(() => {});
+      }
+    };
+    if (signal.aborted) {
+      abortTurn();
+    } else if (typeof signal.addEventListener === "function") {
+      externalAbortHandler = abortTurn;
+      signal.addEventListener("abort", externalAbortHandler, { once: true });
+    }
+  };
+  const detachExternalAbort = () => {
+    if (signal && externalAbortHandler && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", externalAbortHandler);
+    }
+    externalAbortHandler = null;
+  };
+  const turnResult = () => ({
+    ok: !assistantMsg.isError && !aborted,
+    text: assistantMsg.text || "",
+    ...(failure ? { error: failure } : {}),
+    ...(aborted ? { aborted: true } : {}),
+  });
+
   const useDirectLlm =
     Boolean(AGENT_CATALOG.find((a) => a.id === agentId)?.directApi) ||
     agentId === "ollama" ||
@@ -2956,7 +3149,7 @@ async function sendMessage() {
       agentId === "ollama"
         ? savedAgent.model ||
           state.ollamaModels[0] ||
-          getAvailableChatAgents().find((a) => a.id === "ollama")?.models?.[0] ||
+          availableAgents.find((a) => a.id === "ollama")?.models?.[0] ||
           ""
         : agentId === "llamacpp"
           ? savedAgent.model || state.llamaCppModels[0] || ""
@@ -2968,7 +3161,7 @@ async function sendMessage() {
           ? state.settings.llamaCppUrl || DEFAULTS.llamaCppUrl
           : state.settings.openaiBaseUrl || DEFAULTS.openaiBaseUrl;
 
-    state.abortController = new AbortController();
+    attachExternalAbort(new AbortController());
     try {
       const result = await runDirectChat({
         providerId: agentId,
@@ -3009,13 +3202,16 @@ async function sendMessage() {
       if (!assistantMsg.text) assistantMsg.text = "(Done.)";
     } catch (error) {
       if (error.name === "AbortError") {
+        aborted = true;
         assistantMsg.status = "Stopped.";
       } else {
         assistantMsg.status = "";
         assistantMsg.isError = true;
         assistantMsg.text = error.message || "Direct API request failed.";
+        failure = assistantMsg.text;
       }
     } finally {
+      detachExternalAbort();
       if (assistantMsg.isError) stream.dispose();
       else stream.finish();
       assistantMsg.streaming = false;
@@ -3024,11 +3220,11 @@ async function sendMessage() {
       renderMessages();
       saveLastSession();
     }
-    return;
+    return turnResult();
   }
 
   if (!state.bridgeOnline && agentId === "opencode" && state.opencodeServeOnline) {
-    state.abortController = new AbortController();
+    attachExternalAbort(new AbortController());
     try {
       const result = await runDirectChat({
         providerId: "opencode-serve",
@@ -3059,8 +3255,12 @@ async function sendMessage() {
       if (error.name !== "AbortError") {
         assistantMsg.isError = true;
         assistantMsg.text = error.message || "OpenCode Serve request failed.";
+        failure = assistantMsg.text;
+      } else {
+        aborted = true;
       }
     } finally {
+      detachExternalAbort();
       if (assistantMsg.isError) stream.dispose();
       else stream.finish();
       assistantMsg.streaming = false;
@@ -3069,7 +3269,7 @@ async function sendMessage() {
       renderMessages();
       saveLastSession();
     }
-    return;
+    return turnResult();
   }
 
   if (!state.bridgeOnline) {
@@ -3080,13 +3280,13 @@ async function sendMessage() {
       "No backend connected. Add an API key in Settings (OpenAI, Anthropic, Gemini), start Ollama / llama.cpp / `opencode serve`, or run `npm run bridge` for CLI agents.";
     setStreaming(false);
     renderMessages();
-    return;
+    return { ok: false, text: assistantMsg.text, error: assistantMsg.text };
   }
 
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
   const requestId = crypto.randomUUID();
   state.activeRequestId = requestId;
-  state.abortController = new AbortController();
+  attachExternalAbort(new AbortController());
 
   try {
     const res = await fetch(`${bridgeUrl}/api/chat`, {
@@ -3177,19 +3377,23 @@ async function sendMessage() {
           assistantMsg.streaming = false;
           assistantMsg.isError = true;
           assistantMsg.text = payload.message || "Agent returned an error.";
+          failure = assistantMsg.text;
           renderMessages();
         }
       }
     }
   } catch (error) {
     if (error.name === "AbortError") {
+      aborted = true;
       assistantMsg.status = "Stopped.";
     } else {
       assistantMsg.status = "";
       assistantMsg.isError = true;
       assistantMsg.text = error.message || "Failed to reach local bridge.";
+      failure = assistantMsg.text;
     }
   } finally {
+    detachExternalAbort();
     if (assistantMsg.isError) stream.dispose();
     else stream.finish();
     assistantMsg.streaming = false;
@@ -3199,6 +3403,43 @@ async function sendMessage() {
     renderMessages();
     saveLastSession();
   }
+  return turnResult();
+}
+
+async function sendMessage() {
+  const rawPrompt = ui.chatInput.value.trim();
+  if (
+    (!rawPrompt && state.pendingScreenshots.length === 0) ||
+    state.streaming ||
+    state.workflowRunning
+  ) {
+    return;
+  }
+
+  const attachedImages = state.pendingScreenshots.slice();
+  state.pendingScreenshots = [];
+  renderScreenshotTray();
+
+  const includeProfile = Boolean(state.attachProfile);
+  const pageContextAllowed = Boolean(state.settings.includePageContext);
+  const attachTab = state.attachTab;
+  state.attachProfile = false;
+  renderTabContext();
+  if (pageContextAllowed && attachTab && state.activeTab?.url) {
+    triggerTabPagePulse();
+  }
+
+  ui.chatInput.value = "";
+  autoSizeInput();
+
+  await executeAgentPromptTurn({
+    rawPrompt,
+    displayPrompt: rawPrompt,
+    images: attachedImages,
+    attachTab,
+    includeProfile,
+    userLabel: "You",
+  });
 }
 
 function clearActiveSessionId() {
@@ -3351,12 +3592,13 @@ function setStreaming(streaming) {
       .sendMessage({ type: "AGENT_RUN_STATE", active: Boolean(active) })
       .catch(() => {});
   };
-  if (streaming) {
+  const keepRunLease = Boolean(streaming || state.workflowRunning);
+  if (keepRunLease) {
     connectAgentRunPort();
   } else {
     disconnectAgentRunPort();
   }
-  notifyRunState(streaming);
+  notifyRunState(keepRunLease);
 
   if (streaming) {
     state.runStartedAt = Date.now();

@@ -20,6 +20,21 @@
         <button type="button" class="btn btn-sm" id="insertNow" title="Insert active tab into prompt" hidden>
           + Tab
         </button>
+        <button
+          type="button"
+          class="btn btn-tonal btn-sm workflows-toggle-btn"
+          id="workflowsToggle"
+          title="Open automation workflows"
+          aria-expanded="false"
+        >
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="2.25" width="4.5" height="3.5" rx="0.8" />
+            <rect x="9.5" y="10.25" width="4.5" height="3.5" rx="0.8" />
+            <path d="M6.5 4h2a1.5 1.5 0 0 1 1.5 1.5v4.75" />
+          </svg>
+          <span>Flows</span>
+          <span class="wf-run-dot" id="workflowsRunDot" hidden></span>
+        </button>
         <button type="button" class="btn btn-tonal btn-sm new-chat-btn" id="newChat" title="Start a fresh projectless chat">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
             <path d="M8 3.25v9.5M3.25 8h9.5" />
@@ -76,6 +91,8 @@
             <button type="button" class="btn btn-primary btn-sm" id="retryBridge">Retry</button>
           </div>
         </div>
+
+        <div class="wf-run-banner" id="workflowRunBanner" role="status" aria-live="polite" hidden></div>
 
         <div class="chat-messages" id="chatMessages" role="log" aria-live="polite"></div>
 
@@ -254,6 +271,8 @@
             </div>
           </form>
         </div>
+
+        <section class="workflow-panel" id="workflowPanel" aria-label="Workflows" hidden></section>
       </section>
 
       <!-- ==================== MODE 2: EMBEDDED WEB UI (T3 CODE) ==================== -->
