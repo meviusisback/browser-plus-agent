@@ -930,3 +930,9 @@ textarea.input {
     display: none;
   }
 }
+
+/* --- Ardia provider sub-section ------------------------------------------ */
+
+.ardia-provider-head {
+  margin-top: 22px;
+}

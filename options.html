@@ -311,6 +311,54 @@
               </li>
             </ol>
           </details>
+
+          <div class="section-head ardia-provider-head">
+            <div>
+              <h2>Ardia Provider (Native CLI)</h2>
+              <p class="hint">Use the native <code>ardia</code> command when this extension runs inside Ardia. It works alongside OpenCode Browse; no MCP client or per-agent MCP config is required.</p>
+            </div>
+          </div>
+
+          <div class="browse-grid" id="ardiaGrid">
+            <div class="check-tile">
+              <span class="badge" id="chkArdiaCliBadge">Checking…</span>
+              <strong>Ardia CLI</strong>
+              <span class="hint" id="chkArdiaCliDetail">Waiting for scan</span>
+            </div>
+            <div class="check-tile">
+              <span class="badge" id="chkArdiaCtlBadge">Checking…</span>
+              <strong>CLI Control &amp; Tabs</strong>
+              <span class="hint" id="chkArdiaCtlDetail">Enable the Ardia Settings toggle</span>
+            </div>
+          </div>
+
+          <details class="setup-guide" id="ardiaGuide" open>
+            <summary>How to enable native Ardia control (3 steps)</summary>
+            <ol class="steps-list">
+              <li>
+                <strong>Allow the CLI to control Ardia</strong>: open <em>Ardia → Settings</em> and enable
+                <strong>“Let the ardia command control Ardia”</strong>. When this toggle is off, <code>ardia</code> exits with status 2 (“Ardia unreachable or disconnected”).
+              </li>
+              <li>
+                <strong>Install the Ardia skill for your agents</strong>:
+                <div class="cmd-row">
+                  <code>ardia skills install</code>
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="ardia skills install">Copy</button>
+                </div>
+              </li>
+              <li>
+                <strong>Use the CLI directly</strong> (tabs, reading, snapshots):
+                <div class="cmd-row">
+                  <code>ardia tabs --flat --json</code>
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="ardia tabs --flat --json">Copy</button>
+                </div>
+                <div class="cmd-row">
+                  <code>ardia browse here</code>
+                  <button type="button" class="btn btn-tonal btn-sm" data-copy="ardia browse here">Copy</button>
+                </div>
+              </li>
+            </ol>
+          </details>
         </section>
       </div>
 

@@ -49,7 +49,12 @@ import {
 import { createOpenCodeManager, streamOpenCodeServerChat } from "./opencode-client.mjs";
 import { createPersistentWorkerPool, makeWorkerConfigKey } from "./persistent-workers.mjs";
 import { CLI_STREAM_MODES, createCliStreamParser } from "./stream-parsers.mjs";
-import { createFastBrowseDiscoverer, createStaleWhileRevalidateCache } from "./discovery-helpers.mjs";
+import {
+  createArdiaDiscoverer,
+  createFastBrowseDiscoverer,
+  createStaleWhileRevalidateCache,
+  findArdiaBinary,
+} from "./discovery-helpers.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || process.env.BPA_BRIDGE_PORT || 4773);
@@ -370,6 +375,19 @@ const browseDiscoverer = createFastBrowseDiscoverer({
   findBinary,
   execAsync,
   setupTtlMs: 5 * 60 * 1000,
+});
+
+/**
+ * Native Ardia CLI provider (no MCP). Status is cached for 10s so the 1-4s
+ * side-panel poll does not spawn `ardia tabs --flat --json` on every poll.
+ */
+const ardiaDiscoverer = createArdiaDiscoverer({
+  findBinary: () => findArdiaBinary({ env: RUNTIME_ENV, home: HOME }),
+  execAsync,
+  ttlMs: 10 * 1000,
+  minForceIntervalMs: 2000,
+  timeoutMs: 2000,
+  activateTimeoutMs: 5000,
 });
 
 const discoveryCache = createStaleWhileRevalidateCache({
@@ -777,11 +795,13 @@ function execAsync(bin, args, { timeout = 4000, cwd = HOME } = {}) {
     execFile(
       bin,
       args,
-      { env: RUNTIME_ENV, timeout, cwd, maxBuffer: 2 * 1024 * 1024 },
+      { env: RUNTIME_ENV, timeout, cwd, maxBuffer: 2 * 1024 * 1024, shell: false },
       (error, stdout, stderr) => {
         resolve({
           ok: !error,
           code: error?.code ?? 0,
+          timedOut: Boolean(error?.killed && error?.signal === "SIGTERM"),
+          signal: error?.signal ?? null,
           stdout: String(stdout || ""),
           stderr: String(stderr || ""),
         });
@@ -1157,6 +1177,7 @@ async function discoverOpenCodeAgents(opencodeServerUp = false) {
 async function discoverAll() {
   const [
     browse,
+    ardia,
     ollamaProbe,
     llamaCppProbe,
     t3Probe,
@@ -1170,6 +1191,7 @@ async function discoverAll() {
     agyAgents,
   ] = await Promise.all([
     discoverBrowse(),
+    ardiaDiscoverer.status(),
     probeHttp(`${OLLAMA_BASE_URL}/api/tags`, 1200),
     probeHttp(`${LLAMACPP_BASE_URL}/v1/models`, 1200),
     probeHttp("http://127.0.0.1:3773/api/auth/session", 1200),
@@ -1323,6 +1345,7 @@ async function discoverAll() {
       platform: process.platform,
     },
     browse,
+    ardia,
     agents,
   };
 }
@@ -2359,8 +2382,38 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/api/discover") {
       const force = url.searchParams.get("refresh") === "1";
+      if (force) ardiaDiscoverer.invalidate();
       const data = await getDiscovery({ force });
       sendJson(req, res, 200, data);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/ardia/status") {
+      const force = url.searchParams.get("refresh") === "1";
+      const ardia = force ? await ardiaDiscoverer.refresh() : await ardiaDiscoverer.status();
+      sendJson(req, res, 200, { ok: true, ardia });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/ardia/tabs/activate") {
+      const body = await readJsonBody(req);
+      const tabId = typeof body.tabId === "string" ? body.tabId.trim() : "";
+      if (!tabId) {
+        sendJson(req, res, 400, { ok: false, error: "Missing tabId." });
+        return;
+      }
+      const result = await ardiaDiscoverer.activateTab(tabId, { timeout: 5000 });
+      if (!result.ok) {
+        const status =
+          result.error === "Invalid Ardia tab id."
+            ? 400
+            : result.status === "not-installed"
+              ? 404
+              : 503;
+        sendJson(req, res, status, result);
+        return;
+      }
+      sendJson(req, res, 200, result);
       return;
     }
 
@@ -2372,9 +2425,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/browse/status") {
-      // Fast relay poll: HTTP only, zero subprocess spawns (the panel polls every 1-4s).
-      const browse = await browseDiscoverer.discover({ includeCliSetup: false });
-      sendJson(req, res, 200, { ok: true, browse });
+      // Fast relay poll: HTTP only for Browse; Ardia status comes from its TTL
+      // cache so the panel's 1-4s poll does not spawn the CLI on every poll.
+      const [browse, ardia] = await Promise.all([
+        browseDiscoverer.discover({ includeCliSetup: false }),
+        ardiaDiscoverer.status(),
+      ]);
+      sendJson(req, res, 200, { ok: true, browse, ardia });
       return;
     }
 
@@ -2455,7 +2512,9 @@ server.listen(PORT, HOST, () => {
       `WARNING: BPA_ALLOWED_EXTENSION_ID is not set, so every chrome-extension:// origin is rejected. Set BPA_ALLOWED_EXTENSION_ID=<32-char-id> (from chrome://extensions) to authorize your installed copy, or set BPA_ALLOW_ANY_EXTENSION_ORIGIN=1 (or BPA_REQUIRE_EXTENSION_ID=0) to accept any local extension origin.`,
     );
   }
-  console.log(`Endpoints: GET /api/discover, POST /api/warmup, POST /api/chat, POST /api/browse/configure`);
+  console.log(
+    `Endpoints: GET /api/discover, GET /api/ardia/status, POST /api/ardia/tabs/activate, POST /api/warmup, POST /api/chat, POST /api/browse/configure`,
+  );
   // Background warm discovery cache on bridge startup.
   getDiscovery().catch(() => {});
 });

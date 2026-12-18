@@ -102,6 +102,20 @@ process.stdin.on("end", () => {
 `;
 }
 
+/** Stub `ardia`: answers tabs JSON so discovery stays hermetic and never needs Ardia. */
+const FAKE_ARDIA = `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "tabs" && args.includes("--flat")) {
+  process.stdout.write("[]\\n");
+  process.exit(0);
+}
+if (args[0] === "tabs" && args[1] === "activate") {
+  process.stdout.write(JSON.stringify({ ok: true, applied: 1 }));
+  process.exit(0);
+}
+process.exit(0);
+`;
+
 /** Stub `browse`: answers with empty status JSON so discovery never shells out. */
 const FAKE_BROWSE = `#!/usr/bin/env node
 import fs from "node:fs";
@@ -208,6 +222,7 @@ async function chat(bridge, body, origin = `chrome-extension://${EXTENSION_ID}`)
 before(() => {
   mkdirSync(binDir, { recursive: true });
   writeBin("browse", FAKE_BROWSE);
+  writeBin("ardia", FAKE_ARDIA);
   for (const name of CLIS) writeBin(name, stubCliSource(name));
 });
 

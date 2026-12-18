@@ -32,3 +32,16 @@ Summarize how MCP servers are configured.
 ```
 
 Action: navigate `opencode-browse` to `https://opencode.ai/docs`, read the page, then summarize the MCP configuration section.
+
+## Native Ardia CLI provider (when running inside Ardia)
+
+When the extension runs inside the Ardia browser, the bridge also detects the native `ardia` CLI as a browser-control provider alongside `opencode-browse` MCP. No MCP client or per-agent MCP configuration is needed for Ardia.
+
+1. In **Ardia → Settings**, enable **“Let the ardia command control Ardia”**. If the toggle is off, `ardia` exits with status 2 (“Ardia unreachable or disconnected”) and the bridge shows a setup hint instead of an opaque error.
+2. Install the Ardia skill for your agents: `ardia skills install`.
+3. Use the CLI directly, for example:
+   - `ardia browse here` — pick the user's active tab and list interactive refs.
+   - `ardia browse read <url>` / `ardia browse snapshot` — read the active page or a URL.
+   - `ardia tabs --flat --json` — list tabs; `ardia tabs activate --json <tab-id>` focuses one tab.
+
+Keep using the `opencode-browse` tools as described above when they are configured; both providers can be used side by side.
