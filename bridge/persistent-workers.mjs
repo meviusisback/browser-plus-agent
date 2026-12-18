@@ -13,7 +13,7 @@
  *
  *   claude -> "claude-stream-json"  (claude -p --input-format stream-json ...)
  *   pi/omp -> "pi-rpc"              (pi --mode rpc)
- *   agy    -> "agy-stream-json"     (agy -p --input-format stream-json ...)
+ *   agy    -> "agy-stream-json"     (agy --input-format stream-json ...)
  *   codex  -> "codex-app-server"    (codex app-server, JSON-RPC 2.0 + initialize)
  *
  * Safety properties that matter for the bridge:
@@ -161,7 +161,7 @@ function buildWorkerArgs(agentId, { model, profile, reasoning, sessionId, screen
       return args;
     }
     case "agy": {
-      const args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json"];
+      const args = ["--input-format", "stream-json", "--output-format", "stream-json"];
       if (profile) args.push("--agent", profile);
       if (model) args.push("--model", model);
       if (reasoning) args.push("--effort", reasoning);
@@ -793,8 +793,57 @@ export function createPersistentWorkerPool(options = {}) {
   }
 
   function handleAgyEvent(worker, ev) {
-    const sessionId = ev.session_id || ev.conversation_id || ev.sessionId;
+    const envelope = typeof ev.event === "string" ? ev.event : "";
+    const sessionId =
+      ev.session_id ||
+      ev.conversation_id ||
+      ev.sessionId ||
+      (ev.step_update && ev.step_update.conversation_id) ||
+      (ev.result && ev.result.conversation_id);
     if (sessionId) captureSession(worker, sessionId);
+
+    // agy >= 1.6 stream-json: { event: "init" | "step_update" | "result", ... }
+    if (envelope) {
+      if (envelope === "init") return;
+
+      if (envelope === "step_update") {
+        const update = ev.step_update && typeof ev.step_update === "object" ? ev.step_update : {};
+        const stepType = typeof update.step_type === "string" ? update.step_type : "";
+        if (stepType === "tool" && update.state === "ACTIVE" && update.tool_name) {
+          emitToolStatus(worker, `agy-step:${update.step_index}`, String(update.tool_name));
+        }
+        // Stream assistant text only; thinking and tool payloads stay internal.
+        if (!stepType || stepType === "agent_response") {
+          const text = update.text_delta;
+          if (typeof text === "string" && text) emitDelta(worker, text, { partial: true });
+        }
+        return;
+      }
+
+      if (envelope === "result") {
+        const result = ev.result && typeof ev.result === "object" ? ev.result : {};
+        const status = typeof result.status === "string" ? result.status.toUpperCase() : "";
+        if (
+          result.is_error ||
+          status === "ERROR" ||
+          status === "FAILED" ||
+          status === "CANCELLED" ||
+          status === "CANCELED"
+        ) {
+          const message = String(
+            result.error || result.response || ev.error || "Antigravity returned an error",
+          );
+          failTurn(worker, new Error(message), { kill: true });
+          return;
+        }
+        const turn = activeTurn(worker);
+        if (result.response && turn && !turn.emittedAnyText) emitDelta(worker, String(result.response));
+        completeTurn(worker);
+        return;
+      }
+
+      return;
+    }
 
     if (ev.type === "stream_event") {
       const inner = ev.event || {};
@@ -1037,9 +1086,19 @@ export function createPersistentWorkerPool(options = {}) {
   async function sendTurnInput(worker, turn, params) {
     if (turn.settled || worker.dead) return;
     switch (worker.protocol) {
-      case "claude-stream-json":
+      case "claude-stream-json": {
+        await writeLine(worker, {
+          type: "user",
+          message: {
+            role: "user",
+            content: buildPromptText(worker.agentId, params.message, params.imageFiles),
+          },
+        });
+        return;
+      }
       case "agy-stream-json": {
         await writeLine(worker, {
+          event: "user",
           type: "user",
           message: {
             role: "user",

@@ -281,6 +281,69 @@ describe("createCliStreamParser", () => {
     assert.deepEqual(failing.errors, ["denied"]);
   });
 
+  it("agy 1.6: parses the event/step_update envelope, session id and terminal status", () => {
+    const streamed = makeParser("agy-stream-json");
+    streamed.push({
+      event: "init",
+      conversation_id: "conv-1",
+      init: { cwd: "/tmp", tools: ["read_file"] },
+    });
+    streamed.push({
+      event: "step_update",
+      step_update: { conversation_id: "conv-1", step_index: 0, state: "DONE", step_type: "user_input" },
+    });
+    streamed.push({
+      event: "step_update",
+      step_update: {
+        conversation_id: "conv-1",
+        step_index: 1,
+        state: "ACTIVE",
+        step_type: "tool",
+        tool_name: "read_file",
+        tool_info: { name: "read_file", parameters: { Path: "/tmp/shot.png" } },
+      },
+    });
+    streamed.push({
+      event: "step_update",
+      step_update: {
+        conversation_id: "conv-1",
+        step_index: 2,
+        state: "ACTIVE",
+        step_type: "agent_response",
+        text_delta: "The car is ",
+      },
+    });
+    streamed.push({
+      event: "step_update",
+      step_update: {
+        conversation_id: "conv-1",
+        step_index: 2,
+        state: "DONE",
+        step_type: "agent_response",
+        text_delta: "an EVO.",
+      },
+    });
+    streamed.push({
+      event: "result",
+      result: { conversation_id: "conv-1", status: "SUCCESS", response: "The car is an EVO." },
+    });
+
+    assert.deepEqual(streamed.deltas, ["The car is ", "an EVO."]);
+    assert.deepEqual(streamed.statuses, ["Using tool: read_file"]);
+    assert.deepEqual(streamed.sessions, ["conv-1"]);
+    assert.equal(streamed.parser.getState().sessionId, "conv-1");
+
+    const fallback = makeParser("agy-stream-json");
+    fallback.push({ event: "result", result: { conversation_id: "conv-2", status: "SUCCESS", response: "Hi there" } });
+    assert.deepEqual(fallback.deltas, ["Hi there"]);
+    assert.deepEqual(fallback.sessions, ["conv-2"]);
+
+    const failing = makeParser("agy-stream-json");
+    failing.push({ event: "result", result: { conversation_id: "conv-3", status: "ERROR", response: "", error: "denied" } });
+    assert.deepEqual(failing.errors, ["denied"]);
+    assert.deepEqual(failing.sessions, ["conv-3"]);
+  });
+
   it("never throws on malformed or unexpected lines, in any mode", () => {
     for (const mode of CLI_STREAM_MODES) {
       const parser = createCliStreamParser(mode);

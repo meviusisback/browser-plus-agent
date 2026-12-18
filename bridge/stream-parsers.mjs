@@ -434,8 +434,57 @@ export function createCliStreamParser(mode, handlers = {}) {
 
   /** @param {any} ev */
   function handleAgy(ev) {
-    const sid = ev.session_id || ev.sessionId;
-    if (typeof sid === "string" && sid) session(sid);
+    const envelope = typeof ev.event === "string" ? ev.event : "";
+    const sid =
+      ev.session_id ||
+      ev.sessionId ||
+      ev.conversation_id ||
+      (ev.step_update && ev.step_update.conversation_id) ||
+      (ev.result && ev.result.conversation_id);
+    if (typeof sid === "string" && sid && sid !== state.sessionId) session(sid);
+
+    // agy >= 1.6 stream-json: { event: "init" | "step_update" | "result", ... }
+    if (envelope) {
+      if (envelope === "init") return;
+
+      if (envelope === "step_update") {
+        const update = ev.step_update && typeof ev.step_update === "object" ? ev.step_update : {};
+        const stepType = typeof update.step_type === "string" ? update.step_type : "";
+        if (stepType === "tool" && update.state === "ACTIVE" && update.tool_name) {
+          toolStatus(String(update.tool_name), `agy-step:${update.step_index}`);
+        }
+        // Stream assistant text only; thinking and tool payloads stay internal.
+        if (!stepType || stepType === "agent_response") {
+          const text = update.text_delta;
+          if (typeof text === "string" && text) {
+            state.emittedPartialForTurn = true;
+            state.emittedPartial = true;
+            delta(text);
+          }
+        }
+        return;
+      }
+
+      if (envelope === "result") {
+        const result = ev.result && typeof ev.result === "object" ? ev.result : {};
+        const status = typeof result.status === "string" ? result.status.toUpperCase() : "";
+        if (
+          result.is_error ||
+          status === "ERROR" ||
+          status === "FAILED" ||
+          status === "CANCELLED" ||
+          status === "CANCELED"
+        ) {
+          errorText(extractErrorText(result.error ?? result.response ?? ev.error, "Agy error"));
+        } else if (!state.emittedAnyText) {
+          const text = extractText(result.response ?? result.result ?? result.text ?? result.content);
+          if (text) delta(text);
+        }
+        return;
+      }
+
+      return;
+    }
 
     const type = typeof ev.type === "string" ? ev.type : "";
 
