@@ -186,15 +186,28 @@ import readline from "node:readline";
 fs.appendFileSync(new URL("./agy-argv.log", import.meta.url), JSON.stringify(process.argv.slice(2)) + "\\n");
 const out = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
 const sessionId = "agy-" + process.pid;
+let step = 0;
+out({ event: "init", conversation_id: sessionId, init: { cwd: "/tmp", tools: [] } });
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   let ev;
   try { ev = JSON.parse(line); } catch { return; }
-  if (ev.type !== "user") return;
-  out({ type: "delta", text: "Al", session_id: sessionId });
-  out({ type: "text", text: "pha" });
-  out({ type: "done", conversation_id: sessionId });
+  if (ev.event !== "user" || ev.message?.role !== "user") return;
+  const content = String(ev.message.content || "");
+  if (content.includes("FAIL")) {
+    out({ event: "result", result: { conversation_id: sessionId, status: "ERROR", response: "", error: "denied" } });
+    return;
+  }
+  if (content.includes("TOOL")) {
+    step += 1;
+    out({ event: "step_update", step_update: { conversation_id: sessionId, step_index: step, state: "ACTIVE", step_type: "tool", tool_name: "read_file" } });
+    out({ event: "step_update", step_update: { conversation_id: sessionId, step_index: step, state: "DONE", step_type: "tool", tool_name: "read_file" } });
+  }
+  step += 1;
+  out({ event: "step_update", step_update: { conversation_id: sessionId, step_index: step, state: "ACTIVE", step_type: "agent_response", text_delta: "Al" } });
+  out({ event: "step_update", step_update: { conversation_id: sessionId, step_index: step, state: "DONE", step_type: "agent_response", text_delta: "pha" } });
+  out({ event: "result", result: { conversation_id: sessionId, status: "SUCCESS", response: "Alpha" } });
 });
 rl.on("close", () => process.exit(0));
 `;
@@ -546,7 +559,6 @@ describe("agy-stream-json worker", () => {
     const pid = warm.pid;
 
     assert.deepEqual((await waitForLog(binDir, "agy-argv.log")).at(-1), [
-      "-p",
       "--input-format",
       "stream-json",
       "--output-format",
@@ -590,6 +602,31 @@ describe("agy-stream-json worker", () => {
     assert.equal(pool.getStats().total, 1);
 
     await pool.shutdownAll();
+  });
+
+  it("reports tool status and a terminal ERROR result", async () => {
+    const pool = makePool({ binDir });
+    try {
+      const statuses = [];
+      const deltas = [];
+      const ok = await pool.runTurn({
+        agentId: "agy",
+        message: "TOOL please",
+        requestId: "req-agy-tool",
+        onDelta: (text) => deltas.push(text),
+        onStatus: (text) => statuses.push(text),
+      });
+      assert.equal(ok.emittedAnyText, true);
+      assert.deepEqual(statuses, ["Using tool: read_file"]);
+      assert.equal(deltas.join(""), "Alpha");
+
+      await assert.rejects(
+        () => pool.runTurn({ agentId: "agy", message: "FAIL please", requestId: "req-agy-fail" }),
+        /denied/,
+      );
+    } finally {
+      await pool.shutdownAll();
+    }
   });
 });
 
