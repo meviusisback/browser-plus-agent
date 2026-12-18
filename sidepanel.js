@@ -25,6 +25,7 @@ import {
 } from "./lib/config.js";
 import { buildToolConfirmationView, runDirectChat } from "./lib/direct-llm.js";
 import { escapeHtml, renderMarkdownLite } from "./lib/markdown.js";
+import { isWebLookupPrompt } from "./lib/web-tools.js";
 import { createWorkflowUI } from "./lib/workflow-ui.js";
 import { WORKFLOWS_KEY } from "./lib/workflows.js";
 import {
@@ -3033,7 +3034,7 @@ async function requestToolConfirmation({ tool, args, tabId }) {
 async function buildOptimizedPrompt(
   rawPrompt,
   agentId,
-  { includeProfile = false, attachTab = state.attachTab } = {},
+  { includeProfile = false, attachTab = state.attachTab, skipPageSnapshot = false } = {},
 ) {
   const agent = getAvailableChatAgents().find((a) => a.id === agentId);
   const usesBrowseMcp =
@@ -3059,7 +3060,8 @@ async function buildOptimizedPrompt(
     const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, state.activeTab);
     let pageBlock = "";
     // Live page content is strictly opt-in via includePageContext (defaults to false).
-    const shouldExtract = Boolean(state.settings.includePageContext) && !(quickNav && usesBrowseMcp);
+    const shouldExtract =
+      Boolean(state.settings.includePageContext) && !skipPageSnapshot && !(quickNav && usesBrowseMcp);
     if (shouldExtract) {
       const extracted = await chrome.runtime
         .sendMessage({
@@ -3140,15 +3142,44 @@ async function executeAgentPromptTurn({
     clearActiveSessionId();
   }
   const activeSessionId = getBoundSessionId(agentId, activeProfile);
-  const modelShort = savedAgent.model ? formatModelShort(savedAgent.model) : "";
+  const useDirectLlm =
+    Boolean(AGENT_CATALOG.find((a) => a.id === agentId)?.directApi) ||
+    agentId === "ollama" ||
+    agentId === "llamacpp";
 
   const resolvedAttachTab = attachTab === undefined ? state.attachTab : Boolean(attachTab);
   const pageContextAllowed = Boolean(state.settings.includePageContext);
 
   const effectivePrompt = rawPrompt || "Describe and analyze the attached screenshot.";
+  // Read-only web tools for Direct API backends; auto-route detected lookups to the
+  // optional fast model with a lean prompt and no page-snapshot extraction delay.
+  const webToolsConfig =
+    useDirectLlm && state.settings.webLookupEnabled
+      ? {
+          enabled: true,
+          provider: state.settings.webSearchProvider || DEFAULTS.webSearchProvider,
+          apiKey: state.apiKeys?.["web-search"] || "",
+          searxngUrl: state.settings.searxngUrl || DEFAULTS.searxngUrl,
+        }
+      : null;
+  const webLookupMode =
+    Boolean(webToolsConfig) &&
+    attachedImages.length === 0 &&
+    !includeProfile &&
+    isWebLookupPrompt(effectivePrompt);
+  const lookupFastModel =
+    webLookupMode && String(state.settings.fastLookupModel || "").trim()
+      ? String(state.settings.fastLookupModel).trim()
+      : "";
+  const modelShort = lookupFastModel
+    ? formatModelShort(lookupFastModel)
+    : savedAgent.model
+      ? formatModelShort(savedAgent.model)
+      : "";
   const finalPrompt = await buildOptimizedPrompt(effectivePrompt, agentId, {
     includeProfile,
     attachTab: resolvedAttachTab,
+    skipPageSnapshot: webLookupMode,
   });
   const imagesPayload = attachedImages.map(({ dataUrl, mimeType, base64, width, height }) => ({
     dataUrl,
@@ -3225,10 +3256,6 @@ async function executeAgentPromptTurn({
     ...(aborted ? { aborted: true } : {}),
   });
 
-  const useDirectLlm =
-    Boolean(AGENT_CATALOG.find((a) => a.id === agentId)?.directApi) ||
-    agentId === "ollama" ||
-    agentId === "llamacpp";
   if (useDirectLlm) {
     const resolvedModel =
       agentId === "ollama"
@@ -3271,6 +3298,9 @@ async function executeAgentPromptTurn({
         images: imagesPayload,
         tabId: state.activeTab?.tabId,
         pageContextAllowed,
+        webTools: webToolsConfig,
+        webLookupMode,
+        fastModel: state.settings.fastLookupModel || "",
         signal: state.abortController.signal,
         onDelta: (text) => {
           assistantMsg.status = "";

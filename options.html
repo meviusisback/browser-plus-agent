@@ -323,7 +323,7 @@
           </div>
           <div class="top-actions">
             <button type="button" class="btn btn-ghost btn-sm" id="clearKeysBtn">Clear Keys</button>
-            <button type="button" class="btn btn-primary btn-sm" id="saveKeysBtn">Save API Keys</button>
+            <button type="button" class="btn btn-primary btn-sm" id="saveKeysBtn">Save API Settings</button>
           </div>
         </div>
 
@@ -346,6 +346,43 @@
           <div class="field">
             <label for="geminiKey">Google Gemini API Key</label>
             <input class="input input-mono" type="password" id="geminiKey" placeholder="AIza..." autocomplete="off" />
+          </div>
+
+          <div class="field field-full">
+            <label class="checkbox-row" for="webLookupEnabled">
+              <input type="checkbox" id="webLookupEnabled" name="webLookupEnabled" />
+              <span>
+                <span class="checkbox-title">Enable read-only web tools for Direct API models (web_search + fetch_url)</span>
+                <span class="hint">Adds zero-confirmation web lookup tools so models can gather public web info and print a concise answer with source links. Saving asks for access to public https pages so fetch_url can read them. Fetched content is treated as untrusted data; localhost and private-network hosts are blocked.</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="field">
+            <label for="webSearchProvider">Web Search Provider</label>
+            <select class="input" id="webSearchProvider" name="webSearchProvider">
+              <option value="duckduckgo">DuckDuckGo (no API key)</option>
+              <option value="brave">Brave Search API</option>
+              <option value="tavily">Tavily (returns snippets with page content)</option>
+              <option value="searxng">SearXNG (self-hosted)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="webSearchKey">Web Search API Key (Brave / Tavily)</label>
+            <input class="input input-mono" type="password" id="webSearchKey" placeholder="Optional for DuckDuckGo / SearXNG" autocomplete="off" />
+          </div>
+
+          <div class="field">
+            <label for="searxngUrl">SearXNG URL</label>
+            <input class="input input-mono" type="url" id="searxngUrl" placeholder="http://127.0.0.1:8888" spellcheck="false" autocomplete="off" />
+            <p class="hint">Used only when the provider is SearXNG; JSON format must be enabled.</p>
+          </div>
+
+          <div class="field">
+            <label for="fastLookupModel">Fast lookup model (optional)</label>
+            <input class="input input-mono" type="text" id="fastLookupModel" placeholder="e.g. gpt-4.1-mini, claude-haiku-4-5, gemini-2.5-flash-lite" spellcheck="false" autocomplete="off" />
+            <p class="hint">Used for detected web lookup questions (empty = the selected agent model). Lookup turns also disable reasoning and skip page-snapshot extraction.</p>
           </div>
         </div>
 

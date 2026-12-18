@@ -23,6 +23,7 @@ import {
   normalizeT3Url,
   sameOrigin,
 } from "./lib/config.js";
+import { WEB_SEARCH_PROVIDERS } from "./lib/web-tools.js";
 
 const BRIDGE_ONBOARDING_DISMISSED_KEY = "bridgeOnboardingDismissed";
 const LAST_SESSION_KEY = "lastChatSession";
@@ -162,6 +163,11 @@ const ui = {
   openaiBaseUrl: document.getElementById("openaiBaseUrl"),
   anthropicKey: document.getElementById("anthropicKey"),
   geminiKey: document.getElementById("geminiKey"),
+  webLookupEnabled: document.getElementById("webLookupEnabled"),
+  webSearchProvider: document.getElementById("webSearchProvider"),
+  webSearchKey: document.getElementById("webSearchKey"),
+  searxngUrl: document.getElementById("searxngUrl"),
+  fastLookupModel: document.getElementById("fastLookupModel"),
   saveKeysBtn: document.getElementById("saveKeysBtn"),
   clearKeysBtn: document.getElementById("clearKeysBtn"),
   keysStatus: document.getElementById("keysStatus"),
@@ -276,6 +282,15 @@ function hydrateForm() {
   hydrateSecretInput(ui.openaiKey, Boolean(apiKeys["openai-api"]), "sk-... (OpenAI, OpenRouter, Groq)");
   hydrateSecretInput(ui.anthropicKey, Boolean(apiKeys["anthropic-api"]), "sk-ant-...");
   hydrateSecretInput(ui.geminiKey, Boolean(apiKeys["gemini-api"]), "AIza...");
+  hydrateSecretInput(ui.webSearchKey, Boolean(apiKeys["web-search"]), "Optional for DuckDuckGo / SearXNG");
+  if (ui.webLookupEnabled) ui.webLookupEnabled.checked = Boolean(settings.webLookupEnabled);
+  if (ui.webSearchProvider) {
+    ui.webSearchProvider.value = WEB_SEARCH_PROVIDERS.includes(settings.webSearchProvider)
+      ? settings.webSearchProvider
+      : DEFAULTS.webSearchProvider;
+  }
+  if (ui.searxngUrl) ui.searxngUrl.value = settings.searxngUrl || DEFAULTS.searxngUrl;
+  if (ui.fastLookupModel) ui.fastLookupModel.value = settings.fastLookupModel || "";
   ui.profileEnabled.checked = Boolean(userProfile.enabled);
   for (const [key, id] of Object.entries(PROFILE_INPUTS)) {
     const el = document.getElementById(id);
@@ -462,6 +477,22 @@ async function ensureOriginPermission(rawUrl) {
   }
 }
 
+/**
+ * Host access for read-only fetch_url in Direct API mode. Optional at install;
+ * requested only when the user enables web lookup in Settings. Scoped to https.
+ */
+async function ensurePublicHttpsPermission() {
+  if (!chrome.permissions?.contains || !chrome.permissions?.request) return true;
+  const origins = ["https://*/*"];
+  try {
+    const has = await chrome.permissions.contains({ origins });
+    if (has) return true;
+    return await chrome.permissions.request({ origins });
+  } catch {
+    return false;
+  }
+}
+
 function confirmOriginChange(fieldLabel, secretLabel, previousUrl, nextUrl) {
   if (!sameOrigin(previousUrl, nextUrl)) {
     let newOrigin = nextUrl;
@@ -513,10 +544,51 @@ async function onSaveApiKeys() {
   const nextAnthropic = ui.anthropicKey.value.trim();
   const nextGemini = ui.geminiKey.value.trim();
 
+  const webLookupEnabled = Boolean(ui.webLookupEnabled?.checked);
+  const providerOptions = ["duckduckgo", "brave", "tavily", "searxng"];
+  const rawProvider = String(ui.webSearchProvider?.value || settings.webSearchProvider || DEFAULTS.webSearchProvider);
+  const webSearchProvider = providerOptions.includes(rawProvider) ? rawProvider : DEFAULTS.webSearchProvider;
+  const nextWebSearchKey = String(ui.webSearchKey?.value || "").trim();
+  const rawSearxngUrl = String(ui.searxngUrl?.value || settings.searxngUrl || DEFAULTS.searxngUrl).trim();
+  let searxngUrl = settings.searxngUrl || DEFAULTS.searxngUrl;
+  if (rawSearxngUrl) {
+    try {
+      searxngUrl = normalizeT3Url(rawSearxngUrl);
+    } catch (error) {
+      setStatus(ui.keysStatus, `SearXNG URL: ${error.message}`, "error");
+      return;
+    }
+  }
+  const fastLookupModel = String(ui.fastLookupModel?.value || "").trim();
+
+  if (webLookupEnabled) {
+    if ((webSearchProvider === "brave" || webSearchProvider === "tavily") && !nextWebSearchKey && !apiKeys["web-search"]) {
+      setStatus(
+        ui.keysStatus,
+        `${webSearchProvider === "brave" ? "Brave" : "Tavily"} requires a Web Search API key. Add it above and save again.`,
+        "error",
+      );
+      return;
+    }
+    if (webSearchProvider === "searxng" && !(await ensureOriginPermission(searxngUrl))) {
+      setStatus(ui.keysStatus, `Host permission for ${searxngUrl} was denied. Nothing was saved.`, "error");
+      return;
+    }
+    if (!(await ensurePublicHttpsPermission())) {
+      setStatus(
+        ui.keysStatus,
+        "Host permission for public https pages is required to enable fetch_url. Nothing was saved - allow access and save again.",
+        "error",
+      );
+      return;
+    }
+  }
+
   const nextApiKeys = {
     "openai-api": nextOpenAi || apiKeys["openai-api"] || "",
     "anthropic-api": nextAnthropic || apiKeys["anthropic-api"] || "",
     "gemini-api": nextGemini || apiKeys["gemini-api"] || "",
+    "web-search": nextWebSearchKey || apiKeys["web-search"] || "",
   };
 
   try {
@@ -526,11 +598,29 @@ async function onSaveApiKeys() {
       return;
     }
     apiKeys = nextApiKeys;
-    settings.openaiBaseUrl = openaiBaseUrl;
+    settings = {
+      ...settings,
+      openaiBaseUrl,
+      webLookupEnabled,
+      webSearchProvider,
+      searxngUrl,
+      fastLookupModel,
+    };
     savedOpenAiBaseUrl = openaiBaseUrl;
-    await chrome.storage.sync.set({ openaiBaseUrl });
+    await chrome.storage.sync.set({
+      openaiBaseUrl,
+      webLookupEnabled,
+      webSearchProvider,
+      searxngUrl,
+      fastLookupModel,
+    });
     hydrateForm();
-    setStatus(ui.keysStatus, "API keys saved locally (unencrypted, never synced).");
+    setStatus(
+      ui.keysStatus,
+      webLookupEnabled
+        ? `API settings saved locally (unencrypted, never synced). Web lookup tools enabled via ${webSearchProvider}.`
+        : "API keys saved locally (unencrypted, never synced).",
+    );
     await scanAndAutoConfigure({ autoSave: false });
   } catch (error) {
     setStatus(ui.keysStatus, `Save failed: ${error.message || error}`, "error");
@@ -538,7 +628,7 @@ async function onSaveApiKeys() {
 }
 
 async function onClearApiKeys() {
-  apiKeys = { "openai-api": "", "anthropic-api": "", "gemini-api": "" };
+  apiKeys = { "openai-api": "", "anthropic-api": "", "gemini-api": "", "web-search": "" };
   try {
     await chrome.storage.local.remove(API_KEYS_KEY);
     hydrateForm();

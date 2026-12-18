@@ -20,7 +20,11 @@
     "https://app.t3.codes/*",
     "https://api.openai.com/*",
     "https://api.anthropic.com/*",
-    "https://generativelanguage.googleapis.com/*"
+    "https://generativelanguage.googleapis.com/*",
+    "https://api.search.brave.com/*",
+    "https://api.tavily.com/*",
+    "https://html.duckduckgo.com/*",
+    "https://lite.duckduckgo.com/*"
   ],
   "optional_host_permissions": [
     "<all_urls>",
