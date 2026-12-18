@@ -224,8 +224,9 @@ Install and start the Browse Plus Agent local bridge on this machine:
 
    If you don't want to keep a terminal tab open, create
    `~/.config/systemd/user/browse-plus-agent-bridge.service` (replace
-   `/path/to/browser-plus-agent` and `/usr/bin/node` with your actual paths
-   from `pwd` and `which node`):
+   `/path/to/browser-plus-agent`, `/usr/bin/node`, and
+   `<your-32-char-extension-id>` with your actual paths from `pwd`, `which node`,
+   and the ID shown on `chrome://extensions`):
 
    ```ini
    [Unit]
@@ -235,6 +236,7 @@ Install and start the Browse Plus Agent local bridge on this machine:
    [Service]
    Type=simple
    WorkingDirectory=/path/to/browser-plus-agent
+   Environment=BPA_ALLOWED_EXTENSION_ID=<your-32-char-extension-id>
    ExecStart=/usr/bin/node bridge/server.mjs
    Restart=on-failure
    RestartSec=3
@@ -242,6 +244,9 @@ Install and start the Browse Plus Agent local bridge on this machine:
    [Install]
    WantedBy=default.target
    ```
+
+   The `Environment=BPA_ALLOWED_EXTENSION_ID=...` line is required: without it
+   the bridge answers every extension request with `403 Forbidden origin.`
 
    Then enable and start it:
 

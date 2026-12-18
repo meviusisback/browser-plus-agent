@@ -86,11 +86,13 @@ async function writeSecretsLocal(patch) {
   return { ok: true, error: "" };
 }
 
+const EXTENSION_ID = chrome.runtime?.id || "<your-32-char-extension-id>";
+
 const AGENT_SETUP_PROMPT = `Install and start the Browse Plus Agent local bridge on this machine:
 
 1. Check that Node.js 18+ is installed (\`node -v\`). If missing or older than 18, install or switch to Node.js 18+.
 2. Locate the \`browse-plus-agent\` / \`browser-plus-agent\` repository on disk (or clone \`https://github.com/meviusisback/browser-plus-agent.git\` into a permanent folder if it is not cloned yet). No \`npm install\` is needed — the bridge has zero dependencies.
-3. Start the bridge (\`npm run bridge\` or \`node bridge/server.mjs\`) in the background (or set up a user service such as \`systemd --user\` on Linux / \`launchd\` on macOS if I want it to auto-start on login) so it stays running on \`http://127.0.0.1:4773\`. It creates a bearer auth token at \`~/.config/browse-plus-agent/bridge.token\`.
+3. Start the bridge (\`npm run bridge\` or \`node bridge/server.mjs\`) in the background with \`BPA_ALLOWED_EXTENSION_ID=${EXTENSION_ID}\` so this extension is allowed to talk to it (or set up a user service such as \`systemd --user\` on Linux / \`launchd\` on macOS if I want it to auto-start on login) so it stays running on \`http://127.0.0.1:4773\`. It creates a bearer auth token at \`~/.config/browse-plus-agent/bridge.token\`.
 4. Verify it is healthy by checking \`curl -fsS -H "Authorization: Bearer $(cat ~/.config/browse-plus-agent/bridge.token)" http://127.0.0.1:4773/api/discover\` and confirm \`"ok":true\`.
 5. Tell me the repo path, whether it is running as a background service or foreground process, which agents were discovered, and remind me to paste the token from \`~/.config/browse-plus-agent/bridge.token\` into Extension Settings -> Local Bridge Token.`;
 
@@ -101,6 +103,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=/path/to/browser-plus-agent
+Environment=BPA_ALLOWED_EXTENSION_ID=${EXTENSION_ID}
 ExecStart=/usr/bin/node bridge/server.mjs
 Restart=on-failure
 RestartSec=3

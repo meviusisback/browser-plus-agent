@@ -213,6 +213,7 @@ const state = {
   online: false,
   bridgeOnline: false,
   bridgeAuthFailed: false,
+  bridgeOriginRejected: false,
   ollamaDirectOnline: false,
   llamaCppDirectOnline: false,
   opencodeServeOnline: false,
@@ -644,6 +645,16 @@ function bindEvents() {
   ui.copyBridgeCmd.addEventListener("click", async () => {
     if (state.bridgeAuthFailed) {
       openOptions();
+      return;
+    }
+    if (state.bridgeOriginRejected) {
+      const envLine = `Environment=BPA_ALLOWED_EXTENSION_ID=${chrome.runtime.id}`;
+      try {
+        await navigator.clipboard.writeText(envLine);
+        toast("Copied systemd env line.");
+      } catch {
+        toast(`Set ${envLine} in the bridge service.`);
+      }
       return;
     }
     try {
@@ -1243,6 +1254,9 @@ async function fetchBridgeJson(url, timeoutMs = 2000) {
     if (res.status === 401) {
       return { ok: false, unauthorized: true };
     }
+    if (res.status === 403) {
+      return { ok: false, forbidden: true };
+    }
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -1268,6 +1282,7 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   ]);
 
   state.bridgeAuthFailed = Boolean(bridgeRes?.unauthorized);
+  state.bridgeOriginRejected = Boolean(bridgeRes?.forbidden);
   state.bridgeOnline = Boolean(bridgeRes?.ok);
   state.ollamaDirectOnline = Boolean(ollamaRes && Array.isArray(ollamaRes.models));
   state.llamaCppDirectOnline = Boolean(llamaCppRes && (Array.isArray(llamaCppRes.data) || Array.isArray(llamaCppRes.models)));
@@ -1317,6 +1332,17 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
     }
     if (ui.copyBridgeCmd) ui.copyBridgeCmd.textContent = "Settings";
     setStatusDot("warn", "Bridge running — paste auth token in Settings");
+  } else if (state.bridgeOriginRejected) {
+    const envLine = `Environment=BPA_ALLOWED_EXTENSION_ID=${chrome.runtime.id}`;
+    state.discoveredAgents = directApiAgents;
+    state.browseStatus = null;
+    ui.bridgeBanner.hidden = false;
+    if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge rejected extension origin";
+    if (ui.bridgeBannerDetail) {
+      ui.bridgeBannerDetail.textContent = `Add ${envLine} to the bridge service and restart it.`;
+    }
+    if (ui.copyBridgeCmd) ui.copyBridgeCmd.textContent = "Copy env line";
+    setStatusDot("warn", "Bridge rejected this extension's origin (HTTP 403)");
   } else {
     state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
@@ -3386,6 +3412,11 @@ async function executeAgentPromptTurn({
 
     if (res.status === 401) {
       throw new Error("Bridge rejected authentication (HTTP 401). Update Local Bridge Token in Settings.");
+    }
+    if (res.status === 403) {
+      throw new Error(
+        `Bridge rejected this extension's origin (HTTP 403). Set Environment=BPA_ALLOWED_EXTENSION_ID=${chrome.runtime.id} in the bridge service and restart it.`,
+      );
     }
     if (!res.ok || !res.body) throw new Error(`Bridge returned HTTP ${res.status}`);
 
