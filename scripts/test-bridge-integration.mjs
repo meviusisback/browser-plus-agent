@@ -36,6 +36,8 @@ const ARDIA_LOG = path.join(tmpRoot, "ardia-invocations.jsonl");
 const ARDIA_EXIT2_FLAG = path.join(tmpRoot, "ardia-exit2.flag");
 const ARDIA_MALFORMED_FLAG = path.join(tmpRoot, "ardia-malformed.flag");
 const ARDIA_EMPTY_FLAG = path.join(tmpRoot, "ardia-empty.flag");
+const ARDIA_TRAP_FLAG = path.join(tmpRoot, "ardia-trap.flag");
+const ARDIA_TRAP_PID = path.join(tmpRoot, "ardia-trap.pid");
 
 const ARDIA_TABS_FIXTURE = [
   {
@@ -139,29 +141,35 @@ if (!isWorker) {
 }
 `;
 
-/** Stub `ardia`: records argv, serves tabs JSON, activates tabs, and can exit 2. */
+/** Stub `ardia`: records argv, serves tabs JSON, activates tabs, exits 2, or traps SIGTERM. */
 const FAKE_ARDIA = `#!/usr/bin/env node
 import fs from "node:fs";
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(ARDIA_LOG)}, JSON.stringify(args) + "\\n");
-if (fs.existsSync(${JSON.stringify(ARDIA_EXIT2_FLAG)})) {
-  process.stderr.write("Ardia unreachable or disconnected\\n");
-  process.exit(2);
-}
-if (args[0] === "tabs" && args.includes("--flat")) {
-  if (fs.existsSync(${JSON.stringify(ARDIA_MALFORMED_FLAG)})) {
-    process.stdout.write("not json");
+if (fs.existsSync(${JSON.stringify(ARDIA_TRAP_FLAG)})) {
+  process.on("SIGTERM", () => {});
+  fs.writeFileSync(${JSON.stringify(ARDIA_TRAP_PID)}, String(process.pid));
+  setInterval(() => {}, 1000);
+} else {
+  if (fs.existsSync(${JSON.stringify(ARDIA_EXIT2_FLAG)})) {
+    process.stderr.write("Ardia unreachable or disconnected\\n");
+    process.exit(2);
+  }
+  if (args[0] === "tabs" && args.includes("--flat")) {
+    if (fs.existsSync(${JSON.stringify(ARDIA_MALFORMED_FLAG)})) {
+      process.stdout.write("not json");
+      process.exit(0);
+    }
+    if (fs.existsSync(${JSON.stringify(ARDIA_EMPTY_FLAG)})) process.exit(0);
+    process.stdout.write(${JSON.stringify(ARDIA_TABS_JSON)});
     process.exit(0);
   }
-  if (fs.existsSync(${JSON.stringify(ARDIA_EMPTY_FLAG)})) process.exit(0);
-  process.stdout.write(${JSON.stringify(ARDIA_TABS_JSON)});
-  process.exit(0);
+  if (args[0] === "tabs" && args[1] === "activate") {
+    process.stdout.write(JSON.stringify({ ok: true, applied: 1 }));
+    process.exit(0);
+  }
+  process.exit(1);
 }
-if (args[0] === "tabs" && args[1] === "activate") {
-  process.stdout.write(JSON.stringify({ ok: true, applied: 1 }));
-  process.exit(0);
-}
-process.exit(1);
 `;
 
 /** Stub `browse`: records that it was spawned, then answers with empty status JSON. */
@@ -245,6 +253,8 @@ function readArdiaLog() {
     .filter(Boolean)
     .map((line) => JSON.parse(line));
 }
+
+const waitArdiaForceWindow = () => delay(2100);
 
 async function chat(agentId, message, requestId) {
   const res = await fetch(`http://127.0.0.1:${PORT}/api/chat`, {
@@ -446,6 +456,65 @@ describe("native Ardia CLI provider", () => {
     assert.equal(existsSync(ARDIA_LOG), false, "status polls must not spawn ardia");
   });
 
+  it("S1: refresh=1 honours the Ardia force window and /api/discover?refresh=1 does not bypass it", async () => {
+    await waitArdiaForceWindow();
+    rmSync(ARDIA_LOG, { force: true });
+    const first = await ardiaStatus("?refresh=1");
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).ardia.status, "ready");
+    assert.equal(readArdiaLog().length, 1, "first refresh after the window spawns once");
+
+    for (let i = 0; i < 3; i += 1) {
+      const res = await ardiaStatus("?refresh=1");
+      assert.equal(res.status, 200);
+    }
+    const disc = await fetch(`http://127.0.0.1:${PORT}/api/discover?refresh=1`, { headers: authHeaders() });
+    assert.equal(disc.status, 200);
+    const discBody = await disc.json();
+    assert.equal(discBody.ardia.status, "ready");
+    assert.equal(
+      readArdiaLog().length,
+      1,
+      "repeated status refresh and discover refresh inside the force window stay bounded",
+    );
+  });
+
+  it("C1: a SIGTERM-trapping ardia child is force-killed and the status request settles as timed out", async () => {
+    writeFileSync(ARDIA_TRAP_FLAG, "1");
+    try {
+      await waitArdiaForceWindow();
+      const started = Date.now();
+      const res = await ardiaStatus("?refresh=1");
+      const elapsed = Date.now() - started;
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ardia.status, "unreachable");
+      assert.match(body.ardia.message, /timed out after 2000ms/i);
+      assert.ok(elapsed < 8000, `bridge status should settle after timeout+grace; took ${elapsed}ms`);
+      const pid = Number(readFileSync(ARDIA_TRAP_PID, "utf8").trim());
+      assert.ok(pid > 0);
+      const alive = () => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      assert.equal(
+        await waitFor(() => !alive(), { timeoutMs: 2000 }),
+        true,
+        "trapping ardia child must not linger after the bridge timeout",
+      );
+    } finally {
+      rmSync(ARDIA_TRAP_FLAG, { force: true });
+      rmSync(ARDIA_TRAP_PID, { force: true });
+    }
+    await waitArdiaForceWindow();
+    const restored = await ardiaStatus("?refresh=1");
+    assert.equal((await restored.json()).ardia.status, "ready");
+  });
+
   it("focuses a tab through POST /api/ardia/tabs/activate with an argv array", async () => {
     rmSync(ARDIA_LOG, { force: true });
     const res = await activate({ tabId: "tab-it-2" });
@@ -466,6 +535,7 @@ describe("native Ardia CLI provider", () => {
   it("surfaces exit status 2 (CLI control off) with the Settings toggle guidance", async () => {
     writeFileSync(ARDIA_EXIT2_FLAG, "1");
     try {
+      await waitArdiaForceWindow();
       const res = await ardiaStatus("?refresh=1");
       assert.equal(res.status, 200);
       const body = await res.json();
@@ -485,6 +555,7 @@ describe("native Ardia CLI provider", () => {
     } finally {
       rmSync(ARDIA_EXIT2_FLAG, { force: true });
     }
+    await waitArdiaForceWindow();
     const restored = await ardiaStatus("?refresh=1");
     assert.equal((await restored.json()).ardia.status, "ready");
   });
@@ -492,6 +563,7 @@ describe("native Ardia CLI provider", () => {
   it("handles malformed JSON and empty output from ardia gracefully", async () => {
     writeFileSync(ARDIA_MALFORMED_FLAG, "1");
     try {
+      await waitArdiaForceWindow();
       const res = await ardiaStatus("?refresh=1");
       assert.equal(res.status, 200);
       const body = await res.json();
@@ -504,6 +576,7 @@ describe("native Ardia CLI provider", () => {
 
     writeFileSync(ARDIA_EMPTY_FLAG, "1");
     try {
+      await waitArdiaForceWindow();
       const res = await ardiaStatus("?refresh=1");
       assert.equal(res.status, 200);
       const body = await res.json();
@@ -511,8 +584,10 @@ describe("native Ardia CLI provider", () => {
       assert.match(body.ardia.message, /empty output/i);
     } finally {
       rmSync(ARDIA_EMPTY_FLAG, { force: true });
-      await ardiaStatus("?refresh=1");
     }
+    await waitArdiaForceWindow();
+    const restored = await ardiaStatus("?refresh=1");
+    assert.equal((await restored.json()).ardia.status, "ready");
   });
 
   it("keeps bearer-token and Origin checks on the new Ardia endpoints", async () => {

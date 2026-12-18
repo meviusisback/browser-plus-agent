@@ -14,6 +14,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -23,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import {
   ARDIA_CLI_CONTROL_TOGGLE,
   ARDIA_SETUP_HINT,
+  boundedExecAsync,
   createArdiaDiscoverer,
   findArdiaBinary,
   parseArdiaTabs,
@@ -118,7 +120,7 @@ describe("findArdiaBinary discovery", () => {
       findArdiaBinary({
         env: { ...envBase, PATH: "/custom/bin:/usr/bin" },
         home,
-        exists: (p) => p === "/custom/bin/ardia",
+        isExecutableFile: (p) => p === "/custom/bin/ardia",
       }),
       "/custom/bin/ardia",
     );
@@ -126,7 +128,7 @@ describe("findArdiaBinary discovery", () => {
       findArdiaBinary({
         env: { ...envBase, XDG_BIN_HOME: "/xdg/bin" },
         home,
-        exists: (p) => p === "/xdg/bin/ardia",
+        isExecutableFile: (p) => p === "/xdg/bin/ardia",
       }),
       "/xdg/bin/ardia",
     );
@@ -134,7 +136,7 @@ describe("findArdiaBinary discovery", () => {
       findArdiaBinary({
         env: envBase,
         home,
-        exists: (p) => p === path.join(home, ".local", "bin", "ardia"),
+        isExecutableFile: (p) => p === path.join(home, ".local", "bin", "ardia"),
       }),
       path.join(home, ".local", "bin", "ardia"),
     );
@@ -143,14 +145,63 @@ describe("findArdiaBinary discovery", () => {
       findArdiaBinary({
         env: { ...envBase, XDG_DATA_HOME: "/xdg-data" },
         home,
-        exists: (p) => p === cliLauncher,
+        isExecutableFile: (p) => p === cliLauncher,
       }),
       cliLauncher,
     );
   });
 
   it("returns null when ardia is not installed anywhere", () => {
-    assert.equal(findArdiaBinary({ env: { PATH: "" }, home: "/home/none", exists: () => false }), null);
+    assert.equal(
+      findArdiaBinary({ env: { PATH: "" }, home: "/home/none", isExecutableFile: () => false }),
+      null,
+    );
+  });
+
+  it("C3: skips directories, non-executable files, and broken symlinks, then accepts a valid executable", () => {
+    const root = mkdtempSync(path.join(tmpRoot, "find-c3-"));
+    const dirBin = path.join(root, "a");
+    mkdirSync(path.join(dirBin, "ardia"), { recursive: true });
+    const modeBin = path.join(root, "b");
+    mkdirSync(modeBin, { recursive: true });
+    const nonExec = path.join(modeBin, "ardia");
+    writeFileSync(nonExec, "#!/bin/sh\nexit 0\n");
+    chmodSync(nonExec, 0o644);
+    const linkBin = path.join(root, "c");
+    mkdirSync(linkBin, { recursive: true });
+    symlinkSync(path.join(root, "missing-target"), path.join(linkBin, "ardia"));
+    const goodBin = path.join(root, "d");
+    mkdirSync(goodBin, { recursive: true });
+    const good = path.join(goodBin, "ardia");
+    writeFileSync(good, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    chmodSync(good, 0o755);
+    const home = path.join(root, "home");
+    const env = {
+      PATH: [dirBin, modeBin, linkBin, goodBin].join(path.delimiter),
+      HOME: home,
+      XDG_BIN_HOME: path.join(root, "xdg-bin"),
+      XDG_DATA_HOME: path.join(root, "xdg-data"),
+    };
+    assert.equal(findArdiaBinary({ env, home }), good);
+  });
+
+  it("C3: accepts a symlink that points to a valid executable", () => {
+    const root = mkdtempSync(path.join(tmpRoot, "find-c3-link-"));
+    const target = path.join(root, "real-ardia");
+    writeFileSync(target, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    chmodSync(target, 0o755);
+    const binDir = path.join(root, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const link = path.join(binDir, "ardia");
+    symlinkSync(target, link);
+    const home = path.join(root, "home");
+    const env = {
+      PATH: binDir,
+      HOME: home,
+      XDG_BIN_HOME: path.join(root, "xdg-bin"),
+      XDG_DATA_HOME: path.join(root, "xdg-data"),
+    };
+    assert.equal(findArdiaBinary({ env, home }), link);
   });
 });
 
@@ -209,6 +260,24 @@ describe("parseArdiaTabs", () => {
       assert.match(parsed.error, pattern);
       assert.deepEqual(parsed.tabs, []);
     }
+  });
+
+  it("C2: drops tab ids that the activate boundary rejects while keeping valid ids and active tab", () => {
+    const parsed = parseArdiaTabs(
+      JSON.stringify([
+        { type: "tab", id: "tab-good-1", url: "https://one.test/", title: "One" },
+        { type: "tab", id: "tab-bad id", url: "https://bad.test/", title: "Bad space" },
+        { type: "tab", id: "../x", url: "https://bad.test/traversal", title: "Bad traversal", active: true },
+        { type: "tab", id: "", url: "https://bad.test/empty", title: "Bad empty" },
+        { type: "tab", id: "tab-good-2", url: "https://two.test/", title: "Two", active: true },
+      ]),
+    );
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(
+      parsed.tabs.map((t) => t.id),
+      ["tab-good-1", "tab-good-2"],
+    );
+    assert.equal(parsed.activeTabId, "tab-good-2");
   });
 });
 
@@ -275,7 +344,73 @@ describe("createArdiaDiscoverer status cache", () => {
     assert.equal(calls.length, 2);
 
     await discoverer.refresh();
-    assert.equal(calls.length, 3, "explicit refresh bypasses the cache");
+    assert.equal(calls.length, 2, "refresh inside the 2s force window reuses cached status");
+    clock.advance(2_001);
+    const forced = await discoverer.refresh();
+    assert.equal(calls.length, 3, "refresh after the force window spawns once");
+    assert.equal(forced.tabs[0].title, "Round 3");
+  });
+
+  it("S1: concurrent forced refreshes are single-flight and bounded by the force window", async () => {
+    const clock = makeClock(10_000);
+    const calls = [];
+    let resolveExec = null;
+    const execAsync = (bin, args, options) => {
+      calls.push({ bin, args, options });
+      return new Promise((resolve) => {
+        resolveExec = () => resolve({ ok: true, code: 0, stdout: "[]", stderr: "" });
+      });
+    };
+    const discoverer = createArdiaDiscoverer({
+      findBinary: () => "/opt/ardia",
+      execAsync,
+      ttlMs: 10_000,
+      minForceIntervalMs: 2_000,
+      now: clock.now,
+    });
+
+    const first = discoverer.status();
+    assert.ok(await waitFor(() => typeof resolveExec === "function"));
+    resolveExec();
+    await first;
+    assert.equal(calls.length, 1);
+
+    clock.advance(2_001);
+    const p1 = discoverer.refresh();
+    const p2 = discoverer.refresh();
+    assert.ok(await waitFor(() => calls.length === 2), "forced refresh should spawn once");
+    await tick();
+    assert.equal(calls.length, 2, "concurrent forced refreshes share one spawn");
+    resolveExec();
+    await Promise.all([p1, p2]);
+
+    await discoverer.refresh();
+    assert.equal(calls.length, 2, "refresh inside the force window must not spawn again");
+  });
+
+  it("Q3: spawn errors with non-numeric codes include a bounded error message", async () => {
+    const execAsync = async () => ({
+      ok: false,
+      code: "EACCES",
+      stdout: "",
+      stderr: "",
+      error: "spawn /opt/ardia EACCES",
+    });
+    const discoverer = createArdiaDiscoverer({
+      findBinary: () => "/opt/ardia",
+      execAsync,
+    });
+    const status = await discoverer.status();
+    assert.equal(status.status, "error");
+    assert.match(status.message, /EACCES/);
+    assert.match(status.message, /spawn \/opt\/ardia EACCES/);
+    assert.ok(status.message.length <= 200, `status message too long: ${status.message.length}`);
+
+    const activated = await discoverer.activateTab("tab-abc-1");
+    assert.equal(activated.ok, false);
+    assert.match(activated.error, /EACCES/);
+    assert.match(activated.error, /spawn \/opt\/ardia EACCES/);
+    assert.ok(activated.error.length <= 200, `activate error too long: ${activated.error.length}`);
   });
 
   it("reports exit status 2 as CLI control off with the Settings toggle guidance", async () => {
@@ -436,11 +571,67 @@ process.exit(1);
     assert.ok(elapsed < 3000, `status should not hang; took ${elapsed}ms`);
   });
 
-  it("pins shell:false in both bridge execFile wrappers", () => {
-    for (const relativePath of ["bridge/discovery-helpers.mjs", "bridge/server.mjs"]) {
-      const source = readFileSync(path.join(REPO_ROOT, relativePath), "utf8");
-      assert.match(source, /execFile\(/, `${relativePath} must use execFile`);
-      assert.match(source, /shell:\s*false/, `${relativePath} must explicitly disable the shell`);
-    }
+  it("C1: boundedExecAsync resolves timedOut and kills a SIGTERM-trapping child and grandchild", async () => {
+    const pidFile = path.join(tmpRoot, "trap-pids.json");
+    const fake = writeFakeCli(
+      "ardia-trap",
+      "ardia",
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawn } from "node:child_process";
+process.on("SIGTERM", () => {});
+const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);"], { stdio: "ignore" });
+fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ pid: process.pid, child: child.pid }));
+setInterval(() => {}, 1000);
+`,
+    );
+    const started = Date.now();
+    const res = await boundedExecAsync(fake, [], {
+      timeout: 400,
+      graceMs: 150,
+      cwd: tmpRoot,
+      env: { ...process.env },
+      maxBuffer: 1024 * 1024,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res.ok, false);
+    assert.equal(res.timedOut, true);
+    assert.ok(elapsed >= 500 && elapsed < 4000, `hard deadline should settle near timeout+grace; took ${elapsed}ms`);
+
+    const pids = JSON.parse(readFileSync(pidFile, "utf8"));
+    const alive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    assert.equal(
+      await waitFor(() => !alive(pids.pid) && !alive(pids.child), { timeoutMs: 1500 }),
+      true,
+      "SIGTERM-trapping child and grandchild must be killed",
+    );
+  });
+
+  it("Q3: boundedExecAsync reports EACCES with a bounded error message", async () => {
+    const fake = path.join(tmpRoot, "noexec-ardia");
+    writeFileSync(fake, "#!/bin/sh\nexit 0\n");
+    chmodSync(fake, 0o644);
+    const res = await boundedExecAsync(fake, [], { timeout: 1000, cwd: tmpRoot, env: { ...process.env } });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "EACCES");
+    assert.match(String(res.error || ""), /EACCES/);
+    assert.ok(String(res.error || "").length <= 200);
+  });
+
+  it("pins shell:false in the shared bounded exec wrapper used by both bridge paths", () => {
+    const helperSource = readFileSync(path.join(REPO_ROOT, "bridge/discovery-helpers.mjs"), "utf8");
+    assert.match(helperSource, /spawnImpl\(/, "discovery-helpers must use spawn");
+    assert.match(helperSource, /shell:\s*false/, "shared wrapper must explicitly disable the shell");
+    assert.match(helperSource, /detached:\s*process\.platform !== "win32"/, "shared wrapper must use a detached process group on POSIX");
+    const serverSource = readFileSync(path.join(REPO_ROOT, "bridge/server.mjs"), "utf8");
+    assert.match(serverSource, /boundedExecAsync/, "bridge server must use the shared bounded wrapper");
+    assert.match(serverSource, /env:\s*RUNTIME_ENV/, "bridge server must keep scrubbed RUNTIME_ENV");
   });
 });

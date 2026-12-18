@@ -36,6 +36,7 @@ import {
   sameOrigin,
 } from "../lib/config.js";
 import { PENDING_SCREENSHOT_KEY } from "../lib/screenshot.js";
+import { BROWSER_CONTROL_PROVIDER_LABELS, normalizeBrowserControlProvider } from "../lib/ardia.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const readSource = (relativePath) => readFileSync(path.join(REPO_ROOT, relativePath), "utf8");
@@ -752,6 +753,8 @@ describe("L3 options save aborts when the host permission is denied", () => {
       confirmOriginChange: () => true,
       normalizeT3Url,
       normalizeOllamaNumCtx,
+      normalizeBrowserControlProvider,
+      BROWSER_CONTROL_PROVIDER_LABELS,
       isPlaintextRemoteUrl,
       sameOrigin,
       hydrateForm: () => {},

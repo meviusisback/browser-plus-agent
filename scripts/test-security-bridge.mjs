@@ -315,6 +315,12 @@ describe("L1 prompts are delivered over stdin, not argv", () => {
   before(async () => {
     bridge = await startBridge({ env: { BPA_ALLOWED_EXTENSION_ID: EXTENSION_ID } });
     assert.ok(bridge.up, `bridge did not start:\n${bridge.log()}`);
+    // Let the startup background discovery (which probes `opencode models` etc.)
+    // finish before tests reset the invocation log.
+    const discovered = await fetch(`http://127.0.0.1:${bridge.port}/api/discover`, {
+      headers: authHeaders(bridge.token),
+    });
+    assert.equal(discovered.status, 200);
   });
 
   after(async () => {
