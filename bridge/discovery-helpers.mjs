@@ -49,8 +49,44 @@ function defaultFindBinary(names) {
 
 export const DEFAULT_EXEC_GRACE_MS = 300;
 
+/** Process-group registry for in-flight boundedExecAsync children. */
+const activeBoundedChildren = new Map();
+
+function registerBoundedChild(child) {
+  if (child && child.pid) activeBoundedChildren.set(child, { pid: child.pid });
+}
+
+function unregisterBoundedChild(child) {
+  if (child) activeBoundedChildren.delete(child);
+}
+
+/**
+ * Synchronously kill every tracked boundedExecAsync child process group.
+ * Safe to call repeatedly; intended for bridge SIGINT/SIGTERM/exit cleanup.
+ */
+export function terminateBoundedExecChildren(signal = "SIGKILL") {
+  const sig = typeof signal === "string" && signal ? signal : "SIGKILL";
+  const children = Array.from(activeBoundedChildren.keys());
+  for (const child of children) {
+    try {
+      killExecTree(child, sig, process.kill);
+    } catch {
+      /* best effort during shutdown */
+    }
+    activeBoundedChildren.delete(child);
+  }
+  return children.length;
+}
+
+/** Number of tracked in-flight bounded children (test/diagnostic helper). */
+export function getTrackedBoundedChildCount() {
+  return activeBoundedChildren.size;
+}
+
 function boundedErrorMessage(error) {
-  const raw = String(error?.message || error?.code || "")
+  const raw = String(
+    typeof error === "object" && error !== null ? error.message || error.code || "" : error ?? "",
+  )
     .replace(/\s+/g, " ")
     .trim();
   return raw.slice(0, 200);
@@ -114,23 +150,30 @@ export function boundedExecAsync(
     let deadlineTimer = null;
     let killTimer = null;
     let child = null;
+    let closeInfo = null;
     const stdoutChunks = [];
     const stderrChunks = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
 
-    const cleanup = () => {
+    const clearTimers = () => {
       if (deadlineTimer) clearTimeout(deadlineTimer);
       if (killTimer) clearTimeout(killTimer);
       deadlineTimer = null;
       killTimer = null;
     };
 
-    const finish = (result) => {
+    const settle = (result) => {
       if (settled) return;
       settled = true;
-      cleanup();
       resolve(result);
+    };
+
+    const finishImmediate = (result) => {
+      if (settled) return;
+      settle(result);
+      clearTimers();
+      unregisterBoundedChild(child);
     };
 
     const output = () => ({
@@ -152,7 +195,7 @@ export function boundedExecAsync(
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (error) {
-      finish({
+      settle({
         ok: false,
         code: typeof error?.code === "string" ? error.code : "ERROR",
         timedOut: false,
@@ -163,6 +206,7 @@ export function boundedExecAsync(
       });
       return;
     }
+    registerBoundedChild(child);
 
     const collect = (chunk, streamName) => {
       if (settled) return;
@@ -172,7 +216,7 @@ export function boundedExecAsync(
         stdoutChunks.push(buf);
         if (stdoutBytes > boundedMaxBuffer) {
           killExecTree(child, "SIGKILL", killImpl);
-          finish({
+          finishImmediate({
             ok: false,
             code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
             timedOut: Boolean(timedOut),
@@ -186,7 +230,7 @@ export function boundedExecAsync(
         stderrChunks.push(buf);
         if (stderrBytes > boundedMaxBuffer) {
           killExecTree(child, "SIGKILL", killImpl);
-          finish({
+          finishImmediate({
             ok: false,
             code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
             timedOut: Boolean(timedOut),
@@ -203,7 +247,7 @@ export function boundedExecAsync(
 
     child.on("error", (error) => {
       if (settled) return;
-      finish({
+      finishImmediate({
         ok: false,
         code: typeof error?.code === "string" ? error.code : "ERROR",
         timedOut: Boolean(timedOut),
@@ -216,30 +260,48 @@ export function boundedExecAsync(
     child.on("close", (code, signal) => {
       if (settled) return;
       const numericCode = typeof code === "number" ? code : null;
-      const result = {
-        ok: !timedOut && numericCode === 0 && !signal,
-        code: timedOut ? numericCode : numericCode ?? (signal ? null : 0),
-        timedOut: Boolean(timedOut),
-        signal: signal || (timedOut ? "SIGTERM" : null),
+      if (timedOut) {
+        // S4: keep the SIGKILL grace timer armed even if the direct child closed
+        // early; SIGTERM-trapping grandchildren in the group must still be killed.
+        closeInfo = { code: numericCode, signal: signal || null };
+        return;
+      }
+      finishImmediate({
+        ok: numericCode === 0 && !signal,
+        code: numericCode ?? (signal ? null : 0),
+        timedOut: false,
+        signal: signal || null,
         ...output(),
-      };
-      if (timedOut) result.error = `Timed out after ${boundedTimeout}ms`;
-      finish(result);
+      });
     });
 
     deadlineTimer = setTimeout(() => {
+      deadlineTimer = null;
+      if (settled) return;
       timedOut = true;
       killExecTree(child, "SIGTERM", killImpl);
       killTimer = setTimeout(() => {
+        killTimer = null;
         killExecTree(child, "SIGKILL", killImpl);
-        finish({
+        // Remove only after the whole process group has received SIGKILL.
+        unregisterBoundedChild(child);
+        if (settled) return;
+        // C7: report the real close code/signal when the child closed early;
+        // never synthesize SIGTERM for a normal close.
+        const code = closeInfo
+          ? closeInfo.code ?? (closeInfo.signal ? null : 0)
+          : null;
+        const signal = closeInfo ? closeInfo.signal : "SIGKILL";
+        settle({
           ok: false,
-          code: null,
+          code,
           timedOut: true,
-          signal: "SIGKILL",
+          signal,
           ...output(),
           error: `Timed out after ${boundedTimeout}ms`,
         });
+        clearTimers();
+        unregisterBoundedChild(child);
       }, boundedGrace);
     }, boundedTimeout);
   });
@@ -1131,7 +1193,7 @@ export function createArdiaDiscoverer({
       return failureStatus(
         executable,
         "error",
-        `Could not run ardia: ${error?.message || String(error)}`,
+        `Could not run ardia: ${boundedErrorMessage(error) || "unknown error"}`.slice(0, 200),
       );
     }
 
@@ -1233,7 +1295,7 @@ export function createArdiaDiscoverer({
       return {
         ok: false,
         status: "error",
-        error: `Could not run ardia: ${error?.message || String(error)}`,
+        error: `Could not run ardia: ${boundedErrorMessage(error) || "unknown error"}`.slice(0, 200),
         nextStep: ARDIA_SETUP_HINT,
       };
     }

@@ -30,13 +30,23 @@ import {
   BRIDGE_TOKEN_KEY,
   DEFAULTS,
   USER_PROFILE_KEY,
+  formatTag,
   isPlaintextRemoteUrl,
   normalizeOllamaNumCtx,
   normalizeT3Url,
   sameOrigin,
 } from "../lib/config.js";
 import { PENDING_SCREENSHOT_KEY } from "../lib/screenshot.js";
-import { BROWSER_CONTROL_PROVIDER_LABELS, normalizeBrowserControlProvider } from "../lib/ardia.js";
+import {
+  ARDIA_PROMPT_INSTRUCTION,
+  BROWSER_CONTROL_PROVIDER_LABELS,
+  applyProviderPromptInstruction,
+  classifyArdiaStatusResponse,
+  getActiveArdiaTabId,
+  normalizeBrowserControlProvider,
+  resolveEffectiveBrowserControlProvider,
+  shouldIncludeOpenCodeMcpHint,
+} from "../lib/ardia.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const readSource = (relativePath) => readFileSync(path.join(REPO_ROOT, relativePath), "utf8");
@@ -913,5 +923,224 @@ describe("L3 ensureOriginPermission reports denial instead of throwing", () => {
   it("returns false for a non-http endpoint", async () => {
     const { ensureOriginPermission } = load({ contains: async () => true, request: async () => true });
     assert.equal(await ensureOriginPermission("chrome-extension://abc/x"), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round-1 provider wiring and bridge-call correctness
+// ---------------------------------------------------------------------------
+
+describe("round-1 provider wiring and bridge calls", () => {
+  it("options and sidepanel fetchBridgeJson forward method/headers/body and force ok:false on error bodies (C2/S3)", async () => {
+    for (const [label, source] of [
+      ["options", OPTIONS],
+      ["sidepanel", SIDEPANEL],
+    ]) {
+      const fetchCalls = [];
+      const { fetchBridgeJson } = loadFunctions(source, ["fetchBridgeJson"], {
+        bridgeHeaders: (targetUrl, extra = {}) => ({ ...extra, Authorization: "Bearer test-token" }),
+        fetch: async (url, init) => {
+          fetchCalls.push({ url, init });
+          return {
+            status: 400,
+            ok: false,
+            json: async () => ({ ok: true, error: "Bad request", extra: 7 }),
+          };
+        },
+        AbortController,
+        setTimeout,
+        clearTimeout,
+      });
+      const body = JSON.stringify({ tabId: "tab-abc-1" });
+      const result = await fetchBridgeJson("http://127.0.0.1:4773/api/ardia/tabs/activate", 1200, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      assert.equal(fetchCalls.length, 1, label);
+      assert.equal(fetchCalls[0].init.method, "POST", label);
+      assert.equal(fetchCalls[0].init.body, body, label);
+      assert.deepEqual(
+        fetchCalls[0].init.headers,
+        { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+        label,
+      );
+      assert.equal(result.ok, false, `${label}: error body cannot override ok=false`);
+      assert.equal(result.httpStatus, 400, label);
+      assert.equal(result.extra, 7, label);
+    }
+  });
+
+  function makeRefreshScope({ response, fetchCalls, renders, onUpdate }) {
+    return {
+      ui: {
+        refreshArdiaBtn: { disabled: false, textContent: "Refresh Ardia status" },
+        ardiaActionStatus: { textContent: "" },
+        bridgeUrl: { value: "https://evil.example/bridge" },
+      },
+      settings: { bridgeUrl: "http://127.0.0.1:4773" },
+      savedBridgeUrl: "http://127.0.0.1:4773",
+      DEFAULTS,
+      bridgeOnline: false,
+      ardiaBridgeOld: false,
+      currentArdiaStatus: null,
+      classifyArdiaStatusResponse,
+      fetchBridgeJson: async (url, timeoutMs, options) => {
+        fetchCalls.push({ url, timeoutMs, options });
+        return response;
+      },
+      renderArdiaHealth: (...args) => renders.push(args),
+      updateProviderEnvironment: async () => {
+        onUpdate();
+      },
+      setStatus: (el, message, kind) => {
+        el.textContent = message;
+        el.kind = kind;
+      },
+    };
+  }
+
+  it("options onRefreshArdia uses the saved bridge URL and treats 2xx ok with no ardia as old-bridge (C4/S2/Q1)", async () => {
+    const fetchCalls = [];
+    const renders = [];
+    let updates = 0;
+    const scope = makeRefreshScope({
+      response: { ok: true },
+      fetchCalls,
+      renders,
+      onUpdate: () => {
+        updates += 1;
+      },
+    });
+    const { onRefreshArdia } = loadFunctions(OPTIONS, ["getSavedBridgeBaseUrl", "onRefreshArdia"], scope);
+    await onRefreshArdia();
+
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, "http://127.0.0.1:4773/api/ardia/status?refresh=1");
+    assert.deepEqual(renders, [[null, true, { oldBridge: true }]]);
+    assert.equal(updates, 1, "refresh must not run a redundant second environment scan");
+  });
+
+  it("options onFocusArdiaTab sends a saved-URL POST with JSON body and Content-Type (C2/S2)", async () => {
+    const fetchCalls = [];
+    const readyStatus = {
+      status: "ready",
+      tabs: [{ id: "tab-1", title: "Docs", url: "https://docs.example.test/", active: true }],
+    };
+    const { onFocusArdiaTab } = loadFunctions(OPTIONS, ["getSavedBridgeBaseUrl", "onFocusArdiaTab"], {
+      ui: {
+        focusArdiaTabBtn: { disabled: false },
+        ardiaActionStatus: { textContent: "" },
+        bridgeUrl: { value: "https://evil.example/bridge" },
+      },
+      settings: { bridgeUrl: "http://127.0.0.1:4773" },
+      savedBridgeUrl: "http://127.0.0.1:4773",
+      DEFAULTS,
+      currentArdiaStatus: readyStatus,
+      getActiveArdiaTabId,
+      fetchBridgeJson: async (url, timeoutMs, options) => {
+        fetchCalls.push({ url, timeoutMs, options });
+        return { ok: true };
+      },
+      setStatus: (el, message, kind) => {
+        el.textContent = message;
+        el.kind = kind;
+      },
+    });
+    await onFocusArdiaTab();
+
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, "http://127.0.0.1:4773/api/ardia/tabs/activate");
+    assert.equal(fetchCalls[0].timeoutMs, 5000);
+    assert.equal(fetchCalls[0].options.method, "POST");
+    assert.deepEqual(fetchCalls[0].options.headers, { "Content-Type": "application/json" });
+    assert.equal(fetchCalls[0].options.body, '{"tabId":"tab-1"}');
+  });
+
+  function buildOutboundPrompt(state) {
+    const scope = {
+      state,
+      getAvailableChatAgents: () => [
+        { id: "opencode", name: "OpenCode", browseSupport: "mcp", browseConfigured: true, directApi: false },
+      ],
+      isQuickNavPrompt: () => false,
+      formatTag,
+      DEFAULTS,
+      wrapUntrustedPageSnapshot: (text) => String(text),
+      getBoundSessionId: () => "",
+      getAgentProfile: () => "",
+      resolveEffectiveBrowserControlProvider,
+      shouldIncludeOpenCodeMcpHint,
+      applyProviderPromptInstruction,
+      chrome: {},
+    };
+    const { buildOptimizedPrompt } = loadFunctions(
+      SIDEPANEL,
+      ["getCurrentEffectiveBrowserProvider", "buildOptimizedPrompt"],
+      scope,
+    );
+    return buildOptimizedPrompt;
+  }
+
+  function makeSidebarState({ provider = "auto", insideArdia = true, ardiaStatus = { status: "ready" }, attachTab = false, activeTab = null } = {}) {
+    return {
+      settings: {
+        browserControlProvider: provider,
+        conciseMode: false,
+        includePageContext: false,
+        tagTemplate: DEFAULTS.tagTemplate,
+      },
+      insideArdia,
+      ardiaStatus,
+      attachTab,
+      activeTab,
+      messages: [],
+      userProfile: {},
+    };
+  }
+
+  it("effective Ardia in Auto injects the static Ardia instruction and suppresses the OpenCode-only hint (C1)", async () => {
+    const build = buildOutboundPrompt(makeSidebarState({ insideArdia: true, provider: "auto" }));
+    const outbound = await build("Summarize this tab", "opencode", {
+      attachTab: false,
+      includeProfile: false,
+      skipPageSnapshot: true,
+    });
+    assert.ok(outbound.includes(ARDIA_PROMPT_INSTRUCTION));
+    assert.ok(outbound.startsWith(`${ARDIA_PROMPT_INSTRUCTION}\n`));
+    assert.ok(outbound.endsWith("Summarize this tab"));
+    assert.doesNotMatch(outbound, /Use the "browse" MCP tools/);
+    assert.doesNotMatch(outbound, /opencode-browse/);
+  });
+
+  it("OpenCode effective (auto outside Ardia or explicit opencode) sends no Ardia instruction and keeps tag/OpenCode behavior (C1)", async () => {
+    for (const state of [
+      makeSidebarState({
+        provider: "auto",
+        insideArdia: false,
+        ardiaStatus: { status: "ready" },
+        attachTab: true,
+        activeTab: { url: "https://docs.example.test/a", title: "Docs", tabId: 1 },
+      }),
+      makeSidebarState({
+        provider: "opencode",
+        insideArdia: true,
+        ardiaStatus: { status: "ready" },
+        attachTab: true,
+        activeTab: { url: "https://docs.example.test/a", title: "Docs", tabId: 1 },
+      }),
+    ]) {
+      const build = buildOutboundPrompt(state);
+      const outbound = await build("Summarize this page", "opencode", {
+        attachTab: true,
+        includeProfile: false,
+        skipPageSnapshot: true,
+      });
+      assert.ok(!outbound.includes(ARDIA_PROMPT_INSTRUCTION));
+      assert.ok(!outbound.includes("[Browser Control: Ardia CLI]"));
+      assert.ok(outbound.includes('[Active Tab: "Docs" (https://docs.example.test/a)]'));
+      assert.match(outbound, /\[Browser: Use the "browse" MCP tools/);
+      assert.ok(outbound.endsWith("Summarize this page"));
+    }
   });
 });

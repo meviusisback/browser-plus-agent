@@ -8,6 +8,7 @@
 
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -19,7 +20,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   ARDIA_CLI_CONTROL_TOGGLE,
@@ -27,7 +28,9 @@ import {
   boundedExecAsync,
   createArdiaDiscoverer,
   findArdiaBinary,
+  getTrackedBoundedChildCount,
   parseArdiaTabs,
+  terminateBoundedExecChildren,
 } from "../bridge/discovery-helpers.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -596,6 +599,7 @@ setInterval(() => {}, 1000);
     const elapsed = Date.now() - started;
     assert.equal(res.ok, false);
     assert.equal(res.timedOut, true);
+    assert.equal(res.signal, "SIGKILL");
     assert.ok(elapsed >= 500 && elapsed < 4000, `hard deadline should settle near timeout+grace; took ${elapsed}ms`);
 
     const pids = JSON.parse(readFileSync(pidFile, "utf8"));
@@ -614,6 +618,161 @@ setInterval(() => {}, 1000);
     );
   });
 
+  it("S4/C7: keeps the SIGKILL grace timer armed when a timed-out child closes early and reports its real signal", async () => {
+    const pidFile = path.join(tmpRoot, "early-close-pids.json");
+    const fake = writeFakeCli(
+      "ardia-early-close",
+      "ardia",
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import { spawn } from "node:child_process";
+process.on("SIGTERM", () => { setTimeout(() => process.exit(0), 30); });
+const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);"], { stdio: "ignore" });
+fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ pid: process.pid, child: child.pid }));
+setInterval(() => {}, 1000);
+`,
+    );
+    const started = Date.now();
+    const res = await boundedExecAsync(fake, [], {
+      timeout: 200,
+      graceMs: 700,
+      cwd: tmpRoot,
+      env: { ...process.env },
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res.ok, false);
+    assert.equal(res.timedOut, true);
+    assert.equal(res.code, 0, "C7: preserve the real normal close code");
+    assert.equal(res.signal, null, "C7: never synthesize SIGTERM on a normal close");
+    assert.ok(elapsed >= 850 && elapsed < 4000, `should settle near timeout+grace; took ${elapsed}ms`);
+    assert.equal(getTrackedBoundedChildCount(), 0, "registry entry must be removed after group SIGKILL");
+
+    const pids = JSON.parse(readFileSync(pidFile, "utf8"));
+    const alive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    assert.equal(
+      await waitFor(() => !alive(pids.pid) && !alive(pids.child), { timeoutMs: 1500 }),
+      true,
+      "early-closing child and its SIGTERM-trapping grandchild must be dead after grace",
+    );
+  });
+
+  it("S1: terminateBoundedExecChildren kills tracked detached groups and clears the registry", async () => {
+    const pidFile = path.join(tmpRoot, "cleanup-pid.txt");
+    const fake = writeFakeCli(
+      "ardia-cleanup",
+      "ardia",
+      `#!/usr/bin/env node
+import fs from "node:fs";
+process.on("SIGTERM", () => {});
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+    const pending = boundedExecAsync(fake, [], {
+      timeout: 2000,
+      graceMs: 200,
+      cwd: tmpRoot,
+      env: { ...process.env },
+    });
+    assert.ok(await waitFor(() => {
+      try {
+        return Boolean(readFileSync(pidFile, "utf8").trim());
+      } catch {
+        return false;
+      }
+    }));
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    assert.ok(pid > 0);
+    assert.ok(getTrackedBoundedChildCount() >= 1, "in-flight child must be tracked");
+    const killed = terminateBoundedExecChildren("SIGKILL");
+    assert.ok(killed >= 1);
+    assert.equal(getTrackedBoundedChildCount(), 0, "registry must be cleared synchronously");
+    assert.equal(terminateBoundedExecChildren("SIGKILL"), 0, "cleanup must be idempotent");
+
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal(res.timedOut, false);
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    assert.equal(await waitFor(() => !alive(), { timeoutMs: 1500 }), true, "tracked child must be dead");
+  });
+
+  it("S1: a parent signal handler using terminateBoundedExecChildren kills its detached child on SIGTERM", async () => {
+    const childPidFile = path.join(tmpRoot, "orphan-child-pid.txt");
+    const parentFile = path.join(tmpRoot, "parent-cleanup.mjs");
+    const fake = writeFakeCli(
+      "ardia-orphan",
+      "ardia",
+      `#!/usr/bin/env node
+import fs from "node:fs";
+process.on("SIGTERM", () => {});
+fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+    const helperUrl = pathToFileURL(path.join(REPO_ROOT, "bridge", "discovery-helpers.mjs")).href;
+    writeFileSync(
+      parentFile,
+      `import { boundedExecAsync, terminateBoundedExecChildren } from ${JSON.stringify(helperUrl)};
+process.on("SIGTERM", () => {
+  terminateBoundedExecChildren("SIGKILL");
+  process.exit(0);
+});
+boundedExecAsync(${JSON.stringify(fake)}, [], {
+  timeout: 60000,
+  graceMs: 1000,
+  cwd: ${JSON.stringify(tmpRoot)},
+  env: process.env,
+}).catch(() => {});
+`,
+    );
+    const parent = spawn(process.execPath, [parentFile], { stdio: ["ignore", "pipe", "pipe"] });
+    try {
+      assert.ok(
+        await waitFor(() => {
+          try {
+            return Boolean(readFileSync(childPidFile, "utf8").trim());
+          } catch {
+            return false;
+          }
+        }),
+        "hung child should start before parent SIGTERM",
+      );
+      const childPid = Number(readFileSync(childPidFile, "utf8").trim());
+      const parentExited = new Promise((resolve) => parent.once("exit", (code, signal) => resolve({ code, signal })));
+      parent.kill("SIGTERM");
+      const exit = await Promise.race([
+        parentExited,
+        new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 3000)),
+      ]);
+      assert.equal(exit.timeout, undefined, "parent should exit after SIGTERM handler");
+      const alive = () => {
+        try {
+          process.kill(childPid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      assert.equal(await waitFor(() => !alive(), { timeoutMs: 1500 }), true, "detached child must die with parent");
+    } finally {
+      if (parent.exitCode === null) parent.kill("SIGKILL");
+    }
+  });
+
   it("Q3: boundedExecAsync reports EACCES with a bounded error message", async () => {
     const fake = path.join(tmpRoot, "noexec-ardia");
     writeFileSync(fake, "#!/bin/sh\nexit 0\n");
@@ -625,6 +784,25 @@ setInterval(() => {}, 1000);
     assert.ok(String(res.error || "").length <= 200);
   });
 
+  it("C8: bounds rejected execAsync error messages in status and activate catch branches", async () => {
+    const longMessage = `boom ${'x'.repeat(400)}`;
+    const discoverer = createArdiaDiscoverer({
+      findBinary: () => "/opt/ardia",
+      execAsync: async () => {
+        throw new Error(longMessage);
+      },
+    });
+    const status = await discoverer.status();
+    assert.equal(status.status, "error");
+    assert.match(status.message, /^Could not run ardia: boom/);
+    assert.ok(status.message.length <= 200, `status message too long: ${status.message.length}`);
+
+    const activated = await discoverer.activateTab("tab-abc-1");
+    assert.equal(activated.ok, false);
+    assert.match(activated.error, /^Could not run ardia: boom/);
+    assert.ok(activated.error.length <= 200, `activate error too long: ${activated.error.length}`);
+  });
+
   it("pins shell:false in the shared bounded exec wrapper used by both bridge paths", () => {
     const helperSource = readFileSync(path.join(REPO_ROOT, "bridge/discovery-helpers.mjs"), "utf8");
     assert.match(helperSource, /spawnImpl\(/, "discovery-helpers must use spawn");
@@ -633,5 +811,16 @@ setInterval(() => {}, 1000);
     const serverSource = readFileSync(path.join(REPO_ROOT, "bridge/server.mjs"), "utf8");
     assert.match(serverSource, /boundedExecAsync/, "bridge server must use the shared bounded wrapper");
     assert.match(serverSource, /env:\s*RUNTIME_ENV/, "bridge server must keep scrubbed RUNTIME_ENV");
+    assert.match(serverSource, /terminateBoundedExecChildren\(/, "bridge server must import/use bounded child cleanup");
+    assert.match(
+      serverSource,
+      /for \(const sig of \["SIGINT", "SIGTERM"\]\)[\s\S]*?terminateBoundedExecChildren\("SIGKILL"\)[\s\S]*?process\.exit\(0\)/,
+      "bridge SIGINT/SIGTERM handlers must clean up detached bounded children before exiting",
+    );
+    assert.match(
+      serverSource,
+      /process\.on\("exit"[\s\S]*?terminateBoundedExecChildren\("SIGKILL"\)/,
+      "bridge must also clean up bounded children on process exit",
+    );
   });
 });

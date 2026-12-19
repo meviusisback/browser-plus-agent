@@ -55,6 +55,7 @@ import {
   createFastBrowseDiscoverer,
   createStaleWhileRevalidateCache,
   findArdiaBinary,
+  terminateBoundedExecChildren,
 } from "./discovery-helpers.mjs";
 
 const HOST = "127.0.0.1";
@@ -2532,8 +2533,13 @@ if (process.platform !== "win32") {
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
-    // Release every warm runtime we own: the managed OpenCode server and all
-    // persistent CLI workers. Never leave orphaned child processes behind.
+    // Release every warm runtime we own and every detached bounded child
+    // process group. Never leave orphaned child processes behind.
+    try {
+      terminateBoundedExecChildren("SIGKILL");
+    } catch {
+      /* ignore */
+    }
     try {
       openCodeManager.stop();
     } catch {
@@ -2547,3 +2553,12 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
     process.exit(0);
   });
 }
+
+process.on("exit", () => {
+  // Best-effort synchronous last resort for any exit path.
+  try {
+    terminateBoundedExecChildren("SIGKILL");
+  } catch {
+    /* ignore */
+  }
+});
