@@ -5458,3 +5458,215 @@ html[data-theme] .wf-cta-btn:hover:not(:disabled) {
     transition: none;
   }
 }
+
+/* --- Ardia browser-control panel ----------------------------------------- */
+
+.browse-pill[hidden],
+#ardiaPanel[hidden],
+#ardiaOldBridge[hidden],
+#ardiaSetup[hidden],
+#ardiaTabsSection[hidden] {
+  display: none;
+}
+
+.composer-wrap {
+  position: relative;
+}
+
+.ardia-panel {
+  position: relative;
+  z-index: 3;
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  max-height: 340px;
+  overflow-y: auto;
+  border: 1px solid var(--hairline);
+  border-radius: var(--rounded-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.ardia-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ardia-panel-head strong {
+  font-size: 12.5px;
+}
+
+.ardia-panel-close {
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.ardia-panel-close:hover {
+  color: var(--ink);
+}
+
+.ardia-panel-status {
+  margin: 0 0 6px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.ardia-panel-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-bottom: 8px;
+  color: var(--ink-subtle);
+  font-size: 11px;
+}
+
+.ardia-panel-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.ardia-panel-field label,
+.ardia-section-label {
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.ardia-select {
+  width: 100%;
+  padding: 5px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  background: var(--canvas);
+  color: var(--ink);
+  font: inherit;
+}
+
+.ardia-hint {
+  color: var(--ink-subtle);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.ardia-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.ardia-old-bridge,
+.ardia-setup,
+.ardia-tabs,
+.ardia-copy {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline-soft);
+}
+
+.ardia-old-bridge p,
+.ardia-setup p {
+  margin: 0 0 4px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.ardia-steps {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.ardia-tabs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.ardia-tab-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 6px;
+  border: 1px solid var(--hairline-soft);
+  border-radius: 4px;
+  background: var(--canvas);
+}
+
+.ardia-tab-row.is-active {
+  border-color: var(--accent);
+}
+
+.ardia-tab-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ardia-tab-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ardia-tab-url {
+  color: var(--ink-subtle);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ardia-tab-row button {
+  flex: 0 0 auto;
+}
+
+.ardia-copy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.ardia-snippet {
+  margin: 4px 0 0;
+  padding: 6px;
+  max-height: 110px;
+  overflow: auto;
+  border: 1px solid var(--hairline-soft);
+  border-radius: 4px;
+  background: var(--canvas);
+  color: var(--ink-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ardia-copy-feedback {
+  display: block;
+  min-height: 14px;
+  margin-top: 4px;
+  color: var(--ink-subtle);
+  font-size: 11px;
+}

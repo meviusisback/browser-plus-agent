@@ -33,15 +33,17 @@ Summarize how MCP servers are configured.
 
 Action: navigate `opencode-browse` to `https://opencode.ai/docs`, read the page, then summarize the MCP configuration section.
 
-## Native Ardia CLI provider (when running inside Ardia)
+## Native Ardia CLI provider (when running inside Ardia; Auto default)
 
-When the extension runs inside the Ardia browser, the bridge also detects the native `ardia` CLI as a browser-control provider alongside `opencode-browse` MCP. No MCP client or per-agent MCP configuration is needed for Ardia.
+When the extension runs inside the Ardia browser, the bridge also detects the native `ardia` CLI as a browser-control provider alongside `opencode-browse` MCP. No MCP client or per-agent MCP configuration is needed for Ardia. The default **Browser control provider** setting is **Auto**: when Ardia browser detection (live tab overlap) succeeds and the Ardia CLI status is **ready**, Ardia CLI is effective; otherwise OpenCode Browse is effective. You can override this to **Ardia CLI** or **OpenCode Browse** in the Side Panel Ardia panel or in Settings → Ardia Provider. The effective provider is wired into behaviour: Ardia CLI adds the static Ardia CLI browser-control instruction to outbound prompts and the snippet copy button copies the Ardia snippet; OpenCode Browse adds no Ardia instruction, keeps the OpenCode Browse prompt behaviour, and copies the OpenCode Browse snippet. Detection requires a ready Ardia CLI; when it is not ready, the environment label says “Ardia browser not detected (needs Ardia CLI ready)” and setup guidance is still shown.
 
-1. In **Ardia → Settings**, enable **“Let the ardia command control Ardia”**. If the toggle is off, `ardia` exits with status 2 (“Ardia unreachable or disconnected”) and the bridge shows a setup hint instead of an opaque error.
+1. In **Ardia → Settings**, enable **“Let the ardia command control Ardia”**. If the toggle is off, `ardia` exits with status 2 (“Ardia unreachable or disconnected”) and the bridge shows a setup hint instead of an opaque error. The extension never changes this setting automatically; after enabling it, click **Refresh status** (Side Panel) or **Refresh Ardia status** (Settings → `options.html#ardia-provider`).
 2. Install the Ardia skill for your agents: `ardia skills install`.
 3. Use the CLI directly, for example:
    - `ardia browse here` — pick the user's active tab and list interactive refs.
    - `ardia browse read <url>` / `ardia browse snapshot` — read the active page or a URL.
    - `ardia tabs --flat --json` — list tabs; `ardia tabs activate --json <tab-id>` focuses one tab.
+
+The Side Panel Ardia panel and Settings → Ardia Provider also provide a **Focus active Ardia tab** action, a tab list with **Focus** buttons, and **Copy agent snippet** (provider-specific: Ardia or OpenCode Browse) / **Copy quick commands** buttons. If the bridge reports an old build (missing Ardia status), restart the bridge service and reload the extension, then Refresh. After updating the extension or bridge, restart the bridge service and reload the unpacked extension.
 
 Keep using the `opencode-browse` tools as described above when they are configured; both providers can be used side by side.

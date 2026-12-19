@@ -936,3 +936,65 @@ textarea.input {
 .ardia-provider-head {
   margin-top: 22px;
 }
+
+/* --- Ardia provider controls --------------------------------------------- */
+
+.ardia-provider-block {
+  margin-top: 22px;
+  scroll-margin-top: 16px;
+}
+
+.ardia-provider-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 12px 0 14px;
+}
+
+.ardia-provider-field label {
+  font-weight: 600;
+}
+
+.ardia-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+
+.ardia-setup-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--surface-subtle, var(--canvas));
+}
+
+.ardia-setup-box[hidden] {
+  display: none;
+}
+
+.ardia-setup-box p {
+  margin: 0;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.ardia-snippet {
+  margin: 0;
+  padding: 8px;
+  max-height: 140px;
+  overflow: auto;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  background: var(--canvas);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,547 @@
+/**
+ * Native Ardia provider shared-helper and extension-control tests.
+ *
+ * Pure helpers + static extension HTML/JS assertions only: no live Ardia,
+ * no DOM runtime, no host state.
+ *
+ * Usage: node --test scripts/test-ardia-ui.mjs
+ */
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { DEFAULTS } from "../lib/config.js";
+import {
+  ARDIA_AGENT_SNIPPET,
+  ARDIA_CLI_CONTROL_TOGGLE,
+  ARDIA_ENV_NOT_READY,
+  ARDIA_OLD_BRIDGE_MESSAGE,
+  ARDIA_OLD_BRIDGE_RESTART_HINT,
+  ARDIA_PROMPT_INSTRUCTION,
+  ARDIA_QUICK_COMMANDS,
+  ARDIA_QUICK_COMMANDS_TEXT,
+  ARDIA_TAB_ID_CLIENT_RE,
+  BROWSER_CONTROL_AUTO_DESCRIPTION,
+  BROWSER_CONTROL_PROVIDER_LABELS,
+  OPENCODE_BROWSE_AGENT_SNIPPET,
+  applyProviderPromptInstruction,
+  classifyArdiaStatusResponse,
+  copyTextWithFallback,
+  detectInsideArdia,
+  formatDetectedEnvironment,
+  getActiveArdiaTabId,
+  getArdiaStatusView,
+  getProviderAgentSnippet,
+  getProviderPromptInstruction,
+  getProviderSnippetButtonLabel,
+  getProviderSnippetName,
+  normalizeBrowserControlProvider,
+  resolveEffectiveBrowserControlProvider,
+  shouldIncludeOpenCodeMcpHint,
+} from "../lib/ardia.js";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const readRepo = (relative) => readFileSync(path.join(REPO_ROOT, relative), "utf8");
+
+const READY_STATUS = {
+  status: "ready",
+  installed: true,
+  tabCount: 2,
+  tabs: [
+    { id: "tab-1", url: "https://docs.example.test/a", title: "Alpha", active: true },
+    { id: "tab-2", url: "https://news.example.test/b", title: "Beta", active: false },
+  ],
+};
+
+describe("browser control provider preference", () => {
+  it("defaults to auto in shared config", () => {
+    assert.equal(DEFAULTS.browserControlProvider, "auto");
+  });
+
+  it("normalizes unknown/missing values to auto", () => {
+    assert.equal(normalizeBrowserControlProvider("auto"), "auto");
+    assert.equal(normalizeBrowserControlProvider("ardia"), "ardia");
+    assert.equal(normalizeBrowserControlProvider("opencode"), "opencode");
+    assert.equal(normalizeBrowserControlProvider(" ARDIA "), "ardia");
+    assert.equal(normalizeBrowserControlProvider("mcp"), "auto");
+    assert.equal(normalizeBrowserControlProvider(""), "auto");
+    assert.equal(normalizeBrowserControlProvider(undefined), "auto");
+    assert.equal(normalizeBrowserControlProvider(null), "auto");
+  });
+});
+
+describe("effective browser control provider", () => {
+  const ready = { status: "ready" };
+  const notReady = { status: "cli-control-off" };
+
+  it("auto chooses Ardia only inside Ardia and when ready, otherwise OpenCode Browse", () => {
+    assert.equal(
+      resolveEffectiveBrowserControlProvider({ preference: "auto", insideArdia: true, ardiaStatus: ready }),
+      "ardia",
+    );
+    assert.equal(
+      resolveEffectiveBrowserControlProvider({ preference: "auto", insideArdia: false, ardiaStatus: ready }),
+      "opencode",
+    );
+    assert.equal(
+      resolveEffectiveBrowserControlProvider({ preference: "auto", insideArdia: true, ardiaStatus: notReady }),
+      "opencode",
+    );
+    assert.equal(
+      resolveEffectiveBrowserControlProvider({ preference: "auto", insideArdia: true, ardiaStatus: null }),
+      "opencode",
+    );
+    assert.equal(
+      resolveEffectiveBrowserControlProvider({ preference: "unknown", insideArdia: true, ardiaStatus: ready }),
+      "ardia",
+    );
+  });
+
+  it("honours explicit Ardia even when not ready, and explicit OpenCode always", () => {
+    assert.equal(
+      resolveEffectiveBrowserControlProvider({ preference: "ardia", insideArdia: false, ardiaStatus: notReady }),
+      "ardia",
+    );
+    assert.equal(
+      resolveEffectiveBrowserControlProvider({ preference: "ardia", insideArdia: false, ardiaStatus: null }),
+      "ardia",
+    );
+    assert.equal(
+      resolveEffectiveBrowserControlProvider({ preference: "opencode", insideArdia: true, ardiaStatus: ready }),
+      "opencode",
+    );
+  });
+});
+
+describe("detectInsideArdia", () => {
+  it("detects an active browser tab whose URL and title match an Ardia tab", () => {
+    assert.equal(
+      detectInsideArdia({
+        browserTabs: [{ url: "https://docs.example.test/a", title: "Alpha", active: true }],
+        ardiaStatus: READY_STATUS,
+      }),
+      true,
+    );
+  });
+
+  it("detects at least two distinct overlapping non-internal URLs even if titles differ", () => {
+    assert.equal(
+      detectInsideArdia({
+        browserTabs: [
+          { url: "https://docs.example.test/a", title: "Different title", active: false },
+          { url: "https://news.example.test/b", title: "Other title", active: false },
+        ],
+        ardiaStatus: READY_STATUS,
+      }),
+      true,
+    );
+  });
+
+  it("does not detect on a single overlapping URL without an active URL+title match", () => {
+    assert.equal(
+      detectInsideArdia({
+        browserTabs: [{ url: "https://docs.example.test/a", title: "Different title", active: true }],
+        ardiaStatus: READY_STATUS,
+      }),
+      false,
+    );
+  });
+
+  it("returns false with no overlap and ignores internal or empty URLs", () => {
+    assert.equal(
+      detectInsideArdia({
+        browserTabs: [{ url: "https://other.example.test/", title: "Other", active: true }],
+        ardiaStatus: READY_STATUS,
+      }),
+      false,
+    );
+    const withInternal = {
+      ...READY_STATUS,
+      tabs: [
+        { id: "tab-1", url: "about:blank", title: "New tab", active: true },
+        { id: "tab-2", url: "chrome://settings", title: "Settings", active: false },
+        { id: "tab-3", url: "chrome-extension://abc/options.html", title: "Extension", active: false },
+        { id: "tab-4", url: "edge://flags", title: "Flags", active: false },
+        { id: "tab-5", url: "data:text/html,hi", title: "Data", active: false },
+        { id: "tab-6", url: "", title: "Empty", active: false },
+        { id: "tab-8", url: "file:///tmp/page.html", title: "Local File", active: true },
+        { id: "tab-9", url: "view-source:https://example.test/", title: "View Source", active: false },
+        { id: "tab-10", url: "blob:https://example.test/123", title: "Blob", active: false },
+        { id: "tab-11", url: "devtools://devtools/bundled/inspector.html", title: "DevTools", active: false },
+        { id: "tab-12", url: "javascript:alert(1)", title: "Script", active: false },
+        { id: "tab-13", url: "brave://settings", title: "Brave Settings", active: false },
+        { id: "tab-7", url: "https://real.example.test/page", title: "Real", active: false },
+      ],
+    };
+    assert.equal(
+      detectInsideArdia({
+        browserTabs: [
+          { url: "about:blank", title: "New tab", active: false },
+          { url: "chrome://settings", title: "Settings", active: false },
+          { url: "chrome-extension://abc/options.html", title: "Extension", active: false },
+          { url: "edge://flags", title: "Flags", active: false },
+          { url: "data:text/html,hi", title: "Data", active: false },
+          { url: "file:///tmp/page.html", title: "Local File", active: true },
+          { url: "view-source:https://example.test/", title: "View Source", active: false },
+          { url: "blob:https://example.test/123", title: "Blob", active: false },
+          { url: "devtools://devtools/bundled/inspector.html", title: "DevTools", active: false },
+          { url: "javascript:alert(1)", title: "Script", active: false },
+          { url: "brave://settings", title: "Brave Settings", active: false },
+        ],
+        ardiaStatus: withInternal,
+      }),
+      false,
+      "non-http(s) candidates must be ignored even when present in both tab lists",
+    );
+  });
+
+  it("returns false when Ardia status is missing or not ready", () => {
+    assert.equal(
+      detectInsideArdia({
+        browserTabs: [{ url: "https://docs.example.test/a", title: "Alpha", active: true }],
+        ardiaStatus: null,
+      }),
+      false,
+    );
+    assert.equal(
+      detectInsideArdia({
+        browserTabs: [{ url: "https://docs.example.test/a", title: "Alpha", active: true }],
+        ardiaStatus: { ...READY_STATUS, status: "cli-control-off" },
+      }),
+      false,
+    );
+  });
+});
+
+describe("Ardia status view states", () => {
+  it("reports ready with active provider naming", () => {
+    const active = getArdiaStatusView({ ardia: READY_STATUS, effectiveProvider: "ardia" });
+    assert.equal(active.state, "ready");
+    assert.equal(active.ready, true);
+    assert.equal(active.pillText, "Ardia active");
+    assert.match(active.message, /active browser-control provider/i);
+    assert.equal(active.showSetup, false);
+
+    const inactive = getArdiaStatusView({ ardia: READY_STATUS, effectiveProvider: "opencode" });
+    assert.equal(inactive.state, "ready");
+    assert.equal(inactive.pillText, "Ardia");
+    assert.match(inactive.message, /OpenCode Browse is the effective provider/i);
+  });
+
+  it("surfaces distinct old-bridge, offline, CLI-off, not-installed, not-checked, and error states", () => {
+    const oldBridge = getArdiaStatusView({ ardia: null, oldBridge: true });
+    assert.equal(oldBridge.state, "old-bridge");
+    assert.match(oldBridge.message, /Bridge is running an old build/);
+    assert.match(oldBridge.nextStep, /restart the bridge service/i);
+
+    const offline = getArdiaStatusView({ ardia: null, bridgeOnline: false });
+    assert.equal(offline.state, "offline");
+
+    const cliOff = getArdiaStatusView({
+      ardia: {
+        installed: true,
+        status: "cli-control-off",
+        message: `Ardia CLI control is off. ${ARDIA_CLI_CONTROL_TOGGLE}`,
+        nextStep: "Open Ardia → Settings",
+      },
+    });
+    assert.equal(cliOff.state, "cli-control-off");
+    assert.match(cliOff.message, new RegExp(ARDIA_CLI_CONTROL_TOGGLE));
+    assert.equal(cliOff.showSetup, true);
+
+    const notInstalled = getArdiaStatusView({
+      ardia: { installed: false, status: "not-installed", message: "Ardia CLI not found." },
+    });
+    assert.equal(notInstalled.state, "not-installed");
+
+    const notChecked = getArdiaStatusView({
+      ardia: { installed: true, status: "unreachable", message: "Checking Ardia CLI…" },
+    });
+    assert.equal(notChecked.state, "not-checked");
+
+    const error = getArdiaStatusView({
+      ardia: { installed: true, status: "error", message: "ardia tabs failed (exit 1): boom" },
+    });
+    assert.equal(error.state, "error");
+    assert.match(error.message, /boom/);
+  });
+});
+
+describe("Ardia snippet and quick commands", () => {
+  it("exposes fixed shared strings for the copy buttons", () => {
+    assert.equal(typeof ARDIA_AGENT_SNIPPET, "string");
+    assert.match(ARDIA_AGENT_SNIPPET, /ardia browse here/);
+    assert.match(ARDIA_AGENT_SNIPPET, /ardia browse read <url>/);
+    assert.match(ARDIA_AGENT_SNIPPET, /ardia tabs --flat --json/);
+    assert.match(ARDIA_AGENT_SNIPPET, /ardia skills install/);
+    assert.match(ARDIA_AGENT_SNIPPET, new RegExp(ARDIA_CLI_CONTROL_TOGGLE));
+    assert.match(OPENCODE_BROWSE_AGENT_SNIPPET, /opencode-browse/);
+    assert.match(OPENCODE_BROWSE_AGENT_SNIPPET, /Active Tab/);
+    assert.equal(getProviderAgentSnippet("ardia"), ARDIA_AGENT_SNIPPET);
+    assert.equal(getProviderAgentSnippet("opencode"), OPENCODE_BROWSE_AGENT_SNIPPET);
+    assert.equal(getProviderSnippetButtonLabel("ardia"), "Copy Ardia snippet");
+    assert.equal(getProviderSnippetButtonLabel("opencode"), "Copy OpenCode snippet");
+    assert.equal(getProviderSnippetName("ardia"), "Ardia agent snippet");
+    assert.equal(getProviderSnippetName("opencode"), "OpenCode Browse agent snippet");
+    assert.deepEqual(ARDIA_QUICK_COMMANDS, [
+      "ardia skills install",
+      "ardia browse here",
+      "ardia tabs --flat --json",
+    ]);
+    assert.equal(ARDIA_QUICK_COMMANDS_TEXT, ARDIA_QUICK_COMMANDS.join("\n"));
+  });
+
+  it("wires the effective provider into the outbound prompt instruction (C1)", () => {
+    assert.match(ARDIA_PROMPT_INSTRUCTION, /^\[Browser Control: Ardia CLI\]/);
+    assert.match(ARDIA_PROMPT_INSTRUCTION, /ardia browse here/);
+    assert.match(ARDIA_PROMPT_INSTRUCTION, /ardia browse read <url>/);
+    assert.match(ARDIA_PROMPT_INSTRUCTION, /ardia browse snapshot/);
+    assert.match(ARDIA_PROMPT_INSTRUCTION, /ardia tabs --flat --json/);
+    assert.match(ARDIA_PROMPT_INSTRUCTION, /ardia tabs activate --json <tab-id>/);
+    assert.match(ARDIA_PROMPT_INSTRUCTION, new RegExp(ARDIA_CLI_CONTROL_TOGGLE));
+
+    assert.equal(getProviderPromptInstruction("ardia"), ARDIA_PROMPT_INSTRUCTION);
+    assert.equal(getProviderPromptInstruction("opencode"), "");
+    assert.equal(shouldIncludeOpenCodeMcpHint("ardia"), false);
+    assert.equal(shouldIncludeOpenCodeMcpHint("opencode"), true);
+
+    const base = '[Active Tab: "Docs" (https://example.test/docs)]\nSummarize this page';
+    const ardiaPrompt = applyProviderPromptInstruction(base, "ardia");
+    assert.ok(ardiaPrompt.startsWith(`${ARDIA_PROMPT_INSTRUCTION}\n`));
+    assert.ok(ardiaPrompt.endsWith(base));
+    assert.doesNotMatch(ardiaPrompt, /Use the "browse" MCP tools/i);
+
+    const opencodePrompt = applyProviderPromptInstruction(base, "opencode");
+    assert.equal(opencodePrompt, base, "OpenCode Browse/tag prompt behaviour must stay unchanged");
+    assert.ok(!opencodePrompt.includes("[Browser Control: Ardia CLI]"));
+  });
+
+  it("validates client tab ids without duplicating the server pattern", () => {
+    assert.equal(ARDIA_TAB_ID_CLIENT_RE.test("tab-abc-1"), true);
+    assert.equal(ARDIA_TAB_ID_CLIENT_RE.test("tab-bad id"), false);
+    assert.equal(getActiveArdiaTabId(READY_STATUS), "tab-1");
+    assert.equal(
+      getActiveArdiaTabId({ ...READY_STATUS, activeTabId: "../x", tabs: [] }),
+      "",
+    );
+  });
+
+  it("classifies refresh responses so 2xx ok with no ardia reports old-bridge/not-checked (C4)", () => {
+    assert.equal(classifyArdiaStatusResponse({ ok: true, ardia: READY_STATUS }).kind, "status");
+    assert.equal(classifyArdiaStatusResponse({ ok: true }).kind, "old-bridge");
+    assert.equal(classifyArdiaStatusResponse({ ok: true, ardia: null }).kind, "old-bridge");
+    assert.equal(classifyArdiaStatusResponse({ ok: false, httpStatus: 404, error: "Not found" }).kind, "old-bridge");
+    assert.equal(classifyArdiaStatusResponse({ ok: false, unauthorized: true }).kind, "unauthorized");
+    assert.equal(classifyArdiaStatusResponse({ ok: false, forbidden: true }).kind, "forbidden");
+    assert.equal(classifyArdiaStatusResponse({ ok: false, error: "boom" }).kind, "error");
+    assert.equal(classifyArdiaStatusResponse(null).kind, "offline");
+  });
+
+  it("copies with navigator.clipboard and falls back to execCommand (Q1)", async () => {
+    let copied = "";
+    assert.equal(
+      await copyTextWithFallback("hello", {
+        navigatorImpl: { clipboard: { writeText: async (text) => { copied = text; } } },
+      }),
+      true,
+    );
+    assert.equal(copied, "hello");
+
+    const area = {
+      value: "",
+      style: {},
+      setAttribute() {},
+      select() { this.selectedValue = this.value; },
+      remove() { this.removed = true; },
+    };
+    let appended = null;
+    let command = "";
+    const ok = await copyTextWithFallback("fallback text", {
+      navigatorImpl: { clipboard: { writeText: async () => { throw new Error("denied"); } } },
+      documentImpl: {
+        createElement(tag) {
+          assert.equal(tag, "textarea");
+          return area;
+        },
+        body: { appendChild(el) { appended = el; } },
+        execCommand(cmd) {
+          command = cmd;
+          return true;
+        },
+      },
+    });
+    assert.equal(ok, true);
+    assert.equal(appended, area);
+    assert.equal(area.value, "fallback text");
+    assert.equal(area.selectedValue, "fallback text");
+    assert.equal(command, "copy");
+  });
+
+  it("reports readiness honestly in the detected-environment label (C3)", () => {
+    assert.equal(formatDetectedEnvironment(true, { ardiaReady: true }), "Inside Ardia browser");
+    assert.equal(formatDetectedEnvironment(false, { ardiaReady: true }), "Ardia browser not detected");
+    assert.equal(formatDetectedEnvironment(false, { ardiaReady: false }), ARDIA_ENV_NOT_READY);
+    assert.equal(ARDIA_ENV_NOT_READY, "Ardia browser not detected (needs Ardia CLI ready)");
+  });
+
+  it("keeps docs wording aligned with the shared snippet commands", () => {
+    const readme = readRepo("README.md");
+    const skill = readRepo("opencode/SKILL.md");
+    const snippet = readRepo("opencode/AGENTS.snippet.md");
+    const docs = `${readme}\n${skill}\n${snippet}`;
+    for (const command of ARDIA_QUICK_COMMANDS) {
+      assert.ok(docs.includes(command), `docs should mention ${command}`);
+    }
+    assert.match(readme, /Auto/);
+    assert.match(skill, /Auto/);
+    assert.match(snippet, /Auto/);
+    assert.match(readme, /no MCP client/i);
+    assert.match(readme, /outbound agent prompts include a static Ardia CLI/i);
+    assert.match(skill, /outbound prompts/i);
+    assert.match(snippet, /outbound agent prompts/i);
+    assert.match(readme, /needs Ardia CLI\s+ready/i);
+    assert.match(skill, /needs Ardia CLI ready/i);
+    assert.match(snippet, /needs Ardia CLI ready/i);
+    assert.doesNotMatch(skill, /Copy agent snippet\*\* \/ \*\*Copy quick commands\*\* buttons/);
+  });
+});
+
+describe("extension controls and rendering safety", () => {
+  const sidepanelHtml = readRepo("sidepanel.html");
+  const sidepanelJs = readRepo("sidepanel.js");
+  const optionsHtml = readRepo("options.html");
+  const optionsJs = readRepo("options.js");
+  const serverJs = readRepo("bridge/server.mjs");
+
+  it("ships the required Side Panel Ardia panel controls and IDs", () => {
+    const ids = [
+      "ardiaPill",
+      "ardiaPanel",
+      "ardiaPanelClose",
+      "ardiaPanelStatus",
+      "ardiaEffectiveProvider",
+      "ardiaDetectedEnv",
+      "ardiaProviderSelect",
+      "ardiaProviderHint",
+      "ardiaRefreshBtn",
+      "ardiaFocusActiveBtn",
+      "ardiaOpenGuideBtn",
+      "ardiaOldBridge",
+      "ardiaOldBridgeMessage",
+      "ardiaOldBridgeHint",
+      "ardiaSetup",
+      "ardiaSetupMessage",
+      "ardiaSetupSteps",
+      "ardiaTabsSection",
+      "ardiaTabsList",
+      "ardiaCopySnippetBtn",
+      "ardiaSnippetText",
+      "ardiaCopyCommandsBtn",
+      "ardiaCommandsText",
+      "ardiaCopyFeedback",
+    ];
+    for (const id of ids) {
+      assert.ok(sidepanelHtml.includes(`id="${id}"`), `sidepanel.html missing id=${id}`);
+      assert.ok(sidepanelJs.includes(`getElementById("${id}")`), `sidepanel.js missing ref to ${id}`);
+    }
+    assert.ok(sidepanelHtml.includes('value="auto"'));
+    assert.ok(sidepanelHtml.includes(BROWSER_CONTROL_AUTO_DESCRIPTION));
+    assert.match(sidepanelHtml, /Refresh status/);
+    assert.match(sidepanelHtml, /Focus active Ardia tab/);
+    assert.match(sidepanelHtml, /Copy agent snippet/);
+    assert.match(sidepanelHtml, /Copy quick commands/);
+    assert.match(sidepanelHtml, /Bridge is running an old build/);
+    assert.match(sidepanelHtml, new RegExp(ARDIA_CLI_CONTROL_TOGGLE));
+    assert.match(sidepanelJs, /options\.html#ardia-provider/);
+    assert.match(sidepanelJs, /\/api\/ardia\/status\?refresh=1/);
+    assert.match(sidepanelJs, /\/api\/ardia\/tabs\/activate/);
+    assert.match(sidepanelJs, /applyProviderPromptInstruction\(/);
+    assert.match(sidepanelJs, /shouldIncludeOpenCodeMcpHint\(/);
+    assert.match(sidepanelJs, /getProviderAgentSnippet\(/);
+    assert.match(sidepanelJs, /copyCurrentProviderSnippet\(/);
+    assert.doesNotMatch(sidepanelJs, /copyArdiaText\(ARDIA_AGENT_SNIPPET/);
+    assert.match(sidepanelJs, /classifyArdiaStatusResponse\(/);
+    assert.match(sidepanelJs, /return \{ \.\.\.body, ok: false, httpStatus: res\.status \}/);
+  });
+
+  it("ships the required Options Ardia/provider controls, anchor, and IDs", () => {
+    const ids = [
+      "browserControlProvider",
+      "browserControlProviderDetail",
+      "browserControlProviderStatus",
+      "chkArdiaCliBadge",
+      "chkArdiaCliDetail",
+      "chkArdiaCtlBadge",
+      "chkArdiaCtlDetail",
+      "refreshArdiaBtn",
+      "focusArdiaTabBtn",
+      "copyArdiaSnippetBtn",
+      "copyArdiaCommandsBtn",
+      "copyArdiaSetupBtn",
+      "ardiaActionStatus",
+      "ardiaSetupBox",
+      "ardiaSetupLine",
+      "ardiaGuide",
+      "ardiaSnippetText",
+      "ardiaCommandsText",
+      "ardiaCopySnippetInline",
+      "ardiaCopyCommandsInline",
+    ];
+    for (const id of ids) {
+      assert.ok(optionsHtml.includes(`id="${id}"`), `options.html missing id=${id}`);
+      assert.ok(optionsJs.includes(`getElementById("${id}")`), `options.js missing ref to ${id}`);
+    }
+    assert.ok(optionsHtml.includes('id="ardia-provider"'));
+    assert.ok(optionsHtml.includes('value="auto"'));
+    assert.ok(optionsHtml.includes(BROWSER_CONTROL_AUTO_DESCRIPTION));
+    assert.match(optionsHtml, /Refresh Ardia status/);
+    assert.match(optionsHtml, /Focus active Ardia tab/);
+    assert.match(optionsHtml, /Copy agent snippet/);
+    assert.match(optionsHtml, /Copy quick commands/);
+    assert.match(optionsHtml, /Copy setup steps/);
+    assert.match(optionsJs, /\/api\/ardia\/status\?refresh=1/);
+    assert.match(optionsJs, /\/api\/ardia\/tabs\/activate/);
+    assert.match(optionsJs, /BROWSER_CONTROL_PROVIDER_LABELS/);
+    assert.match(optionsJs, /fetchBridgeJson\(url, timeoutMs = 2000, options = \{\}\)/);
+    assert.match(optionsJs, /method: options\.method \|\| "GET"/);
+    assert.match(optionsJs, /headers: bridgeHeaders\(url, options\.headers \|\| \{\}\)/);
+    assert.match(optionsJs, /body: options\.body/);
+    assert.match(optionsJs, /return \{ \.\.\.body, ok: false, httpStatus: res\.status \}/);
+    assert.match(optionsJs, /getSavedBridgeBaseUrl\(\)/);
+    assert.doesNotMatch(optionsJs, /Browser control provider updated from the Side Panel/);
+    assert.match(optionsJs, /Browser control provider updated\./);
+    assert.match(optionsJs, /getProviderAgentSnippet\(/);
+    assert.match(optionsJs, /getProviderSnippetButtonLabel\(/);
+    assert.match(optionsJs, /classifyArdiaStatusResponse\(/);
+  });
+
+  it("renders CLI/tab/status payloads without innerHTML in the new Ardia UI code", () => {
+    const sideStart = sidepanelJs.indexOf("function renderArdiaPill");
+    const sideEnd = sidepanelJs.indexOf("function buildThinkingHtml");
+    assert.ok(sideStart > 0 && sideEnd > sideStart, "renderArdiaPill region not found");
+    assert.doesNotMatch(sidepanelJs.slice(sideStart, sideEnd), /innerHTML/);
+
+    const optionsStart = optionsJs.indexOf("function getSavedBridgeBaseUrl");
+    const optionsEnd = optionsJs.indexOf("async function onConfigureBrowse");
+    assert.ok(optionsStart > 0 && optionsEnd > optionsStart, "renderArdiaHealth region not found");
+    assert.doesNotMatch(optionsJs.slice(optionsStart, optionsEnd), /innerHTML/);
+  });
+
+  it("does not bypass the Ardia force window from bridge routes", () => {
+    assert.doesNotMatch(serverJs, /ardiaDiscoverer\.invalidate\(\)/);
+    assert.match(serverJs, /createArdiaDiscoverer\(/);
+  });
+
+  it("keeps shared provider labels and detection text clear", () => {
+    assert.equal(BROWSER_CONTROL_PROVIDER_LABELS.auto, "Auto");
+    assert.equal(BROWSER_CONTROL_PROVIDER_LABELS.ardia, "Ardia CLI");
+    assert.equal(BROWSER_CONTROL_PROVIDER_LABELS.opencode, "OpenCode Browse");
+    assert.equal(formatDetectedEnvironment(true), "Inside Ardia browser");
+    assert.equal(formatDetectedEnvironment(false), "Ardia browser not detected");
+    assert.ok(ARDIA_OLD_BRIDGE_MESSAGE.includes("old build"));
+    assert.match(ARDIA_OLD_BRIDGE_RESTART_HINT, /restart the bridge service/i);
+  });
+});
