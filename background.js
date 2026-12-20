@@ -650,14 +650,6 @@ function isTrustedExtensionPage(sender) {
   return senderOrigin === extOrigin;
 }
 
-/** Page-level content script: same extension id, a real tab, and an http(s) page. */
-function isTrustedPageContentSender(sender) {
-  if (sender?.id !== chrome.runtime.id) return false;
-  if (!sender.tab || !Number.isInteger(sender.tab.id)) return false;
-  const url = sender.url || sender.tab.url || "";
-  return /^https?:\/\//i.test(url);
-}
-
 function isTrustedEmbedContentSender(sender) {
   if (sender?.id !== chrome.runtime.id) return false;
   if (settings.mode !== "embed") return false;
@@ -1131,24 +1123,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ tab: fallback, injectable: Boolean(fallback?.url) });
     })().catch((error) => sendResponse({ tab: null, injectable: false, error: String(error) }));
     return true;
-  }
-
-  // The page-level Alt+I forwarder may only ask for the Side Panel composer to
-  // be focused; it carries no page data and gets no other privilege.
-  if (message?.type === "PAGE_FOCUS_COMPOSER" && isTrustedPageContentSender(sender)) {
-    const windowId = sender.tab?.windowId;
-    if (typeof windowId === "number") {
-      // May be refused without a user gesture; the panel is usually already open.
-      try {
-        chrome.sidePanel?.open?.({ windowId })?.catch(() => {});
-      } catch {
-        /* ignore */
-      }
-    }
-    chrome.storage.session?.set({ focusComposerPending: Date.now() })?.catch(() => {});
-    chrome.runtime.sendMessage({ type: "FOCUS_COMPOSER" }).catch(() => {});
-    sendResponse({ ok: true });
-    return false;
   }
 
   // Only accept privileged runtime messages from this extension's own pages (never content scripts).
