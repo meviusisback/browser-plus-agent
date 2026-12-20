@@ -17,7 +17,7 @@ When a prompt starts with `[Active Tab: "title" (url)]`:
 
 ## Native Ardia CLI provider (inside Ardia; Auto default)
 
-When the extension runs inside Ardia (detected by live tab overlap with a ready Ardia CLI), the Browser control provider setting defaults to Auto: use the native `ardia` CLI when the Ardia CLI is ready, otherwise use OpenCode Browse. The effective provider is real: Ardia CLI adds the static Ardia CLI browser-control instruction to outbound agent prompts and copies the Ardia snippet, while OpenCode Browse keeps OpenCode Browse prompt behaviour, adds no Ardia instruction, and copies the OpenCode Browse snippet. Both work side by side without any MCP config:
+When the extension runs inside Ardia (detected by live tab overlap with a ready Ardia CLI), the Browser control provider setting defaults to Auto: use the native `ardia` CLI when the Ardia CLI is ready, otherwise use OpenCode Browse. The effective provider is real: Ardia CLI adds the static Ardia CLI browser-control instruction to outbound agent prompts for CLI agents (after the leading `[Active Tab: ...]` header when present; Direct API and Ollama/llama.cpp agents keep their built-in extension browser tools and get no Ardia CLI instruction) and copies the Ardia snippet, while OpenCode Browse keeps OpenCode Browse prompt behaviour, adds no Ardia instruction, and copies the OpenCode Browse snippet. Both work side by side without any MCP config:
 
 - In Ardia → Settings, enable "Let the ardia command control Ardia" (exit status 2 means the toggle is off or Ardia is unreachable), then click **Refresh status** in the Side Panel or Settings. The extension never changes this setting automatically.
 - Install the skill once with `ardia skills install`.

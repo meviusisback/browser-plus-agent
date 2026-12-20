@@ -64,18 +64,24 @@ function unregisterBoundedChild(child) {
  * Synchronously kill every tracked boundedExecAsync child process group.
  * Safe to call repeatedly; intended for bridge SIGINT/SIGTERM/exit cleanup.
  */
-export function terminateBoundedExecChildren(signal = "SIGKILL") {
+export function terminateBoundedExecChildren(signal = "SIGKILL", killImpl = process.kill) {
   const sig = typeof signal === "string" && signal ? signal : "SIGKILL";
+  const killer = typeof killImpl === "function" ? killImpl : process.kill;
   const children = Array.from(activeBoundedChildren.keys());
+  let killed = 0;
   for (const child of children) {
+    let delivered = false;
     try {
-      killExecTree(child, sig, process.kill);
+      delivered = killExecTree(child, sig, killer);
     } catch {
-      /* best effort during shutdown */
+      delivered = false;
     }
-    activeBoundedChildren.delete(child);
+    if (delivered) {
+      activeBoundedChildren.delete(child);
+      killed += 1;
+    }
   }
-  return children.length;
+  return killed;
 }
 
 /** Number of tracked in-flight bounded children (test/diagnostic helper). */
@@ -93,21 +99,24 @@ function boundedErrorMessage(error) {
 }
 
 function killExecTree(child, signal, killImpl = process.kill) {
-  if (!child || !child.pid) return;
+  if (!child || !child.pid) return false;
   if (process.platform !== "win32") {
     try {
       // Negative pid targets the detached process group so grandchildren cannot
       // keep stdio open and survive after the direct child is killed.
-      killImpl(-child.pid, signal);
-      return;
-    } catch {
-      /* fall back to a direct signal (ESRCH/EPERM) */
+      if (killImpl(-child.pid, signal) === false) return false;
+      return true;
+    } catch (error) {
+      // ESRCH: the whole process group is already gone, so nothing remains to kill.
+      if (error?.code === "ESRCH") return true;
+      /* EPERM/invalid signal: fall back to a direct signal */
     }
   }
   try {
-    child.kill(signal);
+    return child.kill(signal) !== false;
   } catch {
     /* already gone */
+    return false;
   }
 }
 
@@ -215,29 +224,35 @@ export function boundedExecAsync(
         stdoutBytes += buf.length;
         stdoutChunks.push(buf);
         if (stdoutBytes > boundedMaxBuffer) {
-          killExecTree(child, "SIGKILL", killImpl);
-          finishImmediate({
+          const killed = killExecTree(child, "SIGKILL", killImpl);
+          const result = {
             ok: false,
             code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
             timedOut: Boolean(timedOut),
             signal: "SIGKILL",
             ...output(),
             error: `stdout exceeded maxBuffer of ${boundedMaxBuffer} bytes`,
-          });
+          };
+          settle(result);
+          clearTimers();
+          if (killed) unregisterBoundedChild(child);
         }
       } else {
         stderrBytes += buf.length;
         stderrChunks.push(buf);
         if (stderrBytes > boundedMaxBuffer) {
-          killExecTree(child, "SIGKILL", killImpl);
-          finishImmediate({
+          const killed = killExecTree(child, "SIGKILL", killImpl);
+          const result = {
             ok: false,
             code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
             timedOut: Boolean(timedOut),
             signal: "SIGKILL",
             ...output(),
             error: `stderr exceeded maxBuffer of ${boundedMaxBuffer} bytes`,
-          });
+          };
+          settle(result);
+          clearTimers();
+          if (killed) unregisterBoundedChild(child);
         }
       }
     };
@@ -282,9 +297,9 @@ export function boundedExecAsync(
       killExecTree(child, "SIGTERM", killImpl);
       killTimer = setTimeout(() => {
         killTimer = null;
-        killExecTree(child, "SIGKILL", killImpl);
-        // Remove only after the whole process group has received SIGKILL.
-        unregisterBoundedChild(child);
+        const groupKilled = killExecTree(child, "SIGKILL", killImpl);
+        // Remove only after successful process-group SIGKILL delivery.
+        if (groupKilled) unregisterBoundedChild(child);
         if (settled) return;
         // C7: report the real close code/signal when the child closed early;
         // never synthesize SIGTERM for a normal close.
@@ -301,7 +316,6 @@ export function boundedExecAsync(
           error: `Timed out after ${boundedTimeout}ms`,
         });
         clearTimers();
-        unregisterBoundedChild(child);
       }, boundedGrace);
     }, boundedTimeout);
   });

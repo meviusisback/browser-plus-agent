@@ -32,7 +32,7 @@ import {
   ARDIA_TAB_ID_CLIENT_RE,
   BROWSER_CONTROL_AUTO_DESCRIPTION,
   BROWSER_CONTROL_PROVIDER_LABELS,
-  applyProviderPromptInstruction,
+  buildPromptWithProviderInstruction,
   classifyArdiaStatusResponse,
   copyTextWithFallback,
   detectInsideArdia,
@@ -93,7 +93,7 @@ const BROWSE_ACTIONS = [
     desc: "Inspect fields and fill inputs",
     autoSend: false,
     prompt:
-      "Use browse to inspect the form on the active page, ask me for any details you need, and fill out the fields: ",
+      "Inspect the form on the active page, ask me for any details you need, and fill out the fields: ",
   },
   {
     id: "complete-flow",
@@ -102,7 +102,7 @@ const BROWSE_ACTIONS = [
     desc: "Step through multi-step UI",
     autoSend: false,
     prompt:
-      "Use browse to walk through and complete the current flow on the active page, pausing before any final irreversible submit. Goal: ",
+      "Walk through and complete the current flow on the active page, pausing before any final irreversible submit. Goal: ",
   },
   {
     id: "checkout",
@@ -111,7 +111,7 @@ const BROWSE_ACTIONS = [
     desc: "Prepares cart, pauses to pay",
     autoSend: false,
     prompt:
-      "Use browse to review the product or cart on this page, fill in checkout steps, and STOP right before final payment confirmation so I can review and approve. Details: ",
+      "Review the product or cart on this page, fill in checkout steps, and STOP right before final payment confirmation so I can review and approve. Details: ",
   },
   {
     id: "extract",
@@ -120,7 +120,7 @@ const BROWSE_ACTIONS = [
     desc: "Pull table, prices or links",
     autoSend: true,
     prompt:
-      "Use browse to inspect the active page and extract its main structured data, prices, or links into a clean table.",
+      "Inspect the active page and extract its main structured data, prices, or links into a clean table.",
   },
   {
     id: "summarize",
@@ -129,7 +129,7 @@ const BROWSE_ACTIONS = [
     desc: "Concise key takeaways",
     autoSend: true,
     prompt:
-      "Use browse to read the active page and give me a concise summary with the key takeaways.",
+      "Read the active page and give me a concise summary with the key takeaways.",
   },
   {
     id: "act",
@@ -137,7 +137,7 @@ const BROWSE_ACTIONS = [
     title: "Click & navigate",
     desc: "Tell Browse what to do",
     autoSend: false,
-    prompt: "Use browse on the active page to: ",
+    prompt: "On the active page, do this: ",
   },
 ];
 
@@ -3398,6 +3398,7 @@ async function buildOptimizedPrompt(
   { includeProfile = false, attachTab = state.attachTab, skipPageSnapshot = false } = {},
 ) {
   const agent = getAvailableChatAgents().find((a) => a.id === agentId);
+  const agentMeta = agent || AGENT_CATALOG.find((a) => a.id === agentId) || null;
   const effectiveProvider = getCurrentEffectiveBrowserProvider();
   const browseMcpConfigured =
     agent && (agent.browseSupport === "mcp" || agent.browseSupport === "builtin+mcp") && Boolean(agent.browseConfigured);
@@ -3424,7 +3425,7 @@ async function buildOptimizedPrompt(
     let pageBlock = "";
     // Live page content is strictly opt-in via includePageContext (defaults to false).
     const shouldExtract =
-      Boolean(state.settings.includePageContext) && !skipPageSnapshot && !(quickNav && usesBrowseMcp);
+      Boolean(state.settings.includePageContext) && !skipPageSnapshot && !(quickNav && browseMcpConfigured);
     if (shouldExtract) {
       const extracted = await chrome.runtime
         .sendMessage({
@@ -3466,7 +3467,13 @@ async function buildOptimizedPrompt(
   }
 
   const hintBlock = hints.length > 0 ? `${hints.join("\n")}\n` : "";
-  return applyProviderPromptInstruction(`${header}${hintBlock}${rawPrompt}`, effectiveProvider);
+  return buildPromptWithProviderInstruction({
+    header,
+    body: `${hintBlock}${rawPrompt}`,
+    effectiveProvider,
+    agentId,
+    agent: agentMeta,
+  });
 }
 
 async function executeAgentPromptTurn({

@@ -114,6 +114,10 @@ function writeFakeCli(dirName, name, source) {
   return file;
 }
 
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
 describe("findArdiaBinary discovery", () => {
   it("checks PATH, ~/.local/bin, XDG_BIN_HOME, and XDG_DATA_HOME installed paths", () => {
     const home = "/home/ardia-test";
@@ -576,11 +580,10 @@ process.exit(1);
 
   it("C1: boundedExecAsync resolves timedOut and kills a SIGTERM-trapping child and grandchild", async () => {
     const pidFile = path.join(tmpRoot, "trap-pids.json");
-    const fake = writeFakeCli(
-      "ardia-trap",
-      "ardia",
-      `#!/usr/bin/env node
-import fs from "node:fs";
+    const scriptFile = path.join(tmpRoot, "ardia-trap-script.mjs");
+    writeFileSync(
+      scriptFile,
+      `import fs from "node:fs";
 import { spawn } from "node:child_process";
 process.on("SIGTERM", () => {});
 const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000);"], { stdio: "ignore" });
@@ -588,10 +591,20 @@ fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ pid: process.pid, 
 setInterval(() => {}, 1000);
 `,
     );
+    // T1: ignore SIGTERM in the shell wrapper before Node cold-starts so the
+    // deadline cannot race process.on("SIGTERM") installation.
+    const fake = writeFakeCli(
+      "ardia-trap",
+      "ardia",
+      `#!/bin/sh
+trap '' TERM
+exec ${shellQuote(process.execPath)} ${shellQuote(scriptFile)}
+`,
+    );
     const started = Date.now();
     const res = await boundedExecAsync(fake, [], {
-      timeout: 400,
-      graceMs: 150,
+      timeout: 800,
+      graceMs: 200,
       cwd: tmpRoot,
       env: { ...process.env },
       maxBuffer: 1024 * 1024,
@@ -600,7 +613,7 @@ setInterval(() => {}, 1000);
     assert.equal(res.ok, false);
     assert.equal(res.timedOut, true);
     assert.equal(res.signal, "SIGKILL");
-    assert.ok(elapsed >= 500 && elapsed < 4000, `hard deadline should settle near timeout+grace; took ${elapsed}ms`);
+    assert.ok(elapsed >= 950 && elapsed < 5000, `hard deadline should settle near timeout+grace; took ${elapsed}ms`);
 
     const pids = JSON.parse(readFileSync(pidFile, "utf8"));
     const alive = (pid) => {
@@ -634,8 +647,8 @@ setInterval(() => {}, 1000);
     );
     const started = Date.now();
     const res = await boundedExecAsync(fake, [], {
-      timeout: 200,
-      graceMs: 700,
+      timeout: 800,
+      graceMs: 500,
       cwd: tmpRoot,
       env: { ...process.env },
     });
@@ -644,7 +657,7 @@ setInterval(() => {}, 1000);
     assert.equal(res.timedOut, true);
     assert.equal(res.code, 0, "C7: preserve the real normal close code");
     assert.equal(res.signal, null, "C7: never synthesize SIGTERM on a normal close");
-    assert.ok(elapsed >= 850 && elapsed < 4000, `should settle near timeout+grace; took ${elapsed}ms`);
+    assert.ok(elapsed >= 1250 && elapsed < 5000, `should settle near timeout+grace; took ${elapsed}ms`);
     assert.equal(getTrackedBoundedChildCount(), 0, "registry entry must be removed after group SIGKILL");
 
     const pids = JSON.parse(readFileSync(pidFile, "utf8"));
@@ -708,6 +721,58 @@ setInterval(() => {}, 1000);
       }
     };
     assert.equal(await waitFor(() => !alive(), { timeoutMs: 1500 }), true, "tracked child must be dead");
+  });
+
+  it("S5: terminateBoundedExecChildren keeps entries when kill delivery fails and clears them after success", async () => {
+    const pidFile = path.join(tmpRoot, "s5-pid.txt");
+    const fake = writeFakeCli(
+      "ardia-s5",
+      "ardia",
+      `#!/usr/bin/env node
+import fs from "node:fs";
+process.on("SIGTERM", () => {});
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+    const pending = boundedExecAsync(fake, [], {
+      timeout: 5000,
+      graceMs: 200,
+      cwd: tmpRoot,
+      env: { ...process.env },
+    });
+    assert.ok(
+      await waitFor(() => {
+        try {
+          return Boolean(readFileSync(pidFile, "utf8").trim());
+        } catch {
+          return false;
+        }
+      }),
+    );
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    assert.equal(alive(), true);
+    assert.ok(getTrackedBoundedChildCount() >= 1);
+
+    const failedDelivery = terminateBoundedExecChildren("SIGKILL", () => false);
+    assert.equal(failedDelivery, 0, "failed kill delivery must not count as killed");
+    assert.ok(getTrackedBoundedChildCount() >= 1, "failed kill delivery must keep the entry tracked");
+    assert.equal(alive(), true, "child must still be alive after failed delivery");
+
+    const cleared = terminateBoundedExecChildren("SIGKILL");
+    assert.ok(cleared >= 1, "successful delivery clears the tracked entry");
+    assert.equal(getTrackedBoundedChildCount(), 0);
+    const res = await pending;
+    assert.equal(res.ok, false);
+    assert.equal(await waitFor(() => !alive(), { timeoutMs: 1500 }), true, "child must die after successful delivery");
   });
 
   it("S1: a parent signal handler using terminateBoundedExecChildren kills its detached child on SIGTERM", async () => {

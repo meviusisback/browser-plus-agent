@@ -40,7 +40,7 @@ import { PENDING_SCREENSHOT_KEY } from "../lib/screenshot.js";
 import {
   ARDIA_PROMPT_INSTRUCTION,
   BROWSER_CONTROL_PROVIDER_LABELS,
-  applyProviderPromptInstruction,
+  buildPromptWithProviderInstruction,
   classifyArdiaStatusResponse,
   getActiveArdiaTabId,
   normalizeBrowserControlProvider,
@@ -1057,13 +1057,20 @@ describe("round-1 provider wiring and bridge calls", () => {
     assert.equal(fetchCalls[0].options.body, '{"tabId":"tab-1"}');
   });
 
-  function buildOutboundPrompt(state) {
-    const scope = {
-      state,
-      getAvailableChatAgents: () => [
+  function buildOutboundPrompt(
+    state,
+    {
+      agents = [
         { id: "opencode", name: "OpenCode", browseSupport: "mcp", browseConfigured: true, directApi: false },
       ],
-      isQuickNavPrompt: () => false,
+      isQuickNav = false,
+      runtime = {},
+    } = {},
+  ) {
+    const scope = {
+      state,
+      getAvailableChatAgents: () => agents,
+      isQuickNavPrompt: () => isQuickNav,
       formatTag,
       DEFAULTS,
       wrapUntrustedPageSnapshot: (text) => String(text),
@@ -1071,8 +1078,8 @@ describe("round-1 provider wiring and bridge calls", () => {
       getAgentProfile: () => "",
       resolveEffectiveBrowserControlProvider,
       shouldIncludeOpenCodeMcpHint,
-      applyProviderPromptInstruction,
-      chrome: {},
+      buildPromptWithProviderInstruction,
+      chrome: { runtime },
     };
     const { buildOptimizedPrompt } = loadFunctions(
       SIDEPANEL,
@@ -1082,12 +1089,19 @@ describe("round-1 provider wiring and bridge calls", () => {
     return buildOptimizedPrompt;
   }
 
-  function makeSidebarState({ provider = "auto", insideArdia = true, ardiaStatus = { status: "ready" }, attachTab = false, activeTab = null } = {}) {
+  function makeSidebarState({
+    provider = "auto",
+    insideArdia = true,
+    ardiaStatus = { status: "ready" },
+    attachTab = false,
+    activeTab = null,
+    includePageContext = false,
+  } = {}) {
     return {
       settings: {
         browserControlProvider: provider,
         conciseMode: false,
-        includePageContext: false,
+        includePageContext,
         tagTemplate: DEFAULTS.tagTemplate,
       },
       insideArdia,
@@ -1142,5 +1156,85 @@ describe("round-1 provider wiring and bridge calls", () => {
       assert.match(outbound, /\[Browser: Use the "browse" MCP tools/);
       assert.ok(outbound.endsWith("Summarize this page"));
     }
+  });
+
+  it("C9: direct-API/Ollama/llama.cpp agents never receive the Ardia CLI instruction under effective Ardia", async () => {
+    const cases = [
+      ["openai-api", { id: "openai-api", name: "OpenAI API", directApi: true, browseSupport: "extension", browseConfigured: true }],
+      ["ollama", { id: "ollama", name: "Ollama", directApi: false, browseSupport: "extension", browseConfigured: true }],
+      ["llamacpp", { id: "llamacpp", name: "llama.cpp", directApi: false, browseSupport: "extension", browseConfigured: true }],
+    ];
+    for (const [agentId, agent] of cases) {
+      for (const provider of ["auto", "ardia"]) {
+        const state = makeSidebarState({
+          provider,
+          insideArdia: true,
+          ardiaStatus: { status: "ready" },
+          attachTab: true,
+          activeTab: { url: "https://docs.example.test/a", title: "Docs", tabId: 1 },
+        });
+        const outbound = await buildOutboundPrompt(state, { agents: [agent] })("Summarize this page", agentId, {
+          attachTab: true,
+          includeProfile: false,
+          skipPageSnapshot: true,
+        });
+        assert.ok(!outbound.includes(ARDIA_PROMPT_INSTRUCTION), `${agentId}/${provider}: no Ardia CLI instruction`);
+        assert.ok(!outbound.includes("[Browser Control: Ardia CLI]"), `${agentId}/${provider}: no Ardia block`);
+        assert.ok(
+          outbound.startsWith('[Active Tab: "Docs" (https://docs.example.test/a)]\n'),
+          `${agentId}/${provider}: existing tag header unchanged`,
+        );
+        assert.ok(outbound.endsWith("Summarize this page"), `${agentId}/${provider}: prompt unchanged`);
+      }
+    }
+  });
+
+  it("C10: the Ardia instruction follows the leading [Active Tab] header for CLI agents", async () => {
+    const header = '[Active Tab: "Docs" (https://docs.example.test/a)]\n';
+    const state = makeSidebarState({
+      insideArdia: true,
+      provider: "auto",
+      attachTab: true,
+      activeTab: { url: "https://docs.example.test/a", title: "Docs", tabId: 1 },
+    });
+    const outbound = await buildOutboundPrompt(state)("Summarize this page", "opencode", {
+      attachTab: true,
+      includeProfile: false,
+      skipPageSnapshot: true,
+    });
+    assert.ok(outbound.startsWith(header), "leading tag header must remain first");
+    assert.ok(outbound.slice(header.length).startsWith(`${ARDIA_PROMPT_INSTRUCTION}\n`));
+    assert.ok(outbound.indexOf(ARDIA_PROMPT_INSTRUCTION) >= header.length);
+  });
+
+  it("Q2: quick-nav keeps skipping page-snapshot extraction for MCP-configured agents when Ardia is effective", async () => {
+    const activeTab = { url: "https://docs.example.test/a", title: "Docs", tabId: 1 };
+    let sends = 0;
+    const state = makeSidebarState({
+      insideArdia: true,
+      provider: "auto",
+      attachTab: true,
+      activeTab,
+      includePageContext: true,
+    });
+    const sendMessage = async () => {
+      sends += 1;
+      return { ok: true, formatted: "PAGE" };
+    };
+    const quickOutbound = await buildOutboundPrompt(state, {
+      isQuickNav: true,
+      runtime: { sendMessage },
+    })("go back", "opencode", { attachTab: true, includeProfile: false, skipPageSnapshot: false });
+    assert.equal(sends, 0, "quick-nav must skip eager page snapshot extraction even under effective Ardia");
+    assert.ok(quickOutbound.startsWith('[Active Tab: "Docs" (https://docs.example.test/a)]\n'));
+    assert.ok(quickOutbound.includes(ARDIA_PROMPT_INSTRUCTION));
+
+    sends = 0;
+    const normalOutbound = await buildOutboundPrompt(state, {
+      isQuickNav: false,
+      runtime: { sendMessage },
+    })("Summarize this page", "opencode", { attachTab: true, includeProfile: false, skipPageSnapshot: false });
+    assert.equal(sends, 1, "non-quick prompts still extract opted-in page context");
+    assert.ok(normalOutbound.includes("PAGE"));
   });
 });

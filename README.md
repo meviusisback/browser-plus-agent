@@ -361,12 +361,15 @@ The default **Browser control provider** setting is **Auto**. Inside-Ardia
 browser detection (live tab overlap) and the bridge's Ardia status both need a
 **ready** Ardia CLI: when both are true, Auto uses Ardia CLI; otherwise it uses
 OpenCode Browse. The choice is wired into real behaviour: with effective Ardia
-CLI, outbound agent prompts include a static Ardia CLI browser-control
-instruction and **Copy agent snippet** copies the Ardia snippet; with effective
-OpenCode Browse, prompts keep the OpenCode Browse behaviour (no Ardia
-instruction) and the copy button copies the OpenCode Browse snippet. OpenCode
-Browse stays intact and selectable as **OpenCode Browse** at any time; there is
-no MCP client and no per-agent MCP config to write. When the Ardia CLI is not
+CLI, outbound prompts for CLI agents include a static Ardia CLI browser-control
+instruction after the leading `[Active Tab: ...]` header, and **Copy agent
+snippet** copies the Ardia snippet. Direct API agents (OpenAI/Anthropic/Gemini
+API) and Ollama/llama.cpp keep their built-in extension browser tools and get
+no Ardia CLI instruction. With effective OpenCode Browse, prompts keep
+the OpenCode Browse behaviour (no Ardia instruction) and the copy button copies
+the OpenCode Browse snippet. OpenCode Browse stays intact and selectable as
+**OpenCode Browse** at any time; there is no MCP client and no per-agent MCP
+config to write. When the Ardia CLI is not
 ready, the environment label says **Ardia browser not detected (needs Ardia CLI
 ready)** and the Ardia panel still shows setup guidance.
 

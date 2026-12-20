@@ -27,7 +27,9 @@ import {
   BROWSER_CONTROL_AUTO_DESCRIPTION,
   BROWSER_CONTROL_PROVIDER_LABELS,
   OPENCODE_BROWSE_AGENT_SNIPPET,
+  agentSupportsArdiaCliPrompt,
   applyProviderPromptInstruction,
+  buildPromptWithProviderInstruction,
   classifyArdiaStatusResponse,
   copyTextWithFallback,
   detectInsideArdia,
@@ -294,7 +296,7 @@ describe("Ardia snippet and quick commands", () => {
     assert.equal(ARDIA_QUICK_COMMANDS_TEXT, ARDIA_QUICK_COMMANDS.join("\n"));
   });
 
-  it("wires the effective provider into the outbound prompt instruction (C1)", () => {
+  it("wires the effective provider into the outbound prompt instruction for CLI agents only (C1/C9/C10)", () => {
     assert.match(ARDIA_PROMPT_INSTRUCTION, /^\[Browser Control: Ardia CLI\]/);
     assert.match(ARDIA_PROMPT_INSTRUCTION, /ardia browse here/);
     assert.match(ARDIA_PROMPT_INSTRUCTION, /ardia browse read <url>/);
@@ -308,6 +310,22 @@ describe("Ardia snippet and quick commands", () => {
     assert.equal(shouldIncludeOpenCodeMcpHint("ardia"), false);
     assert.equal(shouldIncludeOpenCodeMcpHint("opencode"), true);
 
+    assert.equal(agentSupportsArdiaCliPrompt("opencode", { browseSupport: "mcp" }), true);
+    assert.equal(agentSupportsArdiaCliPrompt("openai-api", { directApi: true }), false);
+    assert.equal(agentSupportsArdiaCliPrompt("ollama", { directApi: false }), false);
+    assert.equal(agentSupportsArdiaCliPrompt("llamacpp", {}), false);
+    assert.equal(agentSupportsArdiaCliPrompt("some-api", { browseSupport: "extension" }), false);
+    assert.equal(
+      getProviderPromptInstruction("ardia", { agentId: "openai-api", agent: { directApi: true } }),
+      "",
+    );
+    assert.equal(getProviderPromptInstruction("ardia", { agentId: "ollama" }), "");
+    assert.equal(getProviderPromptInstruction("ardia", { agentId: "llamacpp" }), "");
+    assert.equal(
+      getProviderPromptInstruction("ardia", { agentId: "opencode", agent: { browseSupport: "mcp" } }),
+      ARDIA_PROMPT_INSTRUCTION,
+    );
+
     const base = '[Active Tab: "Docs" (https://example.test/docs)]\nSummarize this page';
     const ardiaPrompt = applyProviderPromptInstruction(base, "ardia");
     assert.ok(ardiaPrompt.startsWith(`${ARDIA_PROMPT_INSTRUCTION}\n`));
@@ -317,6 +335,37 @@ describe("Ardia snippet and quick commands", () => {
     const opencodePrompt = applyProviderPromptInstruction(base, "opencode");
     assert.equal(opencodePrompt, base, "OpenCode Browse/tag prompt behaviour must stay unchanged");
     assert.ok(!opencodePrompt.includes("[Browser Control: Ardia CLI]"));
+
+    // C10: keep the documented leading [Active Tab] header first.
+    const header = '[Active Tab: "Docs" (https://example.test/docs)]\n';
+    const composed = buildPromptWithProviderInstruction({
+      header,
+      body: "Summarize this page",
+      effectiveProvider: "ardia",
+      agentId: "opencode",
+      agent: { browseSupport: "mcp" },
+    });
+    assert.ok(composed.startsWith(header));
+    assert.ok(composed.slice(header.length).startsWith(`${ARDIA_PROMPT_INSTRUCTION}\n`));
+    assert.ok(composed.endsWith("Summarize this page"));
+
+    for (const [agentId, agent] of [
+      ["openai-api", { directApi: true }],
+      ["ollama", { directApi: false }],
+      ["llamacpp", { directApi: false }],
+    ]) {
+      assert.equal(
+        buildPromptWithProviderInstruction({
+          header,
+          body: "Summarize this page",
+          effectiveProvider: "ardia",
+          agentId,
+          agent,
+        }),
+        `${header}Summarize this page`,
+        `${agentId} must keep its own browser-tools prompt without the Ardia CLI instruction`,
+      );
+    }
   });
 
   it("validates client tab ids without duplicating the server pattern", () => {
@@ -399,9 +448,14 @@ describe("Ardia snippet and quick commands", () => {
     assert.match(skill, /Auto/);
     assert.match(snippet, /Auto/);
     assert.match(readme, /no MCP client/i);
-    assert.match(readme, /outbound agent prompts include a static Ardia CLI/i);
-    assert.match(skill, /outbound prompts/i);
-    assert.match(snippet, /outbound agent prompts/i);
+    assert.match(readme, /outbound prompts for CLI agents include a static Ardia CLI/i);
+    assert.match(skill, /outbound prompts for CLI agents/i);
+    assert.match(snippet, /outbound agent prompts for CLI agents/i);
+    for (const doc of [readme, skill, snippet]) {
+      assert.match(doc, /Direct API/);
+      assert.match(doc, /Ollama\/llama\.cpp/);
+      assert.match(doc, /no Ardia CLI instruction/i);
+    }
     assert.match(readme, /needs Ardia CLI\s+ready/i);
     assert.match(skill, /needs Ardia CLI ready/i);
     assert.match(snippet, /needs Ardia CLI ready/i);
@@ -458,13 +512,25 @@ describe("extension controls and rendering safety", () => {
     assert.match(sidepanelJs, /options\.html#ardia-provider/);
     assert.match(sidepanelJs, /\/api\/ardia\/status\?refresh=1/);
     assert.match(sidepanelJs, /\/api\/ardia\/tabs\/activate/);
-    assert.match(sidepanelJs, /applyProviderPromptInstruction\(/);
+    assert.match(sidepanelJs, /buildPromptWithProviderInstruction\(/);
+    assert.doesNotMatch(sidepanelJs, /applyProviderPromptInstruction\(/);
     assert.match(sidepanelJs, /shouldIncludeOpenCodeMcpHint\(/);
+    assert.match(sidepanelJs, /quickNav && browseMcpConfigured/);
+    assert.doesNotMatch(sidepanelJs, /quickNav && usesBrowseMcp/);
     assert.match(sidepanelJs, /getProviderAgentSnippet\(/);
     assert.match(sidepanelJs, /copyCurrentProviderSnippet\(/);
     assert.doesNotMatch(sidepanelJs, /copyArdiaText\(ARDIA_AGENT_SNIPPET/);
     assert.match(sidepanelJs, /classifyArdiaStatusResponse\(/);
     assert.match(sidepanelJs, /return \{ \.\.\.body, ok: false, httpStatus: res\.status \}/);
+
+    // C11: quick-action prompts must be provider-neutral, not commanding "Use browse".
+    const actionsStart = sidepanelJs.indexOf("const BROWSE_ACTIONS = [");
+    const actionsEnd = sidepanelJs.indexOf("const ui = {", actionsStart);
+    assert.ok(actionsStart > 0 && actionsEnd > actionsStart, "BROWSE_ACTIONS block not found");
+    const actionsSource = sidepanelJs.slice(actionsStart, actionsEnd);
+    assert.doesNotMatch(actionsSource, /Use browse/i);
+    assert.match(actionsSource, /Inspect the form on the active page/);
+    assert.match(actionsSource, /On the active page, do this:/);
   });
 
   it("ships the required Options Ardia/provider controls, anchor, and IDs", () => {
