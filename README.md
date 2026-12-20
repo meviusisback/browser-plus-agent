@@ -309,8 +309,9 @@ shortcut in Settings to disable it, or **Reset all** to restore the defaults.
 `Alt+I` is also registered as a browser-wide extension command, so in browsers
 that dispatch extension commands it focuses the Side Panel from any tab.
 Manage that binding on the browser's extension shortcuts page (Chrome:
-`chrome://extensions/shortcuts`). Ardia's shell does not dispatch extension
-commands, so there the in-panel shortcut is the reliable path.
+`chrome://extensions/shortcuts`). Ardia's shell does not deliver these
+keybindings, so Settings hides the keyboard shortcuts section when the browser
+is detected as Ardia.
 
 > **Custom T3 host?** Embedded mode dynamically registers `content.js` and an
 > extension-scoped framing rule for whichever **Embedded Web UI URL** you

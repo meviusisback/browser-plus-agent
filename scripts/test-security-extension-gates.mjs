@@ -1823,6 +1823,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
   it("Options hides #ardia-provider outside Ardia and keeps it visible with setup inside Ardia using real probe outcomes", async () => {
     const makeOptionsUi = () => ({
       ardiaProvider: makeEl({ hidden: true }),
+      shortcutsSection: makeEl({ hidden: false }),
       browserControlProvider: makeEl({ value: "auto" }),
       browserControlProviderDetail: makeEl(),
       ardiaSnippetText: makeEl(),
@@ -1933,6 +1934,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
     });
     await outsideReady.updateProviderEnvironment();
     assert.equal(outsideReady.ui.ardiaProvider.hidden, true, "outside Ardia the provider block is hidden");
+    assert.equal(outsideReady.ui.shortcutsSection.hidden, false, "outside Ardia the shortcuts section is shown");
     assert.match(outsideReady.ui.browserControlProviderDetail.textContent, /Effective provider: OpenCode Browse/);
     assert.equal(outsideReady.ui.ardiaSnippetText.textContent, OPENCODE_BROWSE_AGENT_SNIPPET);
     assert.equal(outsideReady.tabsQueries(), 0, "ready CLI status and overlapping tabs must not be used");
@@ -1950,6 +1952,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
     });
     await insideCliOff.updateProviderEnvironment();
     assert.equal(insideCliOff.ui.ardiaProvider.hidden, false, "inside Ardia the provider block stays visible");
+    assert.equal(insideCliOff.ui.shortcutsSection.hidden, true, "inside Ardia the shortcuts section is hidden");
     assert.match(insideCliOff.ui.browserControlProviderDetail.textContent, /Inside Ardia browser/);
     assert.match(insideCliOff.ui.browserControlProviderDetail.textContent, /Effective provider: Ardia CLI/);
     assert.equal(insideCliOff.ui.ardiaSnippetText.textContent, ARDIA_AGENT_SNIPPET);
@@ -2007,6 +2010,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
     });
     await explicitFalse.updateProviderEnvironment({ force: true });
     assert.equal(explicitFalse.ui.ardiaProvider.hidden, true, "explicit false hides/clears a marker");
+    assert.equal(explicitFalse.ui.shortcutsSection.hidden, false, "leaving Ardia shows the shortcuts section again");
     assert.equal(
       ARDIA_BROWSER_CONFIRMED_KEY in explicitFalse.storageLocal.data,
       false,
