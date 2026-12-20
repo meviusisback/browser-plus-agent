@@ -2560,6 +2560,8 @@ async function refreshArdiaEnvironment({ force = false } = {}) {
     state,
     force,
   });
+  // Ardia's shell does not deliver these keybindings; hide the shortcut editor entry there too.
+  if (ui.openShortcuts) ui.openShortcuts.hidden = state.insideArdia === true;
   state.effectiveBrowserProvider = getCurrentEffectiveBrowserProvider();
   renderArdiaPill();
   renderArdiaPanel();

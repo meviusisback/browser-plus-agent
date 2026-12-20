@@ -257,6 +257,7 @@ const ui = {
   persistChatHistory: document.getElementById("persistChatHistory"),
   conciseMode: document.getElementById("conciseMode"),
   previewTag: document.getElementById("previewTag"),
+  shortcutsSection: document.getElementById("shortcuts"),
   shortcutList: document.getElementById("shortcutList"),
   resetShortcuts: document.getElementById("resetShortcuts"),
   shortcutsStatus: document.getElementById("shortcutsStatus"),
@@ -399,6 +400,8 @@ function getEffectiveProviderForUi() {
 
 function renderProviderControls() {
   if (ui.ardiaProvider) ui.ardiaProvider.hidden = !shouldShowArdiaUi(insideArdia);
+  // Ardia's shell does not deliver these keybindings, so don't offer them there.
+  if (ui.shortcutsSection) ui.shortcutsSection.hidden = insideArdia;
   const preference = normalizeBrowserControlProvider(settings.browserControlProvider);
   if (ui.browserControlProvider && ui.browserControlProvider.value !== preference) {
     ui.browserControlProvider.value = preference;
