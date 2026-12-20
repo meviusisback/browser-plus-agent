@@ -35,7 +35,6 @@ import {
   buildPromptWithProviderInstruction,
   classifyArdiaStatusResponse,
   copyTextWithFallback,
-  detectInsideArdia,
   formatDetectedEnvironment,
   getActiveArdiaTabId,
   getArdiaStatusView,
@@ -43,8 +42,12 @@ import {
   getProviderSnippetButtonLabel,
   getProviderSnippetName,
   normalizeBrowserControlProvider,
+  probeInsideArdiaViaBridge,
   resolveEffectiveBrowserControlProvider,
+  resolveInsideArdiaDetection,
   shouldIncludeOpenCodeMcpHint,
+  shouldShowArdiaUi,
+  shouldShowBrowseChip,
 } from "./lib/ardia.js";
 import { isWebLookupPrompt } from "./lib/web-tools.js";
 import { createWorkflowUI } from "./lib/workflow-ui.js";
@@ -275,6 +278,7 @@ const state = {
   ardiaActivatingTabId: "",
   ardiaNotice: "",
   insideArdia: false,
+  ardiaProbeNonce: "",
   effectiveBrowserProvider: "opencode",
   activeTab: null,
   attachTab: true,
@@ -2174,6 +2178,11 @@ async function refreshBrowseStatus({ finalCheck = false } = {}) {
 }
 
 function renderBrowsePill() {
+  if (!shouldShowBrowseChip(getCurrentEffectiveBrowserProvider())) {
+    ui.browsePill.hidden = true;
+    return;
+  }
+  ui.browsePill.hidden = false;
   const activeId = getEffectiveActiveAgentId();
   const agent = state.discoveredAgents.find((a) => a.id === activeId);
   const browse = state.browseStatus;
@@ -2262,8 +2271,10 @@ function renderArdiaPill() {
   ui.ardiaPill.classList.remove("is-ok", "is-warn", "is-err");
   ui.ardiaPill.removeAttribute("title");
 
-  if (!state.bridgeOnline || (!ardia && !state.ardiaBridgeStale)) {
+  if (!shouldShowArdiaUi(state.insideArdia)) {
     ui.ardiaPill.hidden = true;
+    if (ui.ardiaPanel) ui.ardiaPanel.hidden = true;
+    ui.ardiaPill.setAttribute("aria-expanded", "false");
     return;
   }
   ui.ardiaPill.hidden = false;
@@ -2290,10 +2301,22 @@ async function refreshArdiaEnvironment() {
   } catch {
     tabs = [];
   }
-  state.insideArdia = detectInsideArdia({ browserTabs: tabs, ardiaStatus: state.ardiaStatus });
+  const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const probeResult = await probeInsideArdiaViaBridge({
+    fetchJson: fetchBridgeJson,
+    storageLocal: chrome.storage?.local,
+    bridgeUrl,
+    state,
+  });
+  state.insideArdia = resolveInsideArdiaDetection({
+    probeResult,
+    browserTabs: tabs,
+    ardiaStatus: state.ardiaStatus,
+  });
   state.effectiveBrowserProvider = getCurrentEffectiveBrowserProvider();
   renderArdiaPill();
   renderArdiaPanel();
+  renderBrowsePill();
 }
 
 function openArdiaOptions() {
@@ -2423,6 +2446,11 @@ function renderArdiaTabRows(ardia, container) {
 
 function renderArdiaPanel() {
   if (!ui.ardiaPanel) return;
+  if (!shouldShowArdiaUi(state.insideArdia)) {
+    ui.ardiaPanel.hidden = true;
+    ui.ardiaPill?.setAttribute("aria-expanded", "false");
+    return;
+  }
   const ardia = state.ardiaStatus;
   const effectiveProvider = getCurrentEffectiveBrowserProvider();
   const provider = effectiveProvider === "ardia" ? "ardia" : "opencode";
@@ -2454,17 +2482,17 @@ function renderArdiaPanel() {
   if (ui.ardiaOldBridge) ui.ardiaOldBridge.hidden = !state.ardiaBridgeStale;
   if (ui.ardiaOldBridgeMessage) ui.ardiaOldBridgeMessage.textContent = ARDIA_OLD_BRIDGE_MESSAGE;
   if (ui.ardiaOldBridgeHint) ui.ardiaOldBridgeHint.textContent = ARDIA_OLD_BRIDGE_RESTART_HINT;
-  const setupStates = new Set(["cli-control-off", "not-installed", "error"]);
-  const showSetup = !state.ardiaBridgeStale && setupStates.has(view.state);
+  const showSetup = Boolean(view.showSetup);
   if (ui.ardiaSetup) ui.ardiaSetup.hidden = !showSetup;
   if (ui.ardiaSetupMessage) {
     ui.ardiaSetupMessage.textContent = showSetup ? `${view.message}${view.nextStep ? ` ${view.nextStep}` : ""}`.trim() : "";
   }
   const ready = !state.ardiaBridgeStale && ardia?.status === "ready";
-  if (ui.ardiaTabsSection) ui.ardiaTabsSection.hidden = !ready;
+  if (ui.ardiaTabsSection) ui.ardiaTabsSection.hidden = false;
   if (ui.ardiaTabsList) {
     ui.ardiaTabsList.textContent = "";
     if (ready) renderArdiaTabRows(ardia, ui.ardiaTabsList);
+    else ui.ardiaTabsList.textContent = "Ardia tabs are available when Ardia CLI is ready.";
   }
   if (ui.ardiaRefreshBtn) {
     ui.ardiaRefreshBtn.disabled = state.ardiaRefreshing;
@@ -3473,6 +3501,7 @@ async function buildOptimizedPrompt(
     effectiveProvider,
     agentId,
     agent: agentMeta,
+    insideArdia: state.insideArdia === true,
   });
 }
 

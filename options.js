@@ -33,7 +33,6 @@ import {
   BROWSER_CONTROL_PROVIDER_LABELS,
   classifyArdiaStatusResponse,
   copyTextWithFallback,
-  detectInsideArdia,
   formatDetectedEnvironment,
   getActiveArdiaTabId,
   getArdiaStatusView,
@@ -41,7 +40,10 @@ import {
   getProviderSnippetButtonLabel,
   getProviderSnippetName,
   normalizeBrowserControlProvider,
+  probeInsideArdiaViaBridge,
   resolveEffectiveBrowserControlProvider,
+  resolveInsideArdiaDetection,
+  shouldShowArdiaUi,
 } from "./lib/ardia.js";
 
 const BRIDGE_ONBOARDING_DISMISSED_KEY = "bridgeOnboardingDismissed";
@@ -176,6 +178,7 @@ const ui = {
   browseActionStatus: document.getElementById("browseActionStatus"),
   browseGuide: document.getElementById("browseGuide"),
   // Ardia native CLI provider
+  ardiaProvider: document.getElementById("ardia-provider"),
   chkArdiaCliBadge: document.getElementById("chkArdiaCliBadge"),
   chkArdiaCliDetail: document.getElementById("chkArdiaCliDetail"),
   chkArdiaCtlBadge: document.getElementById("chkArdiaCtlBadge"),
@@ -264,6 +267,7 @@ let bridgeOnline = false;
 let ardiaBridgeOld = false;
 let currentArdiaStatus = null;
 let insideArdia = false;
+const ardiaProbeState = {};
 
 init();
 
@@ -372,6 +376,7 @@ function getEffectiveProviderForUi() {
 }
 
 function renderProviderControls() {
+  if (ui.ardiaProvider) ui.ardiaProvider.hidden = !shouldShowArdiaUi(insideArdia);
   const preference = normalizeBrowserControlProvider(settings.browserControlProvider);
   if (ui.browserControlProvider && ui.browserControlProvider.value !== preference) {
     ui.browserControlProvider.value = preference;
@@ -398,7 +403,17 @@ async function updateProviderEnvironment() {
   } catch {
     tabs = [];
   }
-  insideArdia = detectInsideArdia({ browserTabs: tabs, ardiaStatus: currentArdiaStatus });
+  const probeResult = await probeInsideArdiaViaBridge({
+    fetchJson: fetchBridgeJson,
+    storageLocal: chrome.storage?.local,
+    bridgeUrl: getSavedBridgeBaseUrl(),
+    state: ardiaProbeState,
+  });
+  insideArdia = resolveInsideArdiaDetection({
+    probeResult,
+    browserTabs: tabs,
+    ardiaStatus: currentArdiaStatus,
+  });
   renderProviderControls();
 }
 
@@ -1378,6 +1393,7 @@ function getSavedBridgeBaseUrl() {
 function renderArdiaHealth(ardia, hasBridge, { oldBridge = false } = {}) {
   if (!ui.chkArdiaCliBadge || !ui.chkArdiaCtlBadge) return;
   currentArdiaStatus = hasBridge ? ardia || null : null;
+  if (ui.ardiaProvider) ui.ardiaProvider.hidden = !shouldShowArdiaUi(insideArdia);
   const ready = Boolean(hasBridge && !oldBridge && ardia?.status === "ready");
   if (ui.focusArdiaTabBtn) ui.focusArdiaTabBtn.disabled = !ready || !getActiveArdiaTabId(ardia);
 
@@ -1478,7 +1494,7 @@ function renderArdiaHealth(ardia, hasBridge, { oldBridge = false } = {}) {
   }
 
   if (ui.ardiaGuide) ui.ardiaGuide.open = view.state !== "ready";
-  const showSetup = ["cli-control-off", "not-installed", "error"].includes(view.state);
+  const showSetup = Boolean(view.showSetup);
   if (ui.ardiaSetupBox) ui.ardiaSetupBox.hidden = !showSetup;
   if (ui.ardiaSetupLine) {
     ui.ardiaSetupLine.textContent = showSetup

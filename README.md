@@ -82,7 +82,7 @@ restarts and reaches both the Native Chat UI and the Embedded Web UI iframe.
 - **Dual-mode Side Panel**: switch between **Native Multi-Agent Chat** and **Embedded Web UI (T3 Code)** with one click.
 - **Auto-discovery & auto-configuration**: scans your machine via the local bridge (`npm run bridge`) for OpenCode, Hermes, Pi, OMP, Claude Code, Codex, Gemini, Antigravity (agy), Ollama, llama.cpp, T3 Code, and Orca.
 - **Browse Health Check & 3-Step Setup**: Settings checks `browse` CLI, local relay, browser extension pairing, and linked MCP agents, with copyable commands and 1-click MCP setup.
-- **Native Ardia CLI provider**: when the extension runs inside Ardia with a ready Ardia CLI, the bridge detects `ardia` on PATH / `~/.local/bin` / XDG locations, caches its status so 1-4s polls never spawn the CLI each time, maps `ardia tabs --flat --json` into the panel's tab model, and can focus an Ardia tab with `ardia tabs activate --json <tab-id>`. Auto is the default provider (Ardia CLI when detection succeeds and the CLI is ready, else OpenCode Browse); the effective provider selects the outbound agent instruction and the copy button copies the matching Ardia or OpenCode Browse snippet. Side Panel and Settings offer provider choice, refresh, tab focus, setup guidance and copyable snippet/commands. It needs no MCP client or per-agent MCP config.
+- **Native Ardia CLI provider (inside Ardia only)**: all Ardia UI/options are hidden in Chrome/Chromium/Vivaldi and a stored `ardia` preference is coerced to OpenCode Browse there. Inside Ardia, detection uses a host-side nonce proof persisted in Ardia's Chromium profile storage (`POST /api/ardia/browser-context`, works with CLI control off) with CLI-ready tab overlap as fallback; the bridge detects `ardia` on PATH / `~/.local/bin` / XDG locations, caches its status so 1-4s polls never spawn the CLI each time, maps `ardia tabs --flat --json` into the panel's tab model, and can focus an Ardia tab with `ardia tabs activate --json <tab-id>`. Auto is the default provider (inside Ardia with a ready Ardia CLI, else OpenCode Browse); the effective provider selects the outbound agent instruction and the copy button copies the matching Ardia or OpenCode Browse snippet, and the Side Panel **Browse** chip is hidden when Ardia CLI is effective and visible otherwise. Side Panel and Settings offer provider choice, refresh, tab focus, setup guidance and copyable snippet/commands inside Ardia. It needs no MCP client or per-agent MCP config.
 - **Automatic tab sync**: title and URL update on tab switch, URL change, title change, and window focus, with a toggleable **Auto-sync** switch and per-message tab attachment.
 - **Fast read-only web lookup for Direct API backends**: enable **web_search + fetch_url** in Settings to give OpenAI/Anthropic/Gemini/Ollama/llama.cpp models two zero-confirmation tools (search via DuckDuckGo, Brave, Tavily, or self-hosted SearXNG; readable `https://` page fetch with SSRF guards). Detected lookup questions route to an optional **Fast lookup model** with reasoning off, fewer tool steps, and no page-snapshot extraction delay, then print a concise answer with source links.
 - **Safe prompt updates (Web UI mode)**: replaces only the leading `[Active Tab: ...]` tag without touching your draft; supports React `<textarea>` and `[contenteditable]` / Lexical / ProseMirror composers.
@@ -355,23 +355,56 @@ The skill tells OpenCode to:
 
 ## Use with Ardia (native CLI provider)
 
-When Browse Plus Agent runs as an extension inside [Ardia](https://ardia.dev),
-the local bridge detects the native `ardia` CLI as a browser-control provider.
-The default **Browser control provider** setting is **Auto**. Inside-Ardia
-browser detection (live tab overlap) and the bridge's Ardia status both need a
-**ready** Ardia CLI: when both are true, Auto uses Ardia CLI; otherwise it uses
-OpenCode Browse. The choice is wired into real behaviour: with effective Ardia
-CLI, outbound prompts for CLI agents include a static Ardia CLI browser-control
-instruction after the leading `[Active Tab: ...]` header, and **Copy agent
+Ardia integration is only active inside the Ardia browser. In Chrome,
+Chromium, Vivaldi, or any other non-Ardia browser, all Ardia UI and options are
+hidden: the Side Panel Ardia pill/panel, the Settings → Ardia Provider block,
+and all Ardia setup/commands/copy controls are not shown. A stored
+`browserControlProvider` preference of `ardia` is coerced to OpenCode Browse
+outside Ardia, and outbound prompts never receive the Ardia CLI instruction
+unless the extension is running inside Ardia. Inside Ardia, the local bridge
+detects the native `ardia` CLI as a browser-control provider.
+The default **Browser control provider** setting is **Auto**: inside Ardia,
+when the Ardia CLI status is **ready**, Auto uses Ardia CLI; otherwise it uses
+OpenCode Browse. An explicit **Ardia CLI** choice inside Ardia stays effective
+even when the CLI is not ready, so setup guidance remains visible. The choice
+is wired into real behaviour: inside Ardia with effective Ardia CLI, outbound prompts for CLI agents include a static Ardia CLI browser-control instruction after the leading `[Active Tab: ...]` header, and **Copy agent
 snippet** copies the Ardia snippet. Direct API agents (OpenAI/Anthropic/Gemini
 API) and Ollama/llama.cpp keep their built-in extension browser tools and get
 no Ardia CLI instruction. With effective OpenCode Browse, prompts keep
 the OpenCode Browse behaviour (no Ardia instruction) and the copy button copies
 the OpenCode Browse snippet. OpenCode Browse stays intact and selectable as
 **OpenCode Browse** at any time; there is no MCP client and no per-agent MCP
-config to write. When the Ardia CLI is not
-ready, the environment label says **Ardia browser not detected (needs Ardia CLI
-ready)** and the Ardia panel still shows setup guidance.
+config to write, and the Side Panel **Browse** chip is visible whenever
+OpenCode Browse is effective (including every non-Ardia browser). When the
+effective browser-control provider is Ardia CLI inside Ardia, the **Browse**
+chip is hidden. When the Ardia CLI is not ready inside Ardia, the Ardia panel
+and Settings → Ardia Provider stay visible and show setup guidance instead of
+hiding the controls.
+
+### Detection: how the extension knows it is inside Ardia
+
+Ardia exposes no usable browser-level signal to Chrome extensions:
+`navigator.userAgent` is plain Chrome, `navigator.userAgentData.brands` matches
+Chrome/Chromium, extension fetches carry no custom `Sec-CH-UA`/HTTP headers,
+and extension page globals and `chrome.*` APIs match stock Chromium. Ardia's
+`ArdiaControl.json` DevTools/control endpoint is only published while CLI
+control is on, so it cannot detect Ardia with CLI control off. The extension
+therefore uses a host-side per-instance proof: each Side Panel and Options page
+generates one random probe nonce per page load, writes a unique key
+(`__bpaArdiaProbe_<nonce>`) into its own `chrome.storage.local`, and POSTs the
+nonce to `POST /api/ardia/browser-context` with the usual bearer token and
+Origin pinning. The bridge derives the extension id from the validated
+`Origin: chrome-extension://<id>` header and scans regular files under Ardia's
+Chromium profile `Local Extension Settings/<extension-id>/` (across `Default`,
+`Profile 1`, ...) for the nonce, resolving `<ARDIA_DATA_DIR>/Chromium` when
+`ARDIA_DATA_DIR` is set or `$XDG_DATA_HOME/ardia-gpui/Chromium` (default
+`~/.local/share/ardia-gpui/Chromium`). This works while Ardia CLI control is
+off because it only needs Ardia's Chromium profile storage, and cannot
+false-positive in Chrome/Vivaldi/Chromium because their profile storage lives
+elsewhere. If the endpoint is unavailable (old bridge, offline, unauthorized,
+or forbidden), the extension falls back to legacy detection by live tab overlap
+with a ready Ardia CLI; an explicit `insideArdia: false` answer from the bridge
+hides Ardia UI even if Ardia CLI tab overlap happens to exist.
 
 ### 1. Enable CLI control in Ardia
 
@@ -406,24 +439,28 @@ Panel's 1–4s polls do not spawn `ardia` on every poll. An explicit refresh
 (`GET /api/ardia/status?refresh=1`) uses the force path and still honours the
 2s force window and single-flight, so repeated clicks cannot spawn unbounded
 `ardia` processes. `/api/discover?refresh=1` does not bypass that window.
-All Ardia endpoints (`GET /api/ardia/status`, `POST /api/ardia/tabs/activate`)
-require the same bearer token and allowed-Origin checks as the rest of the bridge.
+All Ardia endpoints (`GET /api/ardia/status`, `POST /api/ardia/tabs/activate`,
+`POST /api/ardia/browser-context`) require the same bearer token and
+allowed-Origin checks as the rest of the bridge.
 
 ### 4. Settings and Side Panel controls
 
-- **Side Panel**: the **Ardia** pill opens a compact Ardia panel. It shows the
-  detected environment, the effective provider, and a provider choice
-  (**Auto** / **Ardia CLI** / **OpenCode Browse**) synced with Settings. It also
-  has **Refresh status**, setup guidance with a link to `options.html#ardia-provider`
-  when CLI control is off / the CLI is missing / an error occurs, a list of
-  Ardia tabs with **Focus** buttons, **Focus active Ardia tab**, and copy
-  buttons for the provider-specific agent snippet (Ardia snippet when effective
-  Ardia, OpenCode Browse snippet when effective OpenCode) and quick commands.
+- **Side Panel**: inside Ardia only, the **Ardia** pill opens a compact Ardia
+  panel. It shows the detected environment, the effective provider, and a
+  provider choice (**Auto** / **Ardia CLI** / **OpenCode Browse**) synced with
+  Settings. It also has **Refresh status**, setup guidance with a link to
+  `options.html#ardia-provider` when CLI control is off / the CLI is missing /
+  an error or other not-ready state occurs, a list of Ardia tabs with
+  **Focus** buttons, **Focus active Ardia tab**, and copy buttons for the
+  provider-specific agent snippet (Ardia snippet when effective Ardia,
+  OpenCode Browse snippet when effective OpenCode) and quick commands. Outside
+  Ardia the pill and panel are hidden completely.
 - **Settings → Ardia Provider (Native CLI)** (`options.html#ardia-provider`):
-  shows the same provider choice with the effective provider and detected
-  environment, a **Refresh Ardia status** button, the CLI install and CLI
-  Control/tab states, **Focus active Ardia tab**, provider-specific **Copy agent
-  snippet** buttons, quick commands and setup steps, and the setup guide.
+  shown only inside Ardia. It shows the same provider choice with the effective
+  provider and detected environment, a **Refresh Ardia status** button, the CLI
+  install and CLI Control/tab states, **Focus active Ardia tab**,
+  provider-specific **Copy agent snippet** buttons, quick commands and setup
+  steps, and the setup guide. Outside Ardia the whole block is hidden.
 - **Old bridge build**: if the bridge is connected but `/api/discover` has no
   `ardia` field or `/api/ardia/status` returns 404, the UI shows **Bridge is
   running an old build — restart the bridge service, then Refresh.** Restart

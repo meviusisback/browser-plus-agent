@@ -16,6 +16,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -23,6 +24,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  ARDIA_BROWSER_PROBE_NONCE_RE,
   ARDIA_CLI_CONTROL_TOGGLE,
   ARDIA_SETUP_HINT,
   boundedExecAsync,
@@ -30,6 +32,8 @@ import {
   findArdiaBinary,
   getTrackedBoundedChildCount,
   parseArdiaTabs,
+  probeArdiaProfileStorageForNonce,
+  resolveArdiaChromiumRoots,
   terminateBoundedExecChildren,
 } from "../bridge/discovery-helpers.mjs";
 
@@ -285,6 +289,179 @@ describe("parseArdiaTabs", () => {
       ["tab-good-1", "tab-good-2"],
     );
     assert.equal(parsed.activeTabId, "tab-good-2");
+  });
+});
+
+describe("Ardia profile storage nonce probe", () => {
+  const EXT_ID = "a".repeat(32);
+  const OTHER_EXT_ID = "b".repeat(32);
+  const uniqueNonce = (fill = "a") => fill.repeat(48);
+
+  function makeRoot(label) {
+    return mkdtempSync(path.join(tmpRoot, `ardia-probe-${label}-`));
+  }
+
+  function writeStorage(root, profile, extensionId, filename, content) {
+    const dir = path.join(root, "Chromium", profile, "Local Extension Settings", extensionId);
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, filename);
+    writeFileSync(file, content);
+    return file;
+  }
+
+  it("resolves ARDIA_DATA_DIR, XDG_DATA_HOME, default home, and the macOS candidate", () => {
+    assert.deepEqual(resolveArdiaChromiumRoots({ env: { ARDIA_DATA_DIR: "/tmp/ardia-data" }, home: "/home/x", platform: "linux" }), [
+      "/tmp/ardia-data/Chromium",
+    ]);
+    assert.deepEqual(
+      resolveArdiaChromiumRoots({ env: { XDG_DATA_HOME: "/xdg/data" }, home: "/home/x", platform: "linux" }),
+      ["/xdg/data/ardia-gpui/Chromium"],
+    );
+    assert.deepEqual(
+      resolveArdiaChromiumRoots({ env: { XDG_DATA_HOME: "" }, home: "/home/x", platform: "linux" }),
+      ["/home/x/.local/share/ardia-gpui/Chromium"],
+    );
+    assert.deepEqual(
+      resolveArdiaChromiumRoots({ env: { XDG_DATA_HOME: "" }, home: "/Users/x", platform: "darwin" }),
+      [
+        "/Users/x/.local/share/ardia-gpui/Chromium",
+        "/Users/x/Library/Application Support/ardia-gpui/Chromium",
+      ],
+    );
+    assert.match(uniqueNonce("x"), ARDIA_BROWSER_PROBE_NONCE_RE);
+  });
+
+  it("finds a nonce across Default and Profile 1 but only for the validated extension id", () => {
+    const root = makeRoot("profiles");
+    const defaultNonce = uniqueNonce("d");
+    const profileOneNonce = uniqueNonce("e");
+    const otherExtensionNonce = uniqueNonce("f");
+    const otherProfileNonce = uniqueNonce("g");
+
+    writeStorage(root, "Default", EXT_ID, "000003.log", `prefix ${defaultNonce} suffix`);
+    writeStorage(root, "Profile 1", EXT_ID, "000005.ldb", `data ${profileOneNonce} end`);
+    writeStorage(root, "Default", OTHER_EXT_ID, "000003.log", `other ${otherExtensionNonce}`);
+    writeStorage(root, "NotAProfile", EXT_ID, "000003.log", `ignored ${otherProfileNonce}`);
+
+    const env = { ARDIA_DATA_DIR: root };
+    const home = path.join(root, "home");
+    const probe = (nonce, extensionId = EXT_ID) =>
+      probeArdiaProfileStorageForNonce({ extensionId, nonce, env, home, platform: "linux" });
+
+    assert.equal(probe(defaultNonce), true);
+    assert.equal(probe(profileOneNonce), true);
+    assert.equal(probe(otherExtensionNonce), false, "another extension id must not match");
+    assert.equal(probe(otherProfileNonce), false, "non-profile directories are not scanned");
+    assert.equal(probe(uniqueNonce("z")), false);
+    assert.equal(probe(uniqueNonce("a"), OTHER_EXT_ID), false);
+    assert.equal(probe("short"), false);
+    assert.equal(probe(defaultNonce, "not-an-extension-id"), false);
+  });
+
+  it("skips symlinked profiles, extension dirs, and files", () => {
+    const root = makeRoot("symlinks");
+    const outside = path.join(root, "outside");
+    mkdirSync(outside, { recursive: true });
+    const nonce = uniqueNonce("s");
+    const outsideFile = path.join(outside, "secret.log");
+    writeFileSync(outsideFile, `outside ${nonce}`);
+
+    // Symlinked profile directory.
+    const chromium = path.join(root, "Chromium");
+    mkdirSync(chromium, { recursive: true });
+    symlinkSync(outside, path.join(chromium, "Default"));
+    const env = { ARDIA_DATA_DIR: root };
+    assert.equal(
+      probeArdiaProfileStorageForNonce({ extensionId: EXT_ID, nonce, env, home: root, platform: "linux" }),
+      false,
+      "a symlinked profile dir must not be followed",
+    );
+
+    // Symlinked extension directory inside a real profile.
+    const profileDir = path.join(chromium, "Profile 1");
+    const storageRoot = path.join(profileDir, "Local Extension Settings");
+    mkdirSync(storageRoot, { recursive: true });
+    symlinkSync(outside, path.join(storageRoot, EXT_ID));
+    assert.equal(
+      probeArdiaProfileStorageForNonce({ extensionId: EXT_ID, nonce, env, home: root, platform: "linux" }),
+      false,
+      "a symlinked extension storage dir must not be followed",
+    );
+
+    // Symlinked file inside a real extension storage dir.
+    rmSync(path.join(storageRoot, EXT_ID), { force: true });
+    const extDir = path.join(storageRoot, EXT_ID);
+    mkdirSync(extDir, { recursive: true });
+    symlinkSync(outsideFile, path.join(extDir, "000003.log"));
+    assert.equal(
+      probeArdiaProfileStorageForNonce({ extensionId: EXT_ID, nonce, env, home: root, platform: "linux" }),
+      false,
+      "a symlinked storage file must not be read",
+    );
+  });
+
+  it("bounds reads to the newest files and the tail of oversized files", () => {
+    const root = makeRoot("bounds");
+    const nonce = uniqueNonce("b");
+    writeStorage(
+      root,
+      "Default",
+      EXT_ID,
+      "000003.log",
+      `${nonce}${"x".repeat(100)}`,
+    );
+    const env = { ARDIA_DATA_DIR: root };
+    const probe = (options = {}) =>
+      probeArdiaProfileStorageForNonce({
+        extensionId: EXT_ID,
+        nonce,
+        env,
+        home: root,
+        platform: "linux",
+        ...options,
+      });
+
+    assert.equal(probe({ maxBytesPerFile: 1024 }), true);
+    assert.equal(
+      probe({ maxBytesPerFile: 32 }),
+      false,
+      "an oversized file is read from the bounded tail, not from the start",
+    );
+    assert.equal(
+      probe({ maxFilesPerDir: 1, roots: [path.join(root, "Chromium")] }),
+      true,
+    );
+
+    const otherRoot = makeRoot("newest");
+    const newer = writeStorage(otherRoot, "Default", EXT_ID, "new.log", "no probe here");
+    const older = writeStorage(otherRoot, "Default", EXT_ID, "old.log", nonce);
+    const olderTime = new Date(Date.now() - 60_000);
+    utimesSync(older, olderTime, olderTime);
+    const newerTime = new Date();
+    utimesSync(newer, newerTime, newerTime);
+    assert.equal(
+      probeArdiaProfileStorageForNonce({
+        extensionId: EXT_ID,
+        nonce,
+        env: { ARDIA_DATA_DIR: otherRoot },
+        home: otherRoot,
+        platform: "linux",
+        maxFilesPerDir: 1,
+      }),
+      false,
+      "only the newest file is scanned when maxFilesPerDir is 1",
+    );
+    assert.equal(
+      probeArdiaProfileStorageForNonce({
+        extensionId: EXT_ID,
+        nonce,
+        env: { ARDIA_DATA_DIR: otherRoot },
+        home: otherRoot,
+        platform: "linux",
+        maxFilesPerDir: 2,
+      }),
+      true,
+    );
   });
 });
 

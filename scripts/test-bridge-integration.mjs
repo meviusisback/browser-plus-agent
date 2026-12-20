@@ -20,7 +20,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "bpa-bridge-integration-"));
@@ -32,6 +33,26 @@ const EXTENSION_ID = "a".repeat(32);
 const OTHER_EXTENSION_ID = "b".repeat(32);
 
 const BROWSER_MARKER = path.join(tmpRoot, "browse-cli-spawned.marker");
+const ARDIA_PROFILE_ROOT = path.join(homeDir, ".local", "share", "ardia-gpui", "Chromium");
+const ARDIA_DEFAULT_STORAGE = path.join(
+  ARDIA_PROFILE_ROOT,
+  "Default",
+  "Local Extension Settings",
+  EXTENSION_ID,
+);
+const ARDIA_PROFILE1_STORAGE = path.join(
+  ARDIA_PROFILE_ROOT,
+  "Profile 1",
+  "Local Extension Settings",
+  EXTENSION_ID,
+);
+const ARDIA_OTHER_EXT_STORAGE = path.join(
+  ARDIA_PROFILE_ROOT,
+  "Default",
+  "Local Extension Settings",
+  OTHER_EXTENSION_ID,
+);
+const newProbeNonce = () => randomBytes(24).toString("hex");
 const ARDIA_LOG = path.join(tmpRoot, "ardia-invocations.jsonl");
 const ARDIA_EXIT2_FLAG = path.join(tmpRoot, "ardia-exit2.flag");
 const ARDIA_MALFORMED_FLAG = path.join(tmpRoot, "ardia-malformed.flag");
@@ -269,6 +290,9 @@ async function chat(agentId, message, requestId) {
 before(async () => {
   mkdirSync(homeDir, { recursive: true });
   mkdirSync(binDir, { recursive: true });
+  mkdirSync(ARDIA_DEFAULT_STORAGE, { recursive: true });
+  mkdirSync(ARDIA_PROFILE1_STORAGE, { recursive: true });
+  mkdirSync(ARDIA_OTHER_EXT_STORAGE, { recursive: true });
   writeBin("claude", FAKE_CLAUDE);
   writeBin("browse", FAKE_BROWSE);
   writeBin("ardia", FAKE_ARDIA);
@@ -283,6 +307,8 @@ before(async () => {
     env: {
       ...process.env,
       HOME: homeDir,
+      XDG_DATA_HOME: path.join(homeDir, ".local", "share"),
+      ARDIA_DATA_DIR: "",
       PORT: String(PORT),
       PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`,
       BPA_BRIDGE_TOKEN_FILE: tokenFile,
@@ -617,6 +643,142 @@ describe("native Ardia CLI provider", () => {
       body: JSON.stringify({ tabId: "tab-it-2" }),
     });
     assert.equal(postForeign.status, 403);
+  });
+});
+
+describe("Ardia browser-context probe", () => {
+  const browserContext = (body, headers = authHeaders()) =>
+    fetch(`http://127.0.0.1:${PORT}/api/ardia/browser-context`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+
+  it("proves inside Ardia from Default and Profile 1 storage, never another extension or absent nonce", async () => {
+    const defaultNonce = newProbeNonce();
+    const profileOneNonce = newProbeNonce();
+    const otherExtensionNonce = newProbeNonce();
+    const absentNonce = newProbeNonce();
+    writeFileSync(
+      path.join(ARDIA_DEFAULT_STORAGE, "000003.log"),
+      `{"__bpaArdiaProbe_${defaultNonce}":${Date.now()}}\n`,
+    );
+    writeFileSync(
+      path.join(ARDIA_PROFILE1_STORAGE, "000005.ldb"),
+      `binary-ish ${profileOneNonce} tail`,
+    );
+    writeFileSync(
+      path.join(ARDIA_OTHER_EXT_STORAGE, "000003.log"),
+      `other extension ${otherExtensionNonce}`,
+    );
+
+    for (const [label, nonce] of [
+      ["Default", defaultNonce],
+      ["Profile 1", profileOneNonce],
+    ]) {
+      const res = await browserContext({ nonce });
+      assert.equal(res.status, 200, label);
+      const body = await res.json();
+      assert.deepEqual(body, { ok: true, insideArdia: true }, label);
+    }
+
+    const absent = await browserContext({ nonce: absentNonce });
+    assert.equal(absent.status, 200);
+    assert.deepEqual(await absent.json(), { ok: true, insideArdia: false });
+
+    const otherExtension = await browserContext({
+      nonce: otherExtensionNonce,
+      extensionId: OTHER_EXTENSION_ID,
+    });
+    assert.equal(otherExtension.status, 200);
+    assert.deepEqual(
+      await otherExtension.json(),
+      { ok: true, insideArdia: false },
+      "a nonce stored under another extension id must not match, even if the body claims that id",
+    );
+  });
+
+  it("validates nonce format and requires the bearer token plus an allowed Origin header", async () => {
+    for (const body of [{}, { nonce: "short" }, { nonce: "x".repeat(129) }, { nonce: "a".repeat(47) + "!" }, { nonce: 42 }]) {
+      const res = await browserContext(body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      const parsed = await res.json();
+      assert.equal(parsed.ok, false);
+      assert.match(parsed.error, /nonce/i);
+    }
+
+    const validNonce = newProbeNonce();
+    const noToken = await fetch(`http://127.0.0.1:${PORT}/api/ardia/browser-context`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: `chrome-extension://${EXTENSION_ID}`,
+      },
+      body: JSON.stringify({ nonce: validNonce }),
+    });
+    assert.equal(noToken.status, 401);
+
+    const wrongOrigin = await browserContext(
+      { nonce: validNonce },
+      { ...authHeaders(), origin: "https://evil.example" },
+    );
+    assert.equal(wrongOrigin.status, 403);
+
+    const otherExtensionOrigin = await browserContext(
+      { nonce: validNonce },
+      { ...authHeaders(), origin: `chrome-extension://${OTHER_EXTENSION_ID}` },
+    );
+    assert.equal(otherExtensionOrigin.status, 403);
+
+    const missingOriginHeaders = {
+      authorization: `Bearer ${TOKEN}`,
+      "content-type": "application/json",
+    };
+    const missingOrigin = await browserContext({ nonce: validNonce }, missingOriginHeaders);
+    assert.equal(missingOrigin.status, 403);
+  });
+
+  it("works while Ardia CLI status is off and when the ardia binary is missing", async () => {
+    const nonce = newProbeNonce();
+    writeFileSync(path.join(ARDIA_DEFAULT_STORAGE, "000004.log"), `probe ${nonce}`);
+
+    writeFileSync(ARDIA_EXIT2_FLAG, "1");
+    try {
+      await waitArdiaForceWindow();
+      const statusRes = await fetch(`http://127.0.0.1:${PORT}/api/ardia/status?refresh=1`, {
+        headers: authHeaders(),
+      });
+      assert.equal(statusRes.status, 200);
+      const statusBody = await statusRes.json();
+      assert.equal(statusBody.ardia.status, "cli-control-off");
+
+      const offRes = await browserContext({ nonce });
+      assert.equal(offRes.status, 200);
+      assert.deepEqual(await offRes.json(), { ok: true, insideArdia: true });
+    } finally {
+      rmSync(ARDIA_EXIT2_FLAG, { force: true });
+    }
+    await waitArdiaForceWindow();
+
+    const ardiaPath = path.join(binDir, "ardia");
+    const parkedPath = path.join(binDir, "ardia.off");
+    renameSync(ardiaPath, parkedPath);
+    try {
+      assert.equal(existsSync(ardiaPath), false);
+      const res = await browserContext({ nonce });
+      assert.equal(res.status, 200);
+      assert.deepEqual(
+        await res.json(),
+        { ok: true, insideArdia: true },
+        "the browser-context probe must not depend on the ardia CLI binary",
+      );
+    } finally {
+      renameSync(parkedPath, ardiaPath);
+    }
+    const restored = await fetch(`http://127.0.0.1:${PORT}/api/ardia/status?refresh=1`, {
+      headers: authHeaders(),
+    });
+    assert.equal((await restored.json()).ardia.status, "ready");
   });
 });
 

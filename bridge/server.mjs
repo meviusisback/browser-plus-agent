@@ -50,11 +50,13 @@ import { createOpenCodeManager, streamOpenCodeServerChat } from "./opencode-clie
 import { createPersistentWorkerPool, makeWorkerConfigKey } from "./persistent-workers.mjs";
 import { CLI_STREAM_MODES, createCliStreamParser } from "./stream-parsers.mjs";
 import {
+  ARDIA_BROWSER_PROBE_NONCE_RE,
   boundedExecAsync,
   createArdiaDiscoverer,
   createFastBrowseDiscoverer,
   createStaleWhileRevalidateCache,
   findArdiaBinary,
+  probeArdiaProfileStorageForNonce,
   terminateBoundedExecChildren,
 } from "./discovery-helpers.mjs";
 
@@ -2408,6 +2410,32 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/api/ardia/browser-context") {
+      // Per-instance proof: the extension page writes a random probe nonce into
+      // its own storage.local, which Chromium persists in the host browser's
+      // profile. Derive the extension id only from the validated Origin header.
+      const requestOrigin = String(req.headers.origin || "");
+      const originMatch = /^chrome-extension:\/\/([a-p]{32})$/.exec(requestOrigin);
+      if (!requestOrigin || !isAllowedOrigin(requestOrigin) || !originMatch) {
+        sendJson(req, res, 403, { ok: false, error: "Forbidden origin." });
+        return;
+      }
+      const body = await readJsonBody(req, { maxBytes: 1024 });
+      const nonce = typeof body.nonce === "string" ? body.nonce : "";
+      if (!ARDIA_BROWSER_PROBE_NONCE_RE.test(nonce)) {
+        sendJson(req, res, 400, { ok: false, error: "Invalid nonce." });
+        return;
+      }
+      const insideArdia = probeArdiaProfileStorageForNonce({
+        extensionId: originMatch[1],
+        nonce,
+        env: process.env,
+        home: HOME,
+      });
+      sendJson(req, res, 200, { ok: true, insideArdia });
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/api/warmup") {
       const body = await readJsonBody(req);
       const status = await warmupAgent(body);
@@ -2504,7 +2532,7 @@ server.listen(PORT, HOST, () => {
     );
   }
   console.log(
-    `Endpoints: GET /api/discover, GET /api/ardia/status, POST /api/ardia/tabs/activate, POST /api/warmup, POST /api/chat, POST /api/browse/configure`,
+    `Endpoints: GET /api/discover, GET /api/ardia/status, POST /api/ardia/tabs/activate, POST /api/ardia/browser-context, POST /api/warmup, POST /api/chat, POST /api/browse/configure`,
   );
   // Background warm discovery cache on bridge startup.
   getDiscovery().catch(() => {});

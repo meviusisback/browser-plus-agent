@@ -5461,12 +5461,13 @@ html[data-theme] .wf-cta-btn:hover:not(:disabled) {
 
 /* --- Ardia browser-control panel ----------------------------------------- */
 
-.browse-pill[hidden],
+#browsePill[hidden],
+#ardiaPill[hidden],
 #ardiaPanel[hidden],
 #ardiaOldBridge[hidden],
 #ardiaSetup[hidden],
 #ardiaTabsSection[hidden] {
-  display: none;
+  display: none !important;
 }
 
 .composer-wrap {
