@@ -21,6 +21,7 @@ import {
   readFileSync,
   readdirSync,
   readSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -46,7 +47,10 @@ import {
 import { ARDIA_PROBE_NONCE_PATTERN } from "../lib/ardia.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "bpa-ardia-unit-"));
+// Resolve symlinked temp ancestors (e.g. macOS /var -> private/var) so positive
+// profile-scan fixtures are built under a canonical path; the scanner rejects
+// symlinked ancestors by design.
+const tmpRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), "bpa-ardia-unit-")));
 
 after(() => {
   rmSync(tmpRoot, { recursive: true, force: true });

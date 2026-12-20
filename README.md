@@ -415,7 +415,10 @@ bridge is reachable again. There is no tab-overlap fallback in production:
 `detectInsideArdia` remains only as a legacy/unit-test helper, so the probe
 path has no tab-overlap fallback and cannot false-positive in non-Ardia browser
 profiles: a non-Ardia browser profile with no marker cannot be treated as inside
-Ardia. The resolved
+Ardia. `ARDIA_DATA_DIR` (and every ancestor of the profile path) must be a
+canonical real directory, not a symlink; on macOS paths under `/tmp` or
+`/var/folders` traverse the `/var -> private/var` symlink and are rejected, so
+set `ARDIA_DATA_DIR` to its realpath. The resolved
 decision is cached per page so periodic polls do not keep writing or probing;
 explicit Refresh/status actions and bridge reconnects re-probe, and stale
 `__bpaArdiaProbe_*` keys are cleaned on page init.

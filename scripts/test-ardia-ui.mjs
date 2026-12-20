@@ -352,12 +352,56 @@ describe("Ardia browser probe helpers", () => {
       { ok: true, insideArdia: false },
       null,
     ]);
-    assert.equal(falseUnavailable.result, false, "the explicit first false is trusted after one retry");
+    assert.equal(
+      falseUnavailable.result,
+      null,
+      "an unavailable retry must not let the first false be trusted",
+    );
     assert.equal(falseUnavailable.calls, 2);
+    assert.equal(falseUnavailable.state.ardiaProbeResolved, false);
+    assert.equal(falseUnavailable.storageLocal.removes.length, 0);
+    assert.equal(falseUnavailable.storageLocal.writes.length, 1);
 
     const nullOnly = await run([null]);
     assert.equal(nullOnly.result, null);
     assert.equal(nullOnly.calls, 1, "unavailable responses are not retried as an explicit false");
+  });
+
+  it("rewrites the probe key before the explicit-false retry if it was removed mid-probe", async () => {
+    const state = {};
+    const storageLocal = makeStorageLocal();
+    const fixedCrypto = { getRandomValues: (bytes) => bytes.fill(8) };
+    let calls = 0;
+    let keyPresentOnRetry = false;
+    let probeKey = "";
+    const fetchJson = async (_url, _timeout, options) => {
+      calls += 1;
+      const { nonce } = JSON.parse(options.body);
+      probeKey = getArdiaProbeStorageKey(nonce);
+      if (calls === 1) {
+        assert.equal(probeKey in storageLocal.data, true);
+        // Simulate another page's cleanup deleting this page's key between POSTs.
+        delete storageLocal.data[probeKey];
+        return { ok: true, insideArdia: false };
+      }
+      keyPresentOnRetry = probeKey in storageLocal.data;
+      return { ok: true, insideArdia: true };
+    };
+    assert.equal(
+      await probeInsideArdiaViaBridge({
+        fetchJson,
+        storageLocal,
+        bridgeUrl: "http://127.0.0.1:4773",
+        state,
+        cryptoImpl: fixedCrypto,
+        sleepImpl: async () => {},
+      }),
+      true,
+    );
+    assert.equal(calls, 2);
+    assert.equal(keyPresentOnRetry, true, "retry must see a rewritten probe key");
+    assert.equal(storageLocal.writes.length, 2, "missing key is rewritten before the retry POST");
+    assert.equal(state.ardiaProbeResolved, true);
   });
 
   it("single-flights concurrent probes for the same page state", async () => {
@@ -391,6 +435,41 @@ describe("Ardia browser probe helpers", () => {
     assert.equal(storageLocal.writes.length, 1);
     resolveFetch({ ok: true, insideArdia: true });
     assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  });
+
+  it("force waits for an in-flight probe and then runs a fresh forced probe", async () => {
+    const state = {};
+    const storageLocal = makeStorageLocal();
+    const fixedCrypto = { getRandomValues: (bytes) => bytes.fill(6) };
+    const resolvers = [];
+    let calls = 0;
+    const fetchJson = () => {
+      calls += 1;
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    };
+    const options = {
+      fetchJson,
+      storageLocal,
+      bridgeUrl: "http://127.0.0.1:4773",
+      state,
+      cryptoImpl: fixedCrypto,
+    };
+    const first = probeInsideArdiaViaBridge(options);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 1);
+    const forced = probeInsideArdiaViaBridge({ ...options, force: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 1, "forced probe must wait for the in-flight probe first");
+    resolvers[0](null);
+    assert.equal(await first, null);
+    for (let i = 0; i < 5 && resolvers.length < 2; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(calls, 2, "forced probe starts a fresh fetch after the in-flight one");
+    resolvers[1]({ ok: true, insideArdia: true });
+    assert.equal(await forced, true);
   });
 
   it("returns null when the endpoint is unavailable or the nonce key cannot be written", async () => {
@@ -476,10 +555,12 @@ describe("Ardia browser probe helpers", () => {
     const oldKey = `${ARDIA_PROBE_KEY_PREFIX}${"o".repeat(48)}`;
     const otherPageKey = `${ARDIA_PROBE_KEY_PREFIX}${"r".repeat(48)}`;
     const keepKey = `${ARDIA_PROBE_KEY_PREFIX}${"k".repeat(48)}`;
+    const malformedKey = `${ARDIA_PROBE_KEY_PREFIX}${"m".repeat(48)}`;
     const storageLocal = makeStorageLocal({
       [oldKey]: now - 3_600_001,
       [otherPageKey]: now - 1000,
       [keepKey]: 1,
+      [malformedKey]: "not-a-timestamp",
       [ARDIA_BROWSER_CONFIRMED_KEY]: now - 1000,
       unrelated: "keep",
     });
@@ -490,10 +571,11 @@ describe("Ardia browser probe helpers", () => {
     assert.equal(ARDIA_BROWSER_CONFIRMED_KEY in storageLocal.data, false);
     assert.equal(await readArdiaBrowserConfirmation({ storageLocal }), false);
 
-    const removed = await cleanupArdiaProbeStorageKeys({ storageLocal, keepKey });
+    const removed = await cleanupArdiaProbeStorageKeys({ storageLocal, keepKey, now: () => now });
     assert.equal(removed, 2);
     assert.equal(oldKey in storageLocal.data, false);
-    assert.equal(otherPageKey in storageLocal.data, false);
+    assert.equal(malformedKey in storageLocal.data, false);
+    assert.equal(otherPageKey in storageLocal.data, true, "fresh other-page keys are preserved");
     assert.equal(keepKey in storageLocal.data, true);
     assert.equal("unrelated" in storageLocal.data, true);
   });
@@ -629,6 +711,69 @@ describe("Ardia browser probe helpers", () => {
       assert.equal(await detectInsideArdiaForPage(options), false);
       assert.equal(calls, 2, "unresolved page retries on later refreshes");
       assert.equal(storageLocal.writes.length, 1, "retry must not rewrite the probe key");
+    }
+
+    // Explicit false then unavailable retry preserves the marker and resolves via marker.
+    {
+      const state = {};
+      const storageLocal = makeStorageLocal({ [ARDIA_BROWSER_CONFIRMED_KEY]: 777 });
+      let calls = 0;
+      const fetchJson = async () => {
+        calls += 1;
+        return calls === 1 ? { ok: true, insideArdia: false } : null;
+      };
+      assert.equal(
+        await detectInsideArdiaForPage({
+          fetchJson,
+          storageLocal,
+          bridgeUrl: "http://127.0.0.1:4773",
+          state,
+          cryptoImpl: fixedCrypto,
+          sleepImpl: async () => {},
+        }),
+        true,
+        "unavailable retry must preserve the persisted marker",
+      );
+      assert.equal(calls, 2);
+      assert.equal(storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY], 777);
+      assert.equal(state.ardiaDetectionSettled, true);
+    }
+
+    // Forced page detection waits for the in-flight detection and starts fresh.
+    {
+      const state = {};
+      const storageLocal = makeStorageLocal();
+      const resolvers = [];
+      let calls = 0;
+      const fetchJson = () => {
+        calls += 1;
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      };
+      const opts = {
+        fetchJson,
+        storageLocal,
+        bridgeUrl: "http://127.0.0.1:4773",
+        state,
+        cryptoImpl: fixedCrypto,
+        sleepImpl: async () => {},
+      };
+      const first = detectInsideArdiaForPage(opts);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(calls, 1);
+      const forced = detectInsideArdiaForPage({ ...opts, force: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(calls, 1, "forced detection must wait for the in-flight detection first");
+      resolvers[0](null);
+      assert.equal(await first, false);
+      for (let i = 0; i < 5 && resolvers.length < 2; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.equal(calls, 2);
+      resolvers[1]({ ok: true, insideArdia: true });
+      assert.equal(await forced, true);
+      assert.equal(storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY] > 0, true);
     }
 
     // Explicit false after marker true and force re-probe clears marker.

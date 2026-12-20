@@ -970,7 +970,14 @@ const defaultArdiaProbeFs = {
 /**
  * Ardia data roots that can contain the Chromium profile used by its extension
  * storage. ARDIA_DATA_DIR is terminal (only `<ARDIA_DATA_DIR>/Chromium` is used).
- * macOS also gets the conventional Application Support location.
+ * macOS also gets the conventional Application Support location, preferred
+ * before XDG.
+ *
+ * Contract: `ARDIA_DATA_DIR` and every ancestor up to the filesystem root must
+ * be real directories, not symlinks. `probeArdiaProfileStorageForNonce` rejects
+ * symlinked ancestors by design, so callers/tests on macOS must pass a canonical
+ * path (e.g. `realpath` of a `/tmp` or `/var/folders` location; `/var` is a
+ * symlink to `private/var`).
  */
 export function resolveArdiaChromiumRoots({
   env = process.env,
