@@ -1702,7 +1702,7 @@ function bindShortcutKeys() {
   document.addEventListener("keydown", onGlobalShortcutKeydown, true);
   // Entering the Side Panel with the keyboard (e.g. Shift+F6 in Ardia) should
   // land in the composer instead of on whatever control was focused last.
-  window.addEventListener("focus", () => requestAnimationFrame(onPanelWindowFocus));
+  window.addEventListener("focus", () => setTimeout(onPanelWindowFocus, 0));
 }
 
 function hasOpenPopover() {
