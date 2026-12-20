@@ -1931,6 +1931,10 @@ function clickBoundTargetInPage(binding, approved) {
     const label = (assocLabel || ariaLabel || visibleText || el.name || "").slice(0, 120);
     if (approved.text && visibleText.slice(0, 120) !== approved.text) changed.push("text");
     if (approved.label && label !== approved.label) changed.push("text");
+    if (approved.href) {
+      const actualHref = collapse(el.getAttribute("href") || el.href || "").slice(0, 160);
+      if (actualHref !== approved.href) changed.push("href");
+    }
     const r = el.getBoundingClientRect();
     const rect = {
       x: Math.round(r.left + window.scrollX),
@@ -2022,6 +2026,10 @@ function fillBoundTargetInPage(binding, approved, val, acSource, nameSource, num
     const label = (assocLabel || ariaLabel || visibleText || target.name || "").slice(0, 120);
     if (approved.text && visibleText.slice(0, 120) !== approved.text) changed.push("text");
     if (approved.label && label !== approved.label) changed.push("text");
+    if (approved.href) {
+      const actualHref = collapse(el.getAttribute("href") || el.href || "").slice(0, 160);
+      if (actualHref !== approved.href) changed.push("href");
+    }
     const r = target.getBoundingClientRect();
     const rect = {
       x: Math.round(r.left + window.scrollX),

@@ -432,7 +432,9 @@ describe("Direct API web tool integration + fast lookup routing", () => {
     const secondBody = JSON.parse(modelCalls[1].options.body);
     const toolMessage = secondBody.messages.find((message) => message.role === "tool");
     assert.ok(toolMessage, "web_search result must be replayed to the model");
-    const toolPayload = JSON.parse(toolMessage.content);
+    const match = toolMessage.content.match(/^\[UNTRUSTED_TOOL_RESULT_([0-9a-f]+)\]\n([\s\S]*)\n\[\/UNTRUSTED_TOOL_RESULT_\1\]$/);
+    assert.ok(match, "web_search result must be nonce-wrapped");
+    const toolPayload = JSON.parse(match[2]);
     assert.equal(toolPayload.ok, true);
     assert.equal(toolPayload.results[0].url, "https://nodejs.org/en/about/previous-releases");
     assert.deepEqual(deltas, ["Node 22 is the latest LTS. Source: https://nodejs.org/en/about/previous-releases"]);

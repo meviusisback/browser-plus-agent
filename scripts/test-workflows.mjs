@@ -600,7 +600,10 @@ describe("workflow data model & sanitization (lib/workflows.js)", () => {
     assert.equal(raw.workflows.length, 1);
 
     const imported = parseImportedWorkflows(exported);
-    assert.deepEqual(imported, sanitizeWorkflowList(workflows));
+    const expected = sanitizeWorkflowList(workflows);
+    expected[0].settings.confirmBrowserSteps = true;
+    expected[0].settings.includeProfile = false;
+    assert.deepEqual(imported, expected);
     assert.equal(imported[0].id, "wf-roundtrip");
     assert.equal(imported[0].steps[0].config.url, "{{targetUrl}}");
   });
@@ -735,6 +738,7 @@ describe("workflow execution engine (lib/workflow-runner.js)", () => {
         snapshot.outputs.injected = "mutated";
         if (snapshot.pauseInfo) snapshot.pauseInfo.message = "mutated";
       },
+      confirmBrowserStep: async () => ({ allowed: true }),
     });
 
     const wf = workflow(
@@ -853,6 +857,7 @@ describe("workflow execution engine (lib/workflow-runner.js)", () => {
         }
         throw new Error(`Unexpected tool ${req.tool}`);
       },
+      confirmBrowserStep: async () => ({ allowed: true }),
     });
 
     const wf = workflow("Untrusted", [
@@ -900,6 +905,7 @@ describe("workflow execution engine (lib/workflow-runner.js)", () => {
         toolCalls.push(req);
         return { ok: true, clicked: req.args.text || "element" };
       },
+      confirmBrowserStep: async () => ({ allowed: true }),
     });
 
     const wf = workflow("Disabled", [
@@ -1173,6 +1179,7 @@ describe("workflow execution engine (lib/workflow-runner.js)", () => {
         agentCalls.push(req);
         return "never";
       },
+      confirmBrowserStep: async () => ({ allowed: true }),
     });
 
     const wf = workflow("Stop Policy", [
@@ -1198,6 +1205,7 @@ describe("workflow execution engine (lib/workflow-runner.js)", () => {
         agentCalls.push(req);
         return "AGENT OK";
       },
+      confirmBrowserStep: async () => ({ allowed: true }),
     });
 
     const wf = workflow(
@@ -1225,6 +1233,7 @@ describe("workflow execution engine (lib/workflow-runner.js)", () => {
     const continueRunner = createWorkflowRunner({
       runBrowserTool: async () => ({ ok: false, error: "Click failed" }),
       runAgentStep: async () => "AGENT OK",
+      confirmBrowserStep: async () => ({ allowed: true }),
     });
     const continueWf = workflow(
       "Override Continue",
@@ -1248,6 +1257,7 @@ describe("workflow execution engine (lib/workflow-runner.js)", () => {
         agentCalled = true;
         return "never";
       },
+      confirmBrowserStep: async () => ({ allowed: true }),
     });
     const stopWf = workflow(
       "Override Stop",
