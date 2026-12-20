@@ -944,6 +944,10 @@ textarea.input {
   scroll-margin-top: 16px;
 }
 
+.ardia-provider-block[hidden] {
+  display: none !important;
+}
+
 .ardia-provider-field {
   display: flex;
   flex-direction: column;

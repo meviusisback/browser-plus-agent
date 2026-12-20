@@ -32,8 +32,9 @@ import {
   BROWSER_CONTROL_AUTO_DESCRIPTION,
   BROWSER_CONTROL_PROVIDER_LABELS,
   classifyArdiaStatusResponse,
+  cleanupArdiaProbeStorageKeys,
   copyTextWithFallback,
-  detectInsideArdia,
+  detectInsideArdiaForPage,
   formatDetectedEnvironment,
   getActiveArdiaTabId,
   getArdiaStatusView,
@@ -42,6 +43,7 @@ import {
   getProviderSnippetName,
   normalizeBrowserControlProvider,
   resolveEffectiveBrowserControlProvider,
+  shouldShowArdiaUi,
 } from "./lib/ardia.js";
 
 const BRIDGE_ONBOARDING_DISMISSED_KEY = "bridgeOnboardingDismissed";
@@ -176,6 +178,7 @@ const ui = {
   browseActionStatus: document.getElementById("browseActionStatus"),
   browseGuide: document.getElementById("browseGuide"),
   // Ardia native CLI provider
+  ardiaProvider: document.getElementById("ardia-provider"),
   chkArdiaCliBadge: document.getElementById("chkArdiaCliBadge"),
   chkArdiaCliDetail: document.getElementById("chkArdiaCliDetail"),
   chkArdiaCtlBadge: document.getElementById("chkArdiaCtlBadge"),
@@ -264,6 +267,16 @@ let bridgeOnline = false;
 let ardiaBridgeOld = false;
 let currentArdiaStatus = null;
 let insideArdia = false;
+const ardiaProbeState = {
+  ardiaProbeNonce: "",
+  ardiaProbeWritten: false,
+  ardiaProbeResolved: false,
+  ardiaProbeCachedResult: null,
+  ardiaProbeInFlight: null,
+  ardiaDetectionSettled: false,
+  ardiaDetectionInFlight: null,
+  insideArdia: false,
+};
 
 init();
 
@@ -281,6 +294,7 @@ async function init() {
     apiKeys = local[API_KEYS_KEY] || {};
     bridgeToken = String(local[BRIDGE_TOKEN_KEY] || "").trim();
     userProfile = { ...PROFILE_DEFAULTS, ...(local[USER_PROFILE_KEY] || {}) };
+    await cleanupArdiaProbeStorageKeys({ storageLocal: chrome.storage?.local });
     const isOnboardingParam = new URLSearchParams(location.search).get("onboarding") === "1";
     const dismissed = Boolean(local[BRIDGE_ONBOARDING_DISMISSED_KEY]);
     setOnboardingVisible(isOnboardingParam || !dismissed);
@@ -372,6 +386,7 @@ function getEffectiveProviderForUi() {
 }
 
 function renderProviderControls() {
+  if (ui.ardiaProvider) ui.ardiaProvider.hidden = !shouldShowArdiaUi(insideArdia);
   const preference = normalizeBrowserControlProvider(settings.browserControlProvider);
   if (ui.browserControlProvider && ui.browserControlProvider.value !== preference) {
     ui.browserControlProvider.value = preference;
@@ -390,15 +405,14 @@ function renderProviderControls() {
   ui.browserControlProviderDetail.textContent = `Effective provider: ${effectiveLabel} · ${envLabel}${preference === "auto" ? ` · Auto = ${BROWSER_CONTROL_AUTO_DESCRIPTION}` : ""}`;
 }
 
-async function updateProviderEnvironment() {
-  let tabs = [];
-  try {
-    const queried = await chrome.tabs.query({});
-    tabs = Array.isArray(queried) ? queried : [];
-  } catch {
-    tabs = [];
-  }
-  insideArdia = detectInsideArdia({ browserTabs: tabs, ardiaStatus: currentArdiaStatus });
+async function updateProviderEnvironment({ force = false } = {}) {
+  insideArdia = await detectInsideArdiaForPage({
+    fetchJson: fetchBridgeJson,
+    storageLocal: chrome.storage?.local,
+    bridgeUrl: getSavedBridgeBaseUrl(),
+    state: ardiaProbeState,
+    force,
+  });
   renderProviderControls();
 }
 
@@ -992,7 +1006,7 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
     bridgeOnline = true;
     ardiaBridgeOld = !Object.prototype.hasOwnProperty.call(bridgeData, "ardia");
     currentArdiaStatus = bridgeData.ardia || null;
-    await updateProviderEnvironment();
+    await updateProviderEnvironment({ force: true });
     renderArdiaHealth(currentArdiaStatus, true, { oldBridge: ardiaBridgeOld });
 
     setStatus(
@@ -1094,7 +1108,7 @@ async function scanAndAutoConfigure({ autoSave = false } = {}) {
     ardiaBridgeOld = false;
     currentArdiaStatus = null;
     renderArdiaHealth(null, false);
-    await updateProviderEnvironment();
+    await updateProviderEnvironment({ force: true });
 
     setStatus(
       ui.scanStatus,
@@ -1378,6 +1392,7 @@ function getSavedBridgeBaseUrl() {
 function renderArdiaHealth(ardia, hasBridge, { oldBridge = false } = {}) {
   if (!ui.chkArdiaCliBadge || !ui.chkArdiaCtlBadge) return;
   currentArdiaStatus = hasBridge ? ardia || null : null;
+  if (ui.ardiaProvider) ui.ardiaProvider.hidden = !shouldShowArdiaUi(insideArdia);
   const ready = Boolean(hasBridge && !oldBridge && ardia?.status === "ready");
   if (ui.focusArdiaTabBtn) ui.focusArdiaTabBtn.disabled = !ready || !getActiveArdiaTabId(ardia);
 
@@ -1478,7 +1493,7 @@ function renderArdiaHealth(ardia, hasBridge, { oldBridge = false } = {}) {
   }
 
   if (ui.ardiaGuide) ui.ardiaGuide.open = view.state !== "ready";
-  const showSetup = ["cli-control-off", "not-installed", "error"].includes(view.state);
+  const showSetup = Boolean(view.showSetup);
   if (ui.ardiaSetupBox) ui.ardiaSetupBox.hidden = !showSetup;
   if (ui.ardiaSetupLine) {
     ui.ardiaSetupLine.textContent = showSetup
@@ -1511,7 +1526,7 @@ async function onRefreshArdia() {
     bridgeOnline = true;
     ardiaBridgeOld = false;
     currentArdiaStatus = outcome.ardia;
-    await updateProviderEnvironment();
+    await updateProviderEnvironment({ force: true });
     renderArdiaHealth(outcome.ardia, true, { oldBridge: false });
     if (outcome.ardia.status === "ready") {
       setStatus(ui.ardiaActionStatus, outcome.ardia.message || "Ardia status refreshed.", "success");
@@ -1521,7 +1536,7 @@ async function onRefreshArdia() {
     }
   } else if (outcome.kind === "old-bridge") {
     renderArdiaHealth(null, true, { oldBridge: true });
-    await updateProviderEnvironment();
+    await updateProviderEnvironment({ force: true });
   } else if (outcome.kind === "unauthorized") {
     setStatus(
       ui.ardiaActionStatus,
@@ -1538,7 +1553,7 @@ async function onRefreshArdia() {
     setStatus(ui.ardiaActionStatus, outcome.error, "error");
   } else {
     renderArdiaHealth(null, false);
-    await updateProviderEnvironment();
+    await updateProviderEnvironment({ force: true });
     setStatus(
       ui.ardiaActionStatus,
       "Could not reach the bridge. Start or restart the bridge service, then Refresh Ardia status.",

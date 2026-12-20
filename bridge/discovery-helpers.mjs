@@ -13,9 +13,22 @@
  */
 
 import { spawn } from "node:child_process";
-import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  readSync,
+  statSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ARDIA_PROBE_NONCE_PATTERN, isValidArdiaProbeNonce } from "../lib/ardia.js";
 
 export const DEFAULT_RELAY_URL = "http://127.0.0.1:19988/extension/status";
 export const DEFAULT_SETUP_TTL_MS = 5 * 60 * 1000;
@@ -936,6 +949,232 @@ export const DEFAULT_ARDIA_ACTIVATE_TIMEOUT_MS = 5_000;
 export const ARDIA_CLI_CONTROL_TOGGLE = "Let the ardia command control Ardia";
 export const ARDIA_SETUP_HINT = `Open Ardia → Settings and enable "${ARDIA_CLI_CONTROL_TOGGLE}".`;
 export const ARDIA_CLI_CONTROL_OFF_MESSAGE = `Ardia CLI control is off or Ardia is unreachable. ${ARDIA_SETUP_HINT}`;
+
+export { ARDIA_PROBE_NONCE_PATTERN, isValidArdiaProbeNonce };
+export const ARDIA_BROWSER_PROBE_NONCE_RE = ARDIA_PROBE_NONCE_PATTERN;
+export const ARDIA_EXTENSION_ID_RE = /^[a-p]{32}$/;
+const ARDIA_PROFILE_DIR_RE = /^(?:Default|Profile \d+)$/;
+const DEFAULT_ARDIA_PROBE_MAX_FILES = 16;
+const DEFAULT_ARDIA_PROBE_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_ARDIA_PROBE_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+
+const defaultArdiaProbeFs = {
+  lstatSync,
+  readdirSync,
+  openSync,
+  fstatSync,
+  readSync,
+  closeSync,
+};
+
+/**
+ * Ardia data roots that can contain the Chromium profile used by its extension
+ * storage. ARDIA_DATA_DIR is terminal (only `<ARDIA_DATA_DIR>/Chromium` is used).
+ * macOS also gets the conventional Application Support location, preferred
+ * before XDG.
+ *
+ * Contract: `ARDIA_DATA_DIR` and every ancestor up to the filesystem root must
+ * be real directories, not symlinks. `probeArdiaProfileStorageForNonce` rejects
+ * symlinked ancestors by design, so callers/tests on macOS must pass a canonical
+ * path (e.g. `realpath` of a `/tmp` or `/var/folders` location; `/var` is a
+ * symlink to `private/var`).
+ */
+export function resolveArdiaChromiumRoots({
+  env = process.env,
+  home = os.homedir(),
+  platform = process.platform,
+} = {}) {
+  const explicit = String(env.ARDIA_DATA_DIR ?? "").trim();
+  if (explicit) return [path.join(explicit, "Chromium")];
+  const xdgDataHome = String(env.XDG_DATA_HOME ?? "").trim() || path.join(home, ".local", "share");
+  const roots = [];
+  if (platform === "darwin") {
+    // Prefer the conventional macOS Application Support location over XDG.
+    roots.push(path.join(home, "Library", "Application Support", "ardia-gpui", "Chromium"));
+  }
+  roots.push(path.join(xdgDataHome, "ardia-gpui", "Chromium"));
+  return Array.from(new Set(roots));
+}
+
+function isNoFollowDirectory(fsImpl, target) {
+  try {
+    const stats = fsImpl.lstatSync(target);
+    return Boolean(stats && stats.isDirectory() && !stats.isSymbolicLink?.());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate that every path component from the filesystem root to `target`
+ * exists, is not a symbolic link, and that intermediate components are
+ * directories and the final component is a directory. This rejects ancestor
+ * symlinks (for example ~/.local/share or ARDIA_DATA_DIR parents) before any
+ * profile data is read.
+ */
+function isNoFollowDirectoryChain(fsImpl, target) {
+  if (typeof target !== "string" || !target) return false;
+  const resolved = path.resolve(target);
+  const parsed = path.parse(resolved);
+  let current = parsed.root;
+  if (!current) return false;
+  try {
+    const rootStats = fsImpl.lstatSync(current);
+    if (!rootStats || !rootStats.isDirectory() || rootStats.isSymbolicLink?.()) return false;
+  } catch {
+    return false;
+  }
+  const segments = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  for (let index = 0; index < segments.length; index += 1) {
+    current = path.join(current, segments[index]);
+    let stats;
+    try {
+      stats = fsImpl.lstatSync(current);
+    } catch {
+      return false;
+    }
+    if (!stats || stats.isSymbolicLink?.()) return false;
+    if (index === segments.length - 1) {
+      if (!stats.isDirectory()) return false;
+    } else if (!stats.isDirectory()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function listArdiaProfileDirs(fsImpl, chromiumRoot) {
+  let names = [];
+  try {
+    names = fsImpl.readdirSync(chromiumRoot);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => typeof name === "string" && ARDIA_PROFILE_DIR_RE.test(name))
+    .sort((a, b) => (a === "Default" ? -1 : b === "Default" ? 1 : a.localeCompare(b, "en", { numeric: true })))
+    .filter((name) => isNoFollowDirectory(fsImpl, path.join(chromiumRoot, name)));
+}
+
+function readBoundedRegularFile(fsImpl, filePath, maxBytes) {
+  if (maxBytes <= 0) return null;
+  const constants = fsImpl.constants?.O_RDONLY !== undefined ? fsImpl.constants : fsConstants;
+  // O_NONBLOCK prevents a FIFO race from blocking the event loop before fstat;
+  // O_NOFOLLOW rejects a final-component symlink swap on POSIX. On Windows both
+  // constants are unavailable (0), so the pre-open lstat and post-open fstat
+  // regular-file checks are the fallback protection.
+  const openFlags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0);
+  let fd = -1;
+  try {
+    fd = fsImpl.openSync(filePath, openFlags);
+    const stats = fsImpl.fstatSync(fd);
+    if (!stats || !stats.isFile()) return null;
+    const size = Number(stats.size) || 0;
+    const length = Math.min(size, maxBytes);
+    if (length <= 0) return Buffer.alloc(0);
+    const start = size - length;
+    const buffer = Buffer.allocUnsafe(length);
+    let offset = 0;
+    while (offset < length) {
+      const read = fsImpl.readSync(fd, buffer, offset, length - offset, start + offset);
+      if (!read) break;
+      offset += read;
+    }
+    return offset === length ? buffer : buffer.subarray(0, offset);
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fsImpl.closeSync(fd);
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+}
+
+/**
+ * Scan the Ardia Chromium profile storage for an extension-page probe nonce.
+ * Only regular files under fixed profile dirs and the validated extension id
+ * are read; symlinks are skipped and bytes are capped (newest files first,
+ * bounded tail when a file is larger than maxBytesPerFile).
+ */
+export function probeArdiaProfileStorageForNonce({
+  extensionId,
+  nonce,
+  env = process.env,
+  home = os.homedir(),
+  platform = process.platform,
+  roots = null,
+  fsImpl = defaultArdiaProbeFs,
+  maxFilesPerDir = DEFAULT_ARDIA_PROBE_MAX_FILES,
+  maxBytesPerFile = DEFAULT_ARDIA_PROBE_MAX_FILE_BYTES,
+  maxTotalBytes = DEFAULT_ARDIA_PROBE_MAX_TOTAL_BYTES,
+} = {}) {
+  const id = typeof extensionId === "string" ? extensionId : "";
+  const probe = typeof nonce === "string" ? nonce : "";
+  if (!ARDIA_EXTENSION_ID_RE.test(id)) return false;
+  if (!isValidArdiaProbeNonce(probe)) return false;
+
+  const search = Buffer.from(probe, "utf8");
+  const candidateRoots = Array.isArray(roots)
+    ? roots
+    : resolveArdiaChromiumRoots({ env, home, platform });
+  const fileLimit = Math.max(1, Number(maxFilesPerDir) || DEFAULT_ARDIA_PROBE_MAX_FILES);
+  const fileBytes = Math.max(1, Number(maxBytesPerFile) || DEFAULT_ARDIA_PROBE_MAX_FILE_BYTES);
+  const profileBudget = Math.max(1, Number(maxTotalBytes) || DEFAULT_ARDIA_PROBE_MAX_TOTAL_BYTES);
+
+  for (const root of candidateRoots) {
+    if (typeof root !== "string" || !isNoFollowDirectoryChain(fsImpl, root)) continue;
+    for (const profileName of listArdiaProfileDirs(fsImpl, root)) {
+      // Give every root/profile its own byte budget so an exhausted Default
+      // profile cannot starve Profile 1 or a later macOS/XDG root.
+      let remainingTotal = profileBudget;
+      const storageRoot = path.join(root, profileName, "Local Extension Settings");
+      if (!isNoFollowDirectory(fsImpl, storageRoot)) continue;
+      const extensionDir = path.join(storageRoot, id);
+      if (!isNoFollowDirectory(fsImpl, extensionDir)) continue;
+
+      let entries = [];
+      try {
+        entries = fsImpl.readdirSync(extensionDir);
+      } catch {
+        continue;
+      }
+      const files = [];
+      for (const name of entries) {
+        if (typeof name !== "string" || !name) continue;
+        const filePath = path.join(extensionDir, name);
+        let stats;
+        try {
+          stats = fsImpl.lstatSync(filePath);
+        } catch {
+          continue;
+        }
+        if (!stats || !stats.isFile() || stats.isSymbolicLink?.()) continue;
+        files.push({
+          filePath,
+          mtimeMs: Number(stats.mtimeMs) || 0,
+          size: Number(stats.size) || 0,
+        });
+      }
+      files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const file of files.slice(0, fileLimit)) {
+        if (remainingTotal <= 0) break;
+        const cap = Math.min(fileBytes, remainingTotal);
+        const data = readBoundedRegularFile(fsImpl, file.filePath, cap);
+        if (!data || data.length === 0) continue;
+        remainingTotal -= data.length;
+        if (data.indexOf(search) !== -1) return true;
+      }
+    }
+  }
+  return false;
+}
 
 export const ARDIA_TAB_ID_PATTERN = /^tab-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 

@@ -38,14 +38,30 @@ import {
 } from "../lib/config.js";
 import { PENDING_SCREENSHOT_KEY } from "../lib/screenshot.js";
 import {
+  ARDIA_AGENT_SNIPPET,
+  ARDIA_BROWSER_CONFIRMED_KEY,
+  ARDIA_OLD_BRIDGE_MESSAGE,
+  ARDIA_OLD_BRIDGE_RESTART_HINT,
   ARDIA_PROMPT_INSTRUCTION,
+  ARDIA_QUICK_COMMANDS_TEXT,
+  ARDIA_SETUP_GUIDANCE_LINE,
+  BROWSER_CONTROL_AUTO_DESCRIPTION,
   BROWSER_CONTROL_PROVIDER_LABELS,
+  OPENCODE_BROWSE_AGENT_SNIPPET,
   buildPromptWithProviderInstruction,
   classifyArdiaStatusResponse,
+  detectInsideArdiaForPage,
+  formatDetectedEnvironment,
   getActiveArdiaTabId,
+  getArdiaProbeStorageKey,
+  getArdiaStatusView,
+  getProviderAgentSnippet,
+  getProviderSnippetButtonLabel,
   normalizeBrowserControlProvider,
   resolveEffectiveBrowserControlProvider,
   shouldIncludeOpenCodeMcpHint,
+  shouldShowArdiaUi,
+  shouldShowBrowseChip,
 } from "../lib/ardia.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1143,6 +1159,13 @@ describe("round-1 provider wiring and bridge calls", () => {
         attachTab: true,
         activeTab: { url: "https://docs.example.test/a", title: "Docs", tabId: 1 },
       }),
+      makeSidebarState({
+        provider: "ardia",
+        insideArdia: false,
+        ardiaStatus: { status: "ready" },
+        attachTab: true,
+        activeTab: { url: "https://docs.example.test/a", title: "Docs", tabId: 1 },
+      }),
     ]) {
       const build = buildOutboundPrompt(state);
       const outbound = await build("Summarize this page", "opencode", {
@@ -1156,6 +1179,71 @@ describe("round-1 provider wiring and bridge calls", () => {
       assert.match(outbound, /\[Browser: Use the "browse" MCP tools/);
       assert.ok(outbound.endsWith("Summarize this page"));
     }
+  });
+
+  it("never injects the Ardia CLI instruction outside Ardia, even with a stored ardia preference and overlapping CLI tabs", async () => {
+    for (const ardiaStatus of [
+      { status: "ready" },
+      {
+        status: "ready",
+        tabs: [{ id: "tab-1", url: "https://docs.example.test/a", title: "Docs", active: true }],
+      },
+      { status: "cli-control-off" },
+    ]) {
+      const state = makeSidebarState({
+        provider: "ardia",
+        insideArdia: false,
+        ardiaStatus,
+        attachTab: true,
+        activeTab: { url: "https://docs.example.test/a", title: "Docs", tabId: 1 },
+      });
+      const outbound = await buildOutboundPrompt(state)("Summarize this page", "opencode", {
+        attachTab: true,
+        includeProfile: false,
+        skipPageSnapshot: true,
+      });
+      assert.ok(!outbound.includes(ARDIA_PROMPT_INSTRUCTION));
+      assert.ok(!outbound.includes("[Browser Control: Ardia CLI]"));
+      assert.match(outbound, /\[Browser: Use the "browse" MCP tools/);
+    }
+  });
+
+  it("C3: an unavailable probe with ready CLI status, overlapping tabs, and no marker stays hidden and sends no Ardia prompt", async () => {
+    const storageLocal = makeArdiaStorage();
+    const probeState = {};
+    const inside = await detectInsideArdiaForPage({
+      fetchJson: async () => ({ ok: false, error: "Not found", httpStatus: 404 }),
+      storageLocal,
+      bridgeUrl: "http://127.0.0.1:4773",
+      state: probeState,
+      cryptoImpl: { getRandomValues: (bytes) => bytes.fill(2) },
+      sleepImpl: async () => {},
+    });
+    assert.equal(inside, false);
+    assert.equal(ARDIA_BROWSER_CONFIRMED_KEY in storageLocal.data, false);
+
+    const state = makeSidebarState({
+      provider: "ardia",
+      insideArdia: inside,
+      ardiaStatus: {
+        status: "ready",
+        installed: true,
+        tabs: [
+          { id: "tab-1", url: "https://docs.example.test/a", title: "Docs", active: true },
+          { id: "tab-2", url: "https://news.example.test/b", title: "Docs 2", active: false },
+        ],
+      },
+      attachTab: true,
+      activeTab: { url: "https://docs.example.test/a", title: "Docs", tabId: 1 },
+    });
+    const outbound = await buildOutboundPrompt(state)("Summarize this page", "opencode", {
+      attachTab: true,
+      includeProfile: false,
+      skipPageSnapshot: true,
+    });
+    assert.ok(!outbound.includes(ARDIA_PROMPT_INSTRUCTION));
+    assert.ok(!outbound.includes("[Browser Control: Ardia CLI]"));
+    assert.match(outbound, /\[Browser: Use the "browse" MCP tools/);
   });
 
   it("C9: direct-API/Ollama/llama.cpp agents never receive the Ardia CLI instruction under effective Ardia", async () => {
@@ -1236,5 +1324,693 @@ describe("round-1 provider wiring and bridge calls", () => {
     })("Summarize this page", "opencode", { attachTab: true, includeProfile: false, skipPageSnapshot: false });
     assert.equal(sends, 1, "non-quick prompts still extract opted-in page context");
     assert.ok(normalOutbound.includes("PAGE"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ardia UI visibility (outside vs inside Ardia) and Browse chip
+// ---------------------------------------------------------------------------
+
+function makeEl(overrides = {}) {
+  const classes = new Set();
+  const attrs = new Map();
+  return {
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    value: "",
+    dataset: {},
+    classList: {
+      add: (...names) => names.forEach((name) => classes.add(name)),
+      remove: (...names) => names.forEach((name) => classes.delete(name)),
+      contains: (name) => classes.has(name),
+      toggle: (name, force) => {
+        if (force === undefined ? !classes.has(name) : force) classes.add(name);
+        else classes.delete(name);
+      },
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    removeAttribute(name) {
+      attrs.delete(name);
+    },
+    ...overrides,
+  };
+}
+
+function makeSidepanelUi() {
+  return {
+    browsePill: makeEl({ hidden: true }),
+    ardiaPill: makeEl({ hidden: true }),
+    ardiaPanel: makeEl({ hidden: true }),
+    ardiaPanelStatus: makeEl(),
+    ardiaEffectiveProvider: makeEl(),
+    ardiaDetectedEnv: makeEl(),
+    ardiaProviderSelect: makeEl({ value: "auto" }),
+    ardiaProviderHint: makeEl(),
+    ardiaRefreshBtn: makeEl(),
+    ardiaFocusActiveBtn: makeEl(),
+    ardiaOldBridge: makeEl({ hidden: true }),
+    ardiaOldBridgeMessage: makeEl(),
+    ardiaOldBridgeHint: makeEl(),
+    ardiaSetup: makeEl({ hidden: true }),
+    ardiaSetupMessage: makeEl(),
+    ardiaTabsSection: makeEl({ hidden: true }),
+    ardiaTabsList: makeEl(),
+    ardiaCopySnippetBtn: makeEl(),
+    ardiaCopyCommandsBtn: makeEl(),
+    ardiaSnippetText: makeEl(),
+    ardiaCommandsText: makeEl(),
+    ardiaCopyFeedback: makeEl(),
+  };
+}
+
+function makeArdiaStorage(initial = {}) {
+  const data = { ...initial };
+  const writes = [];
+  const removes = [];
+  return {
+    data,
+    writes,
+    removes,
+    async get(key) {
+      if (key === null || key === undefined) return { ...data };
+      if (Array.isArray(key)) {
+        const out = {};
+        for (const k of key) if (k in data) out[k] = data[k];
+        return out;
+      }
+      if (typeof key === "string") return key in data ? { [key]: data[key] } : {};
+      return {};
+    },
+    async set(patch) {
+      writes.push(patch);
+      Object.assign(data, patch);
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) {
+        removes.push(k);
+        delete data[k];
+      }
+    },
+  };
+}
+
+describe("Ardia UI visibility outside vs inside Ardia", () => {
+  const READY_STATUS = {
+    status: "ready",
+    installed: true,
+    tabCount: 1,
+    tabs: [{ id: "tab-1", url: "https://docs.example.test/a", title: "Docs", active: true }],
+  };
+  const CLI_OFF_STATUS = {
+    status: "cli-control-off",
+    installed: true,
+    message: "Ardia CLI control is off.",
+    nextStep: ARDIA_SETUP_GUIDANCE_LINE,
+  };
+
+  it("hides the Side Panel Ardia pill and panel outside Ardia and resets aria-expanded", () => {
+    const ui = makeSidepanelUi();
+    ui.ardiaPanel.hidden = false;
+    ui.ardiaPill.setAttribute("aria-expanded", "true");
+    const state = {
+      insideArdia: false,
+      ardiaStatus: READY_STATUS,
+      ardiaBridgeStale: false,
+      bridgeOnline: true,
+      effectiveBrowserProvider: "opencode",
+    };
+    const { renderArdiaPill, renderArdiaPanel } = loadFunctions(
+      SIDEPANEL,
+      ["renderArdiaPill", "renderArdiaPanel"],
+      {
+        ui,
+        state,
+        getArdiaStatusView,
+        shouldShowArdiaUi,
+        getCurrentEffectiveBrowserProvider: () => "opencode",
+        renderArdiaTabRows: () => {},
+        getProviderAgentSnippet,
+        getProviderSnippetButtonLabel,
+        BROWSER_CONTROL_PROVIDER_LABELS,
+        BROWSER_CONTROL_AUTO_DESCRIPTION,
+        ARDIA_QUICK_COMMANDS_TEXT,
+        formatDetectedEnvironment,
+        getActiveArdiaTabId,
+        normalizeBrowserControlProvider,
+      },
+    );
+    renderArdiaPill();
+    assert.equal(ui.ardiaPill.hidden, true);
+    assert.equal(ui.ardiaPanel.hidden, true);
+    assert.equal(ui.ardiaPill.getAttribute("aria-expanded"), "false");
+
+    ui.ardiaPanel.hidden = false;
+    ui.ardiaPill.setAttribute("aria-expanded", "true");
+    renderArdiaPanel();
+    assert.equal(ui.ardiaPanel.hidden, true);
+    assert.equal(ui.ardiaPill.getAttribute("aria-expanded"), "false");
+  });
+
+  it("keeps the Side Panel Ardia pill visible inside Ardia across non-ready states", () => {
+    const cases = [
+      ["cli-control-off", { insideArdia: true, bridgeOnline: true, ardiaStatus: CLI_OFF_STATUS, ardiaBridgeStale: false }, /Ardia off/],
+      ["offline", { insideArdia: true, bridgeOnline: false, ardiaStatus: null, ardiaBridgeStale: false }, /Ardia/],
+      ["old bridge", { insideArdia: true, bridgeOnline: true, ardiaStatus: null, ardiaBridgeStale: true }, /old bridge/i],
+      ["not checked", { insideArdia: true, bridgeOnline: true, ardiaStatus: { installed: true, status: "unreachable", message: "Checking" }, ardiaBridgeStale: false }, /Ardia/],
+      ["not installed", { insideArdia: true, bridgeOnline: true, ardiaStatus: { installed: false, status: "not-installed" }, ardiaBridgeStale: false }, /Ardia/i],
+      ["error", { insideArdia: true, bridgeOnline: true, ardiaStatus: { installed: true, status: "error", message: "boom" }, ardiaBridgeStale: false }, /Ardia/i],
+      ["ready active", { insideArdia: true, bridgeOnline: true, ardiaStatus: READY_STATUS, ardiaBridgeStale: false }, /Ardia active/],
+    ];
+    for (const [label, statePatch, pattern] of cases) {
+      const ui = makeSidepanelUi();
+      const state = { effectiveBrowserProvider: "ardia", ...statePatch };
+      const { renderArdiaPill } = loadFunctions(SIDEPANEL, ["renderArdiaPill"], {
+        ui,
+        state,
+        getArdiaStatusView,
+        shouldShowArdiaUi,
+      });
+      renderArdiaPill();
+      assert.equal(ui.ardiaPill.hidden, false, `${label}: pill must stay visible inside Ardia`);
+      assert.match(ui.ardiaPill.textContent, pattern, label);
+    }
+  });
+
+  it("keeps setup guidance and copy controls available inside Ardia for every non-ready state", () => {
+    const cases = [
+      ["cli-control-off", { state: { insideArdia: true, bridgeOnline: true, ardiaBridgeStale: false, ardiaStatus: CLI_OFF_STATUS }, expectOldBridge: false }],
+      ["old-bridge", { state: { insideArdia: true, bridgeOnline: true, ardiaBridgeStale: true, ardiaStatus: null }, expectOldBridge: true }],
+      ["offline", { state: { insideArdia: true, bridgeOnline: false, ardiaBridgeStale: false, ardiaStatus: null }, expectOldBridge: false }],
+      ["not-checked", { state: { insideArdia: true, bridgeOnline: true, ardiaBridgeStale: false, ardiaStatus: { installed: true, status: "unreachable", message: "Checking Ardia CLI…" } }, expectOldBridge: false }],
+      ["not-installed", { state: { insideArdia: true, bridgeOnline: true, ardiaBridgeStale: false, ardiaStatus: { installed: false, status: "not-installed", message: "Ardia CLI not found." } }, expectOldBridge: false }],
+      ["error", { state: { insideArdia: true, bridgeOnline: true, ardiaBridgeStale: false, ardiaStatus: { installed: true, status: "error", message: "boom" } }, expectOldBridge: false }],
+    ];
+    for (const [label, entry] of cases) {
+      const ui = makeSidepanelUi();
+      ui.ardiaPanel.hidden = false;
+      const state = {
+        effectiveBrowserProvider: "opencode",
+        ardiaRefreshing: false,
+        ardiaActivatingTabId: "",
+        ardiaNotice: "",
+        settings: { browserControlProvider: "auto" },
+        ...entry.state,
+      };
+      const { renderArdiaPanel } = loadFunctions(SIDEPANEL, [
+        "getCurrentEffectiveBrowserProvider",
+        "renderArdiaPanel",
+      ], {
+        ui,
+        state,
+        resolveEffectiveBrowserControlProvider,
+        shouldShowArdiaUi,
+        getArdiaStatusView,
+        getProviderAgentSnippet,
+        getProviderSnippetButtonLabel,
+        BROWSER_CONTROL_PROVIDER_LABELS,
+        BROWSER_CONTROL_AUTO_DESCRIPTION,
+        ARDIA_QUICK_COMMANDS_TEXT,
+        ARDIA_OLD_BRIDGE_MESSAGE,
+        ARDIA_OLD_BRIDGE_RESTART_HINT,
+        formatDetectedEnvironment,
+        getActiveArdiaTabId,
+        normalizeBrowserControlProvider,
+        renderArdiaTabRows: () => {},
+      });
+      renderArdiaPanel();
+      assert.equal(ui.ardiaPanel.hidden, false, `${label}: panel stays open inside Ardia`);
+      assert.equal(ui.ardiaSetup.hidden, false, `${label}: setup guidance must show`);
+      assert.match(
+        ui.ardiaSetupMessage.textContent,
+        /Open Ardia|Bridge|Ardia CLI|ardia|boom|Refresh/i,
+        `${label}: setup message must explain next step`,
+      );
+      assert.equal(ui.ardiaOldBridge.hidden, !entry.expectOldBridge, `${label}: old-bridge block only when stale`);
+      assert.ok(ui.ardiaCommandsText.textContent.includes("ardia browse here"), `${label}: quick commands copy text present`);
+      assert.ok(ui.ardiaSnippetText.textContent.length > 0, `${label}: provider snippet copy text present`);
+      assert.equal(ui.ardiaRefreshBtn.hidden, false);
+      assert.equal(ui.ardiaCopySnippetBtn.hidden, false);
+      assert.equal(ui.ardiaCopyCommandsBtn.hidden, false);
+      assert.equal(ui.ardiaTabsSection.hidden, false, `${label}: tabs controls stay visible inside Ardia`);
+      assert.match(ui.ardiaTabsList.textContent, /Ardia tabs are available/i, `${label}: honest tabs hint when not ready`);
+    }
+  });
+
+  it("hides the Browse chip when Ardia CLI is effective and shows it when OpenCode Browse is effective", () => {
+    const activeTab = { url: "https://docs.example.test/a", title: "Docs", tabId: 1 };
+    const cases = [
+      ["ready Ardia auto inside", { insideArdia: true, provider: "auto", ardiaStatus: READY_STATUS, expectHidden: true }],
+      ["explicit Ardia inside even off", { insideArdia: true, provider: "ardia", ardiaStatus: CLI_OFF_STATUS, expectHidden: true }],
+      ["non-Ardia stored ardia", { insideArdia: false, provider: "ardia", ardiaStatus: READY_STATUS, expectHidden: false }],
+      ["non-Ardia auto", { insideArdia: false, provider: "auto", ardiaStatus: READY_STATUS, expectHidden: false }],
+      ["inside explicit OpenCode", { insideArdia: true, provider: "opencode", ardiaStatus: READY_STATUS, expectHidden: false }],
+      ["inside auto CLI off", { insideArdia: true, provider: "auto", ardiaStatus: CLI_OFF_STATUS, expectHidden: false }],
+    ];
+    for (const [label, entry] of cases) {
+      const ui = makeSidepanelUi();
+      ui.browsePill.hidden = entry.expectHidden;
+      const state = {
+        settings: { browserControlProvider: entry.provider },
+        insideArdia: entry.insideArdia,
+        ardiaStatus: entry.ardiaStatus,
+        bridgeOnline: true,
+        activeTab,
+        discoveredAgents: [{ id: "opencode", name: "OpenCode", browseSupport: "mcp", browseConfigured: true }],
+        browseStatus: {
+          installed: true,
+          extensionConnected: true,
+          tabs: [{ id: 1, url: activeTab.url, lent: true }],
+        },
+      };
+      const { renderBrowsePill } = loadFunctions(SIDEPANEL, [
+        "getCurrentEffectiveBrowserProvider",
+        "renderBrowsePill",
+      ], {
+        ui,
+        state,
+        resolveEffectiveBrowserControlProvider,
+        shouldShowBrowseChip,
+        getEffectiveActiveAgentId: () => "opencode",
+      });
+      renderBrowsePill();
+      assert.equal(ui.browsePill.hidden, entry.expectHidden, label);
+      if (!entry.expectHidden) assert.equal(ui.browsePill.textContent, "Browse", label);
+    }
+  });
+
+  function loadRefreshEnv({ storageLocal, fetchBridgeJson }) {
+    const renderCalls = [];
+    let tabsQueries = 0;
+    const state = {
+      settings: { browserControlProvider: "auto", bridgeUrl: DEFAULTS.bridgeUrl },
+      insideArdia: false,
+      ardiaProbeNonce: "",
+      ardiaProbeWritten: false,
+      ardiaProbeResolved: false,
+      ardiaProbeCachedResult: null,
+      ardiaProbeInFlight: null,
+      ardiaDetectionSettled: false,
+      ardiaDetectionInFlight: null,
+      ardiaStatus: CLI_OFF_STATUS,
+      ardiaBridgeStale: false,
+      bridgeOnline: true,
+      effectiveBrowserProvider: "opencode",
+    };
+    const scope = {
+      state,
+      chrome: {
+        tabs: {
+          query: async () => {
+            tabsQueries += 1;
+            return [
+              { url: "https://docs.example.test/a", title: "Docs", active: true },
+              { url: "https://docs.example.test/b", title: "Docs 2", active: false },
+            ];
+          },
+        },
+        storage: { local: storageLocal },
+      },
+      DEFAULTS,
+      fetchBridgeJson,
+      detectInsideArdiaForPage,
+      resolveEffectiveBrowserControlProvider,
+      renderArdiaPill: () => renderCalls.push("pill"),
+      renderArdiaPanel: () => renderCalls.push("panel"),
+      renderBrowsePill: () => renderCalls.push("browse"),
+    };
+    const { refreshArdiaEnvironment } = loadFunctions(
+      SIDEPANEL,
+      ["getCurrentEffectiveBrowserProvider", "refreshArdiaEnvironment"],
+      scope,
+    );
+    return {
+      state,
+      refreshArdiaEnvironment,
+      renderCalls,
+      tabsQueries: () => tabsQueries,
+    };
+  }
+
+  it("refreshArdiaEnvironment caches the probe, writes/clears the confirmation marker, and re-renders pill/panel/Browse chip", async () => {
+    const storageLocal = makeArdiaStorage();
+    const fetchCalls = [];
+    let probeAnswer = { ok: true, insideArdia: true };
+    const fetchBridgeJson = async (url, timeoutMs, options) => {
+      fetchCalls.push({ url, timeoutMs, options });
+      return probeAnswer;
+    };
+    const { state, refreshArdiaEnvironment, renderCalls, tabsQueries } = loadRefreshEnv({
+      storageLocal,
+      fetchBridgeJson,
+    });
+
+    await refreshArdiaEnvironment();
+    assert.equal(state.insideArdia, true, "bridge probe true detects Ardia even with CLI control off");
+    assert.equal(state.effectiveBrowserProvider, "opencode", "auto falls back to OpenCode when CLI is off");
+    assert.deepEqual(renderCalls, ["pill", "panel", "browse"]);
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, `${DEFAULTS.bridgeUrl.replace(/\/$/, "")}/api/ardia/browser-context`);
+    assert.equal(fetchCalls[0].options.method, "POST");
+    const probeKey = Object.keys(storageLocal.writes[0])[0];
+    assert.match(probeKey, /^__bpaArdiaProbe_[A-Za-z0-9_-]{32,128}$/);
+    assert.equal(state.ardiaProbeNonce, probeKey.slice("__bpaArdiaProbe_".length));
+    assert.match(state.ardiaProbeNonce, /^[A-Za-z0-9_-]{32,128}$/);
+    assert.equal(typeof storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY], "number");
+    assert.equal(probeKey in storageLocal.data, false, "probe key is removed after resolution");
+    assert.equal(tabsQueries(), 0, "production resolution must not query tabs or fall back to tab overlap");
+
+    state.settings.browserControlProvider = "ardia";
+    state.ardiaStatus = READY_STATUS;
+    renderCalls.length = 0;
+    await refreshArdiaEnvironment();
+    assert.equal(state.insideArdia, true);
+    assert.equal(state.effectiveBrowserProvider, "ardia", "explicit ardia inside Ardia stays effective");
+    assert.deepEqual(renderCalls, ["pill", "panel", "browse"]);
+    assert.equal(fetchCalls.length, 1, "cached page decision must not re-probe on refresh");
+    assert.equal(
+      storageLocal.writes.length,
+      2,
+      "first probe key + confirmation marker write; cached refresh adds no writes",
+    );
+
+    probeAnswer = { ok: true, insideArdia: false };
+    state.settings.browserControlProvider = "ardia";
+    state.ardiaStatus = READY_STATUS;
+    renderCalls.length = 0;
+    await refreshArdiaEnvironment({ force: true });
+    assert.equal(state.insideArdia, false, "bridge insideArdia:false wins over overlapping CLI tabs");
+    assert.equal(state.effectiveBrowserProvider, "opencode", "stored ardia is coerced outside Ardia");
+    assert.deepEqual(renderCalls, ["pill", "panel", "browse"]);
+    assert.equal(fetchCalls.length, 3, "explicit false is retried once before being trusted");
+    assert.equal(
+      ARDIA_BROWSER_CONFIRMED_KEY in storageLocal.data,
+      false,
+      "explicit false clears the persisted confirmation marker",
+    );
+    assert.equal(tabsQueries(), 0);
+  });
+
+  it("refreshArdiaEnvironment hides on an unavailable probe without a marker (even with ready CLI tabs) and stays visible with a marker", async () => {
+    const overlapTabs = [
+      { url: "https://docs.example.test/a", title: "Docs", active: true },
+      { url: "https://news.example.test/b", title: "Docs 2", active: false },
+    ];
+    let tabsQueries = 0;
+    const fetchCalls = [];
+    const fetchBridgeJson = async (url) => {
+      fetchCalls.push(url);
+      return { ok: false, error: "Not found", httpStatus: 404 };
+    };
+    const storageLocal = makeArdiaStorage();
+    const state = {
+      settings: { browserControlProvider: "ardia", bridgeUrl: DEFAULTS.bridgeUrl },
+      insideArdia: false,
+      ardiaProbeNonce: "",
+      ardiaProbeWritten: false,
+      ardiaProbeResolved: false,
+      ardiaProbeCachedResult: null,
+      ardiaProbeInFlight: null,
+      ardiaDetectionSettled: false,
+      ardiaDetectionInFlight: null,
+      ardiaStatus: READY_STATUS,
+      ardiaBridgeStale: false,
+      bridgeOnline: true,
+      effectiveBrowserProvider: "opencode",
+    };
+    const scope = {
+      state,
+      chrome: {
+        tabs: {
+          query: async () => {
+            tabsQueries += 1;
+            return overlapTabs;
+          },
+        },
+        storage: { local: storageLocal },
+      },
+      DEFAULTS,
+      fetchBridgeJson,
+      detectInsideArdiaForPage,
+      resolveEffectiveBrowserControlProvider,
+      renderArdiaPill: () => {},
+      renderArdiaPanel: () => {},
+      renderBrowsePill: () => {},
+    };
+    const { refreshArdiaEnvironment } = loadFunctions(
+      SIDEPANEL,
+      ["getCurrentEffectiveBrowserProvider", "refreshArdiaEnvironment"],
+      scope,
+    );
+
+    // Old bridge / unavailable endpoint + no marker + ready CLI + overlapping tabs: hidden.
+    await refreshArdiaEnvironment();
+    assert.equal(state.insideArdia, false, "probe unavailable without a marker must stay hidden");
+    assert.equal(state.effectiveBrowserProvider, "opencode");
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(tabsQueries, 0, "ready CLI status and overlapping tabs must not be consulted");
+    assert.equal(ARDIA_BROWSER_CONFIRMED_KEY in storageLocal.data, false);
+
+    // Same unavailable probe + persisted marker: visible.
+    const markerStorage = makeArdiaStorage({ [ARDIA_BROWSER_CONFIRMED_KEY]: 777 });
+    const markerState = {
+      ...state,
+      settings: { ...state.settings },
+      ardiaProbeNonce: "",
+      ardiaProbeWritten: false,
+      ardiaProbeResolved: false,
+      ardiaProbeCachedResult: null,
+      ardiaProbeInFlight: null,
+      ardiaDetectionSettled: false,
+      ardiaDetectionInFlight: null,
+      ardiaStatus: null,
+      ardiaBridgeStale: true,
+      bridgeOnline: true,
+      insideArdia: false,
+      effectiveBrowserProvider: "opencode",
+    };
+    const markerScope = {
+      ...scope,
+      state: markerState,
+      chrome: { tabs: { query: async () => overlapTabs }, storage: { local: markerStorage } },
+    };
+    const markerEnv = loadFunctions(
+      SIDEPANEL,
+      ["getCurrentEffectiveBrowserProvider", "refreshArdiaEnvironment"],
+      markerScope,
+    );
+    await markerEnv.refreshArdiaEnvironment();
+    assert.equal(markerState.insideArdia, true, "persisted marker keeps Ardia UI visible when bridge is old/offline");
+    assert.equal(
+      markerStorage.data[ARDIA_BROWSER_CONFIRMED_KEY],
+      777,
+      "unavailable probe must not clear the confirmation marker",
+    );
+    assert.equal(
+      markerStorage.removes.includes(getArdiaProbeStorageKey(markerState.ardiaProbeNonce)),
+      true,
+      "marker-resolved probe key is cleaned up",
+    );
+    assert.equal(tabsQueries, 0);
+  });
+
+  it("Options hides #ardia-provider outside Ardia and keeps it visible with setup inside Ardia using real probe outcomes", async () => {
+    const makeOptionsUi = () => ({
+      ardiaProvider: makeEl({ hidden: true }),
+      browserControlProvider: makeEl({ value: "auto" }),
+      browserControlProviderDetail: makeEl(),
+      ardiaSnippetText: makeEl(),
+      copyArdiaSnippetBtn: makeEl(),
+      ardiaCopySnippetInline: makeEl(),
+      chkArdiaCliBadge: makeEl(),
+      chkArdiaCliDetail: makeEl(),
+      chkArdiaCtlBadge: makeEl(),
+      chkArdiaCtlDetail: makeEl(),
+      focusArdiaTabBtn: makeEl(),
+      ardiaGuide: makeEl({ open: false }),
+      ardiaSetupBox: makeEl({ hidden: true }),
+      ardiaSetupLine: makeEl(),
+      ardiaActionStatus: makeEl(),
+    });
+
+    const loadOptionsEnv = ({
+      provider,
+      status,
+      storageInitial = {},
+      fetchOutcome,
+    }) => {
+      const ui = makeOptionsUi();
+      const storageLocal = makeArdiaStorage(storageInitial);
+      const tabs = [
+        { url: "https://docs.example.test/a", title: "Docs", active: true },
+        { url: "https://news.example.test/b", title: "Docs 2", active: false },
+      ];
+      let tabsQueries = 0;
+      const scope = {
+        ui,
+        settings: { browserControlProvider: provider },
+        insideArdia: false,
+        currentArdiaStatus: status,
+        ardiaProbeState: {
+          ardiaProbeNonce: "",
+          ardiaProbeWritten: false,
+          ardiaProbeResolved: false,
+          ardiaProbeCachedResult: null,
+          ardiaProbeInFlight: null,
+          ardiaDetectionSettled: false,
+          ardiaDetectionInFlight: null,
+          insideArdia: false,
+        },
+        bridgeOnline: false,
+        ardiaBridgeOld: false,
+        chrome: {
+          tabs: {
+            query: async () => {
+              tabsQueries += 1;
+              return tabs;
+            },
+          },
+          storage: { local: storageLocal },
+        },
+        DEFAULTS,
+        normalizeBrowserControlProvider,
+        getProviderAgentSnippet,
+        getProviderSnippetButtonLabel,
+        BROWSER_CONTROL_PROVIDER_LABELS,
+        BROWSER_CONTROL_AUTO_DESCRIPTION,
+        formatDetectedEnvironment,
+        resolveEffectiveBrowserControlProvider,
+        detectInsideArdiaForPage,
+        shouldShowArdiaUi,
+        getSavedBridgeBaseUrl: () => DEFAULTS.bridgeUrl.replace(/\/$/, ""),
+        fetchBridgeJson: async () => {
+          if (typeof fetchOutcome === "function") return fetchOutcome();
+          return fetchOutcome;
+        },
+        setTile: (badge, detail, tone, text, hint) => {
+          if (badge) badge.textContent = text;
+          if (detail) detail.textContent = hint;
+        },
+        setStatus: (el, message) => {
+          if (el) el.textContent = message;
+        },
+        getArdiaStatusView,
+        getActiveArdiaTabId,
+        ARDIA_OLD_BRIDGE_MESSAGE,
+        ARDIA_OLD_BRIDGE_RESTART_HINT,
+        ARDIA_SETUP_GUIDANCE_LINE,
+      };
+      const functions = loadFunctions(
+        OPTIONS,
+        [
+          "getEffectiveProviderForUi",
+          "renderProviderControls",
+          "updateProviderEnvironment",
+          "renderArdiaHealth",
+        ],
+        scope,
+      );
+      return {
+        ui,
+        storageLocal,
+        ...functions,
+        tabsQueries: () => tabsQueries,
+      };
+    };
+
+    // C3: real old-bridge outcome (404 -> probe null), no marker, ready CLI status,
+    // overlapping tabs, stored ardia preference -> hidden, effective OpenCode.
+    const outsideReady = loadOptionsEnv({
+      provider: "ardia",
+      status: READY_STATUS,
+      fetchOutcome: { ok: false, error: "Not found", httpStatus: 404 },
+    });
+    await outsideReady.updateProviderEnvironment();
+    assert.equal(outsideReady.ui.ardiaProvider.hidden, true, "outside Ardia the provider block is hidden");
+    assert.match(outsideReady.ui.browserControlProviderDetail.textContent, /Effective provider: OpenCode Browse/);
+    assert.equal(outsideReady.ui.ardiaSnippetText.textContent, OPENCODE_BROWSE_AGENT_SNIPPET);
+    assert.equal(outsideReady.tabsQueries(), 0, "ready CLI status and overlapping tabs must not be used");
+    assert.equal(
+      ARDIA_BROWSER_CONFIRMED_KEY in outsideReady.storageLocal.data,
+      false,
+      "unavailable probe must not create a marker",
+    );
+
+    // Probe true writes the marker and keeps setup/copy controls visible with CLI control off.
+    const insideCliOff = loadOptionsEnv({
+      provider: "ardia",
+      status: CLI_OFF_STATUS,
+      fetchOutcome: { ok: true, insideArdia: true },
+    });
+    await insideCliOff.updateProviderEnvironment();
+    assert.equal(insideCliOff.ui.ardiaProvider.hidden, false, "inside Ardia the provider block stays visible");
+    assert.match(insideCliOff.ui.browserControlProviderDetail.textContent, /Inside Ardia browser/);
+    assert.match(insideCliOff.ui.browserControlProviderDetail.textContent, /Effective provider: Ardia CLI/);
+    assert.equal(insideCliOff.ui.ardiaSnippetText.textContent, ARDIA_AGENT_SNIPPET);
+    assert.equal(typeof insideCliOff.storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY], "number");
+    insideCliOff.renderArdiaHealth(CLI_OFF_STATUS, true, { oldBridge: false });
+    assert.equal(insideCliOff.ui.ardiaProvider.hidden, false);
+    assert.equal(insideCliOff.ui.ardiaSetupBox.hidden, false, "setup guidance shows with CLI control off");
+    assert.match(insideCliOff.ui.ardiaSetupLine.textContent, /Ardia CLI control is off/);
+    assert.match(insideCliOff.ui.ardiaSetupLine.textContent, /Open Ardia → Settings/);
+    assert.equal(insideCliOff.ui.focusArdiaTabBtn.disabled, true, "focus disabled until ready");
+
+    // C3: real old-bridge result with marker -> visible, setup guidance visible.
+    const oldBridgeInside = loadOptionsEnv({
+      provider: "auto",
+      status: null,
+      storageInitial: { [ARDIA_BROWSER_CONFIRMED_KEY]: 777 },
+      fetchOutcome: { ok: false, error: "Not found", httpStatus: 404 },
+    });
+    await oldBridgeInside.updateProviderEnvironment();
+    oldBridgeInside.renderArdiaHealth(null, true, { oldBridge: true });
+    assert.equal(oldBridgeInside.ui.ardiaProvider.hidden, false, "old bridge stays visible inside confirmed Ardia");
+    assert.equal(oldBridgeInside.ui.ardiaSetupBox.hidden, false);
+    assert.equal(oldBridgeInside.storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY], 777);
+
+    // C3: real offline result (rejected fetch -> probe null) with marker -> visible.
+    const offlineInside = loadOptionsEnv({
+      provider: "auto",
+      status: null,
+      storageInitial: { [ARDIA_BROWSER_CONFIRMED_KEY]: 777 },
+      fetchOutcome: async () => {
+        throw new Error("network down");
+      },
+    });
+    await offlineInside.updateProviderEnvironment();
+    offlineInside.renderArdiaHealth(null, false);
+    assert.equal(offlineInside.ui.ardiaProvider.hidden, false, "offline bridge stays visible inside confirmed Ardia");
+    assert.equal(offlineInside.ui.ardiaSetupBox.hidden, false);
+
+    // Old bridge + no marker -> hidden even with ready CLI status/tabs.
+    const oldBridgeOutside = loadOptionsEnv({
+      provider: "auto",
+      status: READY_STATUS,
+      fetchOutcome: { ok: false, error: "Not found", httpStatus: 404 },
+    });
+    await oldBridgeOutside.updateProviderEnvironment();
+    oldBridgeOutside.renderArdiaHealth(null, true, { oldBridge: true });
+    assert.equal(oldBridgeOutside.ui.ardiaProvider.hidden, true, "old bridge without marker stays hidden");
+
+    // Explicit false clears a persisted marker and hides.
+    const explicitFalse = loadOptionsEnv({
+      provider: "ardia",
+      status: READY_STATUS,
+      storageInitial: { [ARDIA_BROWSER_CONFIRMED_KEY]: 777 },
+      fetchOutcome: { ok: true, insideArdia: false },
+    });
+    await explicitFalse.updateProviderEnvironment({ force: true });
+    assert.equal(explicitFalse.ui.ardiaProvider.hidden, true, "explicit false hides/clears a marker");
+    assert.equal(
+      ARDIA_BROWSER_CONFIRMED_KEY in explicitFalse.storageLocal.data,
+      false,
+      "explicit false clears the persisted marker",
+    );
   });
 });
