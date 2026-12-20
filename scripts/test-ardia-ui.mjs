@@ -42,6 +42,7 @@ import {
   detectInsideArdiaForPage,
   formatDetectedEnvironment,
   generateArdiaProbeNonce,
+  getActiveArdiaTab,
   getActiveArdiaTabId,
   getArdiaProbeStorageKey,
   getArdiaStatusView,
@@ -50,6 +51,7 @@ import {
   getProviderSnippetButtonLabel,
   getProviderSnippetName,
   isValidArdiaProbeNonce,
+  matchActiveArdiaTab,
   normalizeBrowserControlProvider,
   probeInsideArdiaViaBridge,
   readArdiaBrowserConfirmation,
@@ -1107,6 +1109,32 @@ describe("Ardia snippet and quick commands", () => {
     );
   });
 
+  it("resolves the active Ardia tab and maps it onto a Chromium tab", () => {
+    const active = getActiveArdiaTab(READY_STATUS);
+    assert.deepEqual(active, {
+      id: "tab-1",
+      url: "https://docs.example.test/a",
+      title: "Alpha",
+    });
+    assert.equal(getActiveArdiaTab({ ...READY_STATUS, status: "cli-control-off" }), null);
+    assert.equal(getActiveArdiaTab({ ...READY_STATUS, tabs: [] }), null);
+
+    const browserTabs = [
+      { id: 10, url: "https://news.example.test/b", title: "Beta" },
+      { id: 11, url: "https://docs.example.test/a", title: "Alpha" },
+    ];
+    assert.equal(matchActiveArdiaTab(active, browserTabs)?.id, 11);
+    assert.equal(
+      matchActiveArdiaTab(active, [
+        { id: 20, url: "https://docs.example.test/a", title: "Other" },
+        { id: 21, url: "https://docs.example.test/a", title: "Alpha" },
+      ])?.id,
+      21,
+    );
+    assert.equal(matchActiveArdiaTab(active, [{ id: 30, url: "https://other.test/" }]), null);
+    assert.equal(matchActiveArdiaTab(null, browserTabs), null);
+  });
+
   it("classifies refresh responses so 2xx ok with no ardia reports old-bridge/not-checked (C4)", () => {
     assert.equal(classifyArdiaStatusResponse({ ok: true, ardia: READY_STATUS }).kind, "status");
     assert.equal(classifyArdiaStatusResponse({ ok: true }).kind, "old-bridge");
@@ -1313,6 +1341,17 @@ describe("extension controls and rendering safety", () => {
     assert.doesNotMatch(actionsSource, /Use browse/i);
     assert.match(actionsSource, /Inspect the form on the active page/);
     assert.match(actionsSource, /On the active page, do this:/);
+  });
+
+  it("resolves the active tab through Ardia status and polls while the side panel is open", () => {
+    const backgroundJs = readRepo("background.js");
+    const sidepanelJs = readRepo("sidepanel.js");
+    assert.match(backgroundJs, /async function resolveArdiaActiveTab\(\)[\s\S]*?\/api\/ardia\/status\?refresh=1[\s\S]*?matchActiveArdiaTab\(/);
+    assert.match(backgroundJs, /async function resolveActiveTab\(\)[\s\S]*?resolveArdiaActiveTab\(\)[\s\S]*?lastFocusedWindow: true/);
+    assert.match(backgroundJs, /if \(message\?\.type === "GET_ACTIVE_TAB"\) \{\s*resolveActiveTab\(\)/);
+    assert.match(backgroundJs, /port\.name === "side-panel"[\s\S]*?startActiveTabPolling\(\)/);
+    assert.match(sidepanelJs, /chrome\.runtime\.connect\(\{ name: "side-panel" \}\)/);
+    assert.match(sidepanelJs, /connectPanelPort\(\)/);
   });
 
   it("ships the required Options Ardia/provider controls, anchor, and IDs", () => {

@@ -18,13 +18,20 @@ import {
   ACTIVE_TAB_KEY,
   AGENT_CATALOG,
   ALLOWED_FILL_INPUT_TYPES,
+  BRIDGE_TOKEN_KEY,
   DEFAULTS,
   SENSITIVE_AUTOCOMPLETE_SOURCE,
   SENSITIVE_FIELD_NAME_SOURCE,
   SENSITIVE_NUMERIC_CODE_SOURCE,
+  buildBridgeHeaders,
   isLoopbackUrl,
   isT3Url,
 } from "./lib/config.js";
+import {
+  getActiveArdiaTab,
+  matchActiveArdiaTab,
+  readArdiaBrowserConfirmation,
+} from "./lib/ardia.js";
 import {
   APPROVED_FINGERPRINT_REQUIRED_ERROR,
   buildElementFingerprint,
@@ -60,13 +67,18 @@ const SELF_EXT_PREFIX = chrome.runtime.getURL("");
 
 /** Coalesce bursts of tab events (onUpdated fires several times per load). */
 const DEBOUNCE_MS = 150;
+/** Poll interval while the Side Panel is open (Ardia does not emit tab-switch events). */
+const ACTIVE_TAB_POLL_MS = 1000;
 
 let settings = { ...DEFAULTS };
+let bridgeToken = "";
 let debounceTimer = 0;
+let activeTabPollTimer = 0;
 let restoringCookies = false;
 const embedPanelPorts = new Set();
 const embedContentPorts = new Set();
 const agentRunPorts = new Set();
+const sidePanelPorts = new Set();
 let latestPublishedTab = null;
 
 // ---------------------------------------------------------------------------
@@ -148,12 +160,20 @@ chrome.sidePanel
 async function loadSettings() {
   try {
     settings = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
+    const local = await chrome.storage.local.get(BRIDGE_TOKEN_KEY).catch(() => ({}));
+    bridgeToken = String(local?.[BRIDGE_TOKEN_KEY] || "").trim();
   } catch (error) {
     console.warn("[Browse Plus Agent] Could not read settings:", error);
   }
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local") {
+    if (Object.prototype.hasOwnProperty.call(changes, BRIDGE_TOKEN_KEY)) {
+      bridgeToken = String(changes[BRIDGE_TOKEN_KEY].newValue || "").trim();
+    }
+    return;
+  }
   if (area !== "sync") return;
   const prevT3Url = settings.t3Url;
   const prevMode = settings.mode;
@@ -676,6 +696,21 @@ chrome.runtime.onConnect.addListener((port) => {
     return;
   }
 
+  if (port.name === "side-panel") {
+    if (!isTrustedExtensionPage(port.sender)) {
+      port.disconnect();
+      return;
+    }
+    sidePanelPorts.add(port);
+    startActiveTabPolling();
+    schedule("panel-connected");
+    port.onDisconnect.addListener(() => {
+      sidePanelPorts.delete(port);
+      if (sidePanelPorts.size === 0) stopActiveTabPolling();
+    });
+    return;
+  }
+
   if (port.name !== "embed-panel") return;
   if (!isTrustedExtensionPage(port.sender)) {
     port.disconnect();
@@ -760,14 +795,89 @@ function isInjectable(tab) {
 }
 
 /**
+ * Ardia exposes every tab as its own Chromium window and never focuses them,
+ * so `lastFocusedWindow` stays pinned to one stale tab. Detect that tab model
+ * (or the persisted inside-Ardia proof) before asking the bridge which Ardia
+ * tab is actually active.
+ */
+async function looksLikeArdiaTabModel() {
+  try {
+    const focused = await chrome.windows.getLastFocused().catch(() => null);
+    if (focused?.focused === true) return false;
+    const activeTabs = await chrome.tabs.query({ active: true }).catch(() => []);
+    if (!Array.isArray(activeTabs) || activeTabs.length < 2) return false;
+    const windows = await chrome.windows.getAll().catch(() => []);
+    return Array.isArray(windows) && windows.length >= 2 && windows.every((w) => w && w.focused === false);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveArdiaActiveTab() {
+  const confirmed = await readArdiaBrowserConfirmation({ storageLocal: chrome.storage.local }).catch(() => false);
+  if (!confirmed && !(await looksLikeArdiaTabModel())) return null;
+
+  const bridgeUrl = (settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  try {
+    const res = await fetch(`${bridgeUrl}/api/ardia/status?refresh=1`, {
+      cache: "no-store",
+      headers: buildBridgeHeaders(bridgeUrl, bridgeToken),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const body = await res.json();
+    const active = getActiveArdiaTab(body?.ardia);
+    if (!active) return null;
+    const tabs = await chrome.tabs.query({});
+    return matchActiveArdiaTab(active, tabs);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveActiveTab() {
+  const ardiaTab = await resolveArdiaActiveTab();
+  if (ardiaTab) return ardiaTab;
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return tab || null;
+}
+
+function samePublishedTab(a, b) {
+  return Boolean(
+    a &&
+      b &&
+      a.tabId === b.tabId &&
+      (a.url || "") === (b.url || "") &&
+      (a.title || "") === (b.title || ""),
+  );
+}
+
+function startActiveTabPolling() {
+  if (activeTabPollTimer) return;
+  activeTabPollTimer = setInterval(() => {
+    publishActiveTab("poll").catch(() => {});
+  }, ACTIVE_TAB_POLL_MS);
+}
+
+function stopActiveTabPolling() {
+  if (!activeTabPollTimer) return;
+  clearInterval(activeTabPollTimer);
+  activeTabPollTimer = 0;
+}
+
+/**
  * Read the active tab and publish it.
- * @param {string} reason  "tab-activated" | "tab-updated" | "window-focused" | "manual" | ...
+ * @param {string} reason  "tab-activated" | "tab-updated" | "window-focused" | "poll" | "manual" | ...
  * @param {boolean} force  ignore the autoSync setting (manual button)
  */
 async function publishActiveTab(reason, force = false) {
   if (!force && !settings.autoSync) return { ok: false, error: "Auto-sync is paused." };
 
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const tab = await resolveActiveTab();
   if (!isInjectable(tab)) {
     return { ok: false, error: "The active tab cannot be used as context." };
   }
@@ -780,6 +890,9 @@ async function publishActiveTab(reason, force = false) {
     reason,
     force: Boolean(force),
   };
+  if (!force && samePublishedTab(latestPublishedTab, payload)) {
+    return { ok: true, tab: latestPublishedTab, unchanged: true };
+  }
 
   // Channel 1: trusted local cache for extension pages (side panel).
   latestPublishedTab = payload;
@@ -988,7 +1101,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Allow the embed content script to read ONLY the active tab context (no privileged actions).
   if (message?.type === "GET_ACTIVE_TAB" && isTrustedEmbedContentSender(sender)) {
     (async () => {
-      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const tab = await resolveActiveTab();
       if (isInjectable(tab)) {
         const current = {
           tabId: tab.id,
@@ -1039,9 +1152,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "GET_ACTIVE_TAB") {
-    chrome.tabs
-      .query({ active: true, lastFocusedWindow: true })
-      .then(([tab]) => {
+    resolveActiveTab()
+      .then((tab) => {
         sendResponse({
           tab: tab ? { tabId: tab.id, title: tab.title || "", url: tab.url || "" } : null,
           injectable: isInjectable(tab),

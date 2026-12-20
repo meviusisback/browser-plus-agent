@@ -300,6 +300,8 @@ const state = {
   activeRequestId: "",
   pendingToolConfirm: null,
   embedPort: null,
+  panelPort: null,
+  panelClosing: false,
   agentRunPort: null,
   probeTimer: 0,
   warmupSignature: "",
@@ -497,6 +499,7 @@ async function init() {
   });
   await state.workflowUI.init();
 
+  connectPanelPort();
   chrome.storage.onChanged.addListener(onStorageChanged);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
@@ -522,6 +525,7 @@ async function init() {
 
   const releasePanelLeases = () => {
     state.workflowUI?.abortRun("Panel closed.");
+    disconnectPanelPort();
     disconnectEmbedPort();
     disconnectAgentRunPort();
     if (state.streaming) {
@@ -990,6 +994,37 @@ function applyTheme(theme) {
     ui.themeToggle.title = value === "dark" ? "Switch to light mode" : "Switch to dark mode";
   }
   syncOverlayAgentsMeta();
+}
+
+function connectPanelPort() {
+  if (state.panelPort || state.panelClosing) return;
+  try {
+    const port = chrome.runtime.connect({ name: "side-panel" });
+    state.panelPort = port;
+    port.onDisconnect.addListener(() => {
+      if (state.panelPort === port) state.panelPort = null;
+      if (!state.panelClosing) {
+        setTimeout(() => {
+          if (!state.panelClosing) connectPanelPort();
+        }, 500);
+      }
+    });
+  } catch {
+    state.panelPort = null;
+  }
+}
+
+function disconnectPanelPort() {
+  state.panelClosing = true;
+  const port = state.panelPort;
+  state.panelPort = null;
+  if (port) {
+    try {
+      port.disconnect();
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 function connectEmbedPort() {
