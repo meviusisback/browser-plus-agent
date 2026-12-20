@@ -284,6 +284,28 @@ Settings are stored with `chrome.storage.sync`, so they follow your Chrome
 profile; API keys, the bridge token, and personal details stay in
 `chrome.storage.local` on this machine.
 
+### Keyboard shortcuts
+
+The Side Panel has configurable shortcuts, edited in Settings → **Keyboard
+shortcuts** (each binding is validated against OS/browser combinations and
+against the other actions):
+
+| Action | Default |
+| --- | --- |
+| Focus message input | `Alt+I` |
+| Send / stop reply | `Alt+Enter` |
+| New chat | `Alt+N` |
+| Attach / detach active tab | `Alt+A` |
+| Capture screenshot | `Alt+Shift+S` |
+| Show / hide toolbar | `Alt+Shift+H` |
+| Toggle light / dark theme | `Alt+Shift+D` |
+| Refresh panel | `Alt+R` |
+| Open settings | `Alt+Shift+P` |
+| Close menu / stop reply | `Escape` |
+
+Use Ctrl or Alt plus a key (Escape may be used alone). Press Backspace on a
+shortcut in Settings to disable it, or **Reset all** to restore the defaults.
+
 > **Custom T3 host?** Embedded mode dynamically registers `content.js` and an
 > extension-scoped framing rule for whichever **Embedded Web UI URL** you
 > configure in Settings (supported by `host_permissions`), so no manifest edits

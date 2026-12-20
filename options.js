@@ -25,6 +25,14 @@ import {
 } from "./lib/config.js";
 import { WEB_SEARCH_PROVIDERS } from "./lib/web-tools.js";
 import {
+  SHORTCUT_ACTIONS,
+  SHORTCUT_DEFAULTS,
+  formatShortcut,
+  mergeShortcuts,
+  shortcutFromKeyboardEvent,
+  validateShortcut,
+} from "./lib/shortcuts.js";
+import {
   ARDIA_OLD_BRIDGE_MESSAGE,
   ARDIA_OLD_BRIDGE_RESTART_HINT,
   ARDIA_QUICK_COMMANDS_TEXT,
@@ -249,6 +257,9 @@ const ui = {
   persistChatHistory: document.getElementById("persistChatHistory"),
   conciseMode: document.getElementById("conciseMode"),
   previewTag: document.getElementById("previewTag"),
+  shortcutList: document.getElementById("shortcutList"),
+  resetShortcuts: document.getElementById("resetShortcuts"),
+  shortcutsStatus: document.getElementById("shortcutsStatus"),
   status: document.getElementById("status"),
   testConnection: document.getElementById("testConnection"),
   clearHistoryBtn: document.getElementById("clearHistoryBtn"),
@@ -303,12 +314,13 @@ async function init() {
   }
 
   hydrateForm();
+  renderShortcutList();
   hydrateOnboarding();
   bindEvents();
   await scanAndAutoConfigure({ autoSave: false });
-  if (location.hash === "#ardia-provider") {
+  if (location.hash === "#ardia-provider" || location.hash === "#shortcuts") {
     requestAnimationFrame(() => {
-      document.getElementById("ardia-provider")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      document.querySelector(location.hash)?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   }
 }
@@ -416,6 +428,101 @@ async function updateProviderEnvironment({ force = false } = {}) {
   renderProviderControls();
 }
 
+// ---------------------------------------------------------------------------
+// Keyboard shortcuts
+// ---------------------------------------------------------------------------
+
+function renderShortcutList() {
+  if (!ui.shortcutList) return;
+  const shortcuts = mergeShortcuts(settings.shortcuts);
+  ui.shortcutList.textContent = "";
+
+  for (const action of SHORTCUT_ACTIONS) {
+    const row = document.createElement("div");
+    row.className = "shortcut-row";
+
+    const copy = document.createElement("div");
+    copy.className = "shortcut-copy";
+    const label = document.createElement("span");
+    label.className = "shortcut-label";
+    label.textContent = action.label;
+    const description = document.createElement("span");
+    description.className = "hint";
+    description.textContent = action.description;
+    copy.append(label, description);
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.readOnly = true;
+    input.className = "input input-mono shortcut-input";
+    input.dataset.action = action.id;
+    input.value = formatShortcut(shortcuts[action.id]);
+    input.setAttribute("aria-label", `Shortcut for ${action.label}`);
+    input.addEventListener("focus", () => {
+      input.value = "Press keys…";
+    });
+    input.addEventListener("blur", () => {
+      input.value = formatShortcut(mergeShortcuts(settings.shortcuts)[action.id]);
+    });
+    input.addEventListener("keydown", (event) => onShortcutCapture(event, action.id));
+
+    row.append(copy, input);
+    ui.shortcutList.append(row);
+  }
+}
+
+async function onShortcutCapture(event, actionId) {
+  if (event.key === "Tab") return;
+  event.preventDefault();
+  event.stopPropagation();
+
+  if (event.key === "Backspace" || event.key === "Delete") {
+    await saveShortcut(actionId, "");
+    event.target.blur();
+    return;
+  }
+
+  const combo = shortcutFromKeyboardEvent(event);
+  if (!combo) return;
+
+  const shortcuts = mergeShortcuts(settings.shortcuts);
+  const result = validateShortcut(combo, { shortcuts, exceptActionId: actionId });
+  if (!result.ok) {
+    setStatus(ui.shortcutsStatus, result.reason, "error");
+    return;
+  }
+  await saveShortcut(actionId, combo);
+  event.target.blur();
+}
+
+async function saveShortcut(actionId, combo) {
+  const action = SHORTCUT_ACTIONS.find((entry) => entry.id === actionId);
+  const shortcuts = { ...mergeShortcuts(settings.shortcuts), [actionId]: combo };
+  settings.shortcuts = shortcuts;
+  try {
+    await chrome.storage.sync.set({ shortcuts });
+    renderShortcutList();
+    setStatus(
+      ui.shortcutsStatus,
+      combo ? `${action?.label || actionId}: ${formatShortcut(combo)}` : `${action?.label || actionId} disabled.`,
+    );
+  } catch (error) {
+    setStatus(ui.shortcutsStatus, `Could not save shortcut: ${error.message || error}`, "error");
+  }
+}
+
+async function onResetShortcuts() {
+  const shortcuts = { ...SHORTCUT_DEFAULTS };
+  settings.shortcuts = shortcuts;
+  try {
+    await chrome.storage.sync.set({ shortcuts });
+    renderShortcutList();
+    setStatus(ui.shortcutsStatus, "Keyboard shortcuts reset to defaults.");
+  } catch (error) {
+    setStatus(ui.shortcutsStatus, `Could not reset shortcuts: ${error.message || error}`, "error");
+  }
+}
+
 function bindEvents() {
   ui.themeLight.addEventListener("click", () => setTheme("light"));
   ui.themeDark.addEventListener("click", () => setTheme("dark"));
@@ -428,6 +535,10 @@ function bindEvents() {
     if (changes.theme) {
       settings.theme = changes.theme.newValue;
       hydrateForm();
+    }
+    if (changes.shortcuts) {
+      settings.shortcuts = mergeShortcuts(changes.shortcuts.newValue);
+      renderShortcutList();
     }
     if (changes.activeAgent) {
       settings.activeAgent = changes.activeAgent.newValue || DEFAULTS.activeAgent;
@@ -506,6 +617,7 @@ function bindEvents() {
   ui.testConnection.addEventListener("click", onTestConnection);
   ui.clearHistoryBtn?.addEventListener("click", onClearChatHistory);
   ui.resetDefaults.addEventListener("click", onResetDefaults);
+  ui.resetShortcuts?.addEventListener("click", onResetShortcuts);
 
   document.querySelectorAll("[data-copy]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1762,7 +1874,8 @@ async function onTestConnection() {
 }
 
 function onResetDefaults() {
-  settings = { ...DEFAULTS };
+  // Shortcuts are auto-saved in their own card and have their own Reset all.
+  settings = { ...DEFAULTS, shortcuts: settings.shortcuts };
   hydrateForm();
   setStatus(ui.status, "Defaults restored in the form. Click Save settings to apply.", "info");
 }

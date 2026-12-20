@@ -600,6 +600,23 @@
         <div class="agent-list" id="agentList"></div>
       </section>
 
+      <!-- ==================== KEYBOARD SHORTCUTS ==================== -->
+      <section class="card" id="shortcuts">
+        <div class="section-head">
+          <div>
+            <h2>Keyboard shortcuts</h2>
+            <p class="hint">Click a shortcut, then press the keys you want. Changes are saved automatically and apply to the Side Panel.</p>
+          </div>
+          <button type="button" class="btn btn-tonal btn-sm" id="resetShortcuts">Reset all</button>
+        </div>
+        <div class="shortcut-list" id="shortcutList"></div>
+        <p class="hint shortcut-hint">
+          Use Ctrl or Alt plus a key (Escape may be used alone). Combinations owned by the operating system or browser,
+          such as Alt+Tab, Alt+F4, Ctrl+Space or Ctrl+W, are rejected. Press Backspace on a shortcut to disable it.
+        </p>
+        <p class="status" id="shortcutsStatus" role="status" aria-live="polite"></p>
+      </section>
+
       <!-- ==================== ENDPOINTS & TAB CONTEXT ==================== -->
       <form id="settingsForm" class="card" novalidate>
         <div class="section-head">

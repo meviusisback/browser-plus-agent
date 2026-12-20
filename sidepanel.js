@@ -23,6 +23,14 @@ import {
   getAgentProfileKind,
   wrapUntrustedPageSnapshot,
 } from "./lib/config.js";
+import {
+  findShortcutAction,
+  formatShortcut,
+  mergeShortcuts,
+  parseShortcut,
+  shortcutFromKeyboardEvent,
+  toAriaShortcut,
+} from "./lib/shortcuts.js";
 import { buildToolConfirmationView, runDirectChat } from "./lib/direct-llm.js";
 import { escapeHtml, renderMarkdownLite } from "./lib/markdown.js";
 import {
@@ -160,6 +168,7 @@ const ui = {
   toolbarMenuWorkflowDivider: document.getElementById("toolbarMenuWorkflowDivider"),
   workflowHelpBtn: document.getElementById("workflowHelpBtn"),
   openOptions: document.getElementById("openOptions"),
+  openShortcuts: document.getElementById("openShortcuts"),
   offlineOptions: document.getElementById("offlineOptions"),
   switchToNative: document.getElementById("switchToNative"),
   retry: document.getElementById("retry"),
@@ -384,6 +393,7 @@ async function init() {
   bindEvents();
   bindTooltips();
   renderToolbar();
+  applyShortcutHints();
   await refreshActiveTab();
 
   state.workflowUI = createWorkflowUI({
@@ -597,6 +607,11 @@ function bindEvents() {
 
   ui.insertNow.addEventListener("click", publishManualTab);
   ui.openOptions.addEventListener("click", openOptions);
+  ui.openShortcuts?.addEventListener("click", () => {
+    chrome.tabs
+      .create({ url: chrome.runtime.getURL("options.html#shortcuts") })
+      .catch(() => openOptions());
+  });
   ui.offlineOptions.addEventListener("click", openOptions);
   ui.browsePill.addEventListener("click", async () => {
     const lentElsewhere = (state.browseStatus?.tabs || []).filter((t) => t.lent);
@@ -840,7 +855,7 @@ function bindEvents() {
   });
 
   ui.chatInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
       if (!state.streaming) sendMessage();
     }
@@ -911,18 +926,7 @@ function bindEvents() {
   ui.imageLightbox?.addEventListener("click", (event) => {
     if (event.target === ui.imageLightbox) closeImageLightbox();
   });
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && ui.toolbarMenu && !ui.toolbarMenu.hidden) {
-      event.preventDefault();
-      closeToolbarMenu();
-      ui.toolbarMenuBtn?.focus();
-      return;
-    }
-    if (event.key === "Escape" && ui.imageLightbox && !ui.imageLightbox.hidden) {
-      event.preventDefault();
-      closeImageLightbox();
-    }
-  });
+  bindShortcutKeys();
 }
 
 function triggerBrowseAction(action) {
@@ -1096,6 +1100,7 @@ function onStorageChanged(changes, area) {
 
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in DEFAULTS) state.settings[key] = newValue;
+      if (key === "shortcuts") applyShortcutHints();
       if (key === "browserControlProvider") {
         state.settings.browserControlProvider = normalizeBrowserControlProvider(newValue);
         providerChanged = true;
@@ -1634,6 +1639,171 @@ function closePopovers() {
   ui.modelTrigger.setAttribute("aria-expanded", "false");
   closeArdiaPanel();
   closeToolbarMenu();
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard shortcuts
+// ---------------------------------------------------------------------------
+
+function getShortcuts() {
+  return mergeShortcuts(state.settings.shortcuts);
+}
+
+function sendButtonTitle() {
+  const shortcut = getShortcuts()["send-or-stop"];
+  const hint = shortcut ? ` (${formatShortcut(shortcut)})` : "";
+  return state.streaming ? `Stop response${hint}` : `Send message${hint}`;
+}
+
+function isTypingTarget(target) {
+  if (!(target instanceof Element)) return false;
+  const field = target.closest("input, textarea, select, [contenteditable]");
+  if (!field) return false;
+  if (field instanceof HTMLInputElement) {
+    const type = (field.type || "text").toLowerCase();
+    if (["button", "checkbox", "radio", "submit", "reset", "range", "color", "file"].includes(type)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function bindShortcutKeys() {
+  document.addEventListener("keydown", onGlobalShortcutKeydown, true);
+}
+
+function onGlobalShortcutKeydown(event) {
+  if (event.defaultPrevented || event.isComposing || event.repeat) return;
+  const combo = shortcutFromKeyboardEvent(event);
+  if (!combo) return;
+  const shortcuts = getShortcuts();
+  const actionId = findShortcutAction(combo, shortcuts);
+  if (!actionId) return;
+
+  if (actionId === "close-or-stop") {
+    if (handleEscapeShortcut()) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    return;
+  }
+
+  const parsed = parseShortcut(shortcuts[actionId]);
+  // Bare-key shortcuts should never steal keystrokes while typing.
+  if (
+    isTypingTarget(event.target) &&
+    parsed &&
+    !parsed.ctrl &&
+    !parsed.alt &&
+    !parsed.meta &&
+    parsed.key !== "Escape"
+  ) {
+    return;
+  }
+
+  event.preventDefault();
+  event.stopPropagation();
+  runShortcutAction(actionId);
+}
+
+function handleEscapeShortcut() {
+  if (ui.toolbarMenu && !ui.toolbarMenu.hidden) {
+    closeToolbarMenu();
+    ui.toolbarMenuBtn?.focus();
+    return true;
+  }
+  if (ui.imageLightbox && !ui.imageLightbox.hidden) {
+    closeImageLightbox();
+    return true;
+  }
+  const popoverOpen =
+    (ui.agentMenu && !ui.agentMenu.hidden) ||
+    (ui.profileMenu && !ui.profileMenu.hidden) ||
+    (ui.modelMenu && !ui.modelMenu.hidden) ||
+    (ui.ardiaPanel && !ui.ardiaPanel.hidden);
+  if (popoverOpen) {
+    closePopovers();
+    return true;
+  }
+  if (state.streaming) {
+    abortActiveStream();
+    toast("Stopped.");
+    return true;
+  }
+  return false;
+}
+
+function runShortcutAction(actionId) {
+  switch (actionId) {
+    case "focus-composer": {
+      if (state.settings.mode !== "native") return;
+      closePopovers();
+      ui.chatInput.focus();
+      const end = ui.chatInput.value.length;
+      ui.chatInput.setSelectionRange(end, end);
+      return;
+    }
+    case "send-or-stop":
+      if (state.streaming) abortActiveStream();
+      else sendMessage().catch((error) => toast(error?.message || String(error), true));
+      return;
+    case "new-chat":
+      ui.newChat.click();
+      return;
+    case "attach-tab":
+      ui.tabContextToggle.click();
+      return;
+    case "screenshot":
+      captureScreenshotFromTab({ full: false }).catch(() => {});
+      return;
+    case "toggle-toolbar":
+      setToolbarCollapsed(!state.toolbarCollapsed);
+      return;
+    case "toggle-theme":
+      ui.themeToggle.click();
+      return;
+    case "refresh-panel":
+      ui.refreshPanel.click();
+      return;
+    case "open-settings":
+      openOptions();
+      return;
+    default:
+  }
+}
+
+function setAriaShortcut(el, shortcut) {
+  if (!el) return;
+  const aria = toAriaShortcut(shortcut);
+  if (aria) el.setAttribute("aria-keyshortcuts", aria);
+  else el.removeAttribute("aria-keyshortcuts");
+}
+
+/** Reflect the current bindings in tooltips and ARIA attributes. */
+function applyShortcutHints() {
+  const shortcuts = getShortcuts();
+  const label = (id) => (shortcuts[id] ? formatShortcut(shortcuts[id]) : "");
+
+  if (ui.chatInput) {
+    setAriaShortcut(ui.chatInput, shortcuts["focus-composer"]);
+    ui.chatInput.title = label("focus-composer")
+      ? `Message input (${label("focus-composer")} to focus)`
+      : "Message input";
+  }
+  if (ui.sendBtn) {
+    setAriaShortcut(ui.sendBtn, shortcuts["send-or-stop"]);
+    ui.sendBtn.title = sendButtonTitle();
+  }
+  if (ui.captureScreenshotBtn) setAriaShortcut(ui.captureScreenshotBtn, shortcuts["screenshot"]);
+  if (ui.newChat && label("new-chat")) {
+    ui.newChat.title = `Start a fresh projectless chat (${label("new-chat")})`;
+  }
+  if (ui.tabContextToggle && label("attach-tab")) {
+    ui.tabContextToggle.title = `Attach active tab (${label("attach-tab")})`;
+  }
+  if (ui.openShortcuts && label("open-settings")) {
+    ui.openShortcuts.title = `Manage keyboard shortcuts (settings: ${label("open-settings")})`;
+  }
 }
 
 function getAgentModel(agentId) {
@@ -4130,7 +4300,7 @@ function setStreaming(streaming) {
   state.streaming = streaming;
   ui.sendBtn.classList.toggle("is-stop", streaming);
   ui.sendBtn.setAttribute("aria-label", streaming ? "Stop response" : "Send message");
-  ui.sendBtn.title = streaming ? "Stop response" : "Send message";
+  ui.sendBtn.title = sendButtonTitle();
   // Keep focus and stray keystrokes out of the side panel composer while an agent drives the page.
   ui.chatInput.readOnly = Boolean(streaming);
   if (streaming) ui.chatInput.blur();
