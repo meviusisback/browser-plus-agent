@@ -1216,18 +1216,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.commands?.onCommand?.addListener((command, tab) => {
-  if (command !== "capture-screenshot") return;
-  if (typeof tab?.windowId === "number") {
-    // Call synchronously before any await to preserve the user gesture for sidePanel.open().
-    chrome.sidePanel?.open?.({ windowId: tab.windowId }).catch(() => {});
+  if (command === "capture-screenshot") {
+    if (typeof tab?.windowId === "number") {
+      // Call synchronously before any await to preserve the user gesture for sidePanel.open().
+      chrome.sidePanel?.open?.({ windowId: tab.windowId }).catch(() => {});
+    }
+    captureTabScreenshot({
+      mode: "region",
+      tabId: tab?.id,
+      deliverToSidePanel: true,
+    }).catch((error) => {
+      console.warn("[Browse Plus Agent] Screenshot shortcut failed:", error);
+    });
+    return;
   }
-  captureTabScreenshot({
-    mode: "region",
-    tabId: tab?.id,
-    deliverToSidePanel: true,
-  }).catch((error) => {
-    console.warn("[Browse Plus Agent] Screenshot shortcut failed:", error);
-  });
+
+  if (command === "focus-sidebar") {
+    if (typeof tab?.windowId === "number") {
+      // Synchronous call keeps the command's user gesture for sidePanel.open().
+      chrome.sidePanel?.open?.({ windowId: tab.windowId }).catch(() => {});
+    }
+    // The panel may still be loading; leave a flag it consumes on init, and
+    // also message an already-open panel for an immediate focus.
+    chrome.storage.session?.set({ focusComposerPending: Date.now() })?.catch(() => {});
+    chrome.runtime.sendMessage({ type: "FOCUS_COMPOSER" }).catch(() => {});
+  }
 });
 
 // ---------------------------------------------------------------------------

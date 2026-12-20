@@ -73,6 +73,7 @@ const PROBE_TIMEOUT_MS = 2500;
 const PROBE_RETRY_MS = 15000;
 const TOAST_MS = 2600;
 const LAST_SESSION_KEY = "lastChatSession";
+const FOCUS_COMPOSER_KEY = "focusComposerPending";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SAVED_MESSAGES = 100;
 
@@ -394,6 +395,7 @@ async function init() {
   bindTooltips();
   renderToolbar();
   applyShortcutHints();
+  consumeFocusComposerPending();
   await refreshActiveTab();
 
   state.workflowUI = createWorkflowUI({
@@ -1254,6 +1256,12 @@ function onRuntimeMessage(message, sender) {
   // Everything else is a privileged background -> side panel channel.
   if (!isTrustedExtensionPage(sender)) return false;
 
+  if (type === "FOCUS_COMPOSER") {
+    chrome.storage.session?.remove(FOCUS_COMPOSER_KEY).catch(() => {});
+    focusComposer();
+    return false;
+  }
+
   if (type === "SCREENSHOT_CAPTURED") {
     overlayStorageArea.remove(PENDING_SCREENSHOT_KEY).catch(() => {});
     handleCapturedScreenshotPayload(message.payload);
@@ -1655,6 +1663,28 @@ function sendButtonTitle() {
   return state.streaming ? `Stop response${hint}` : `Send message${hint}`;
 }
 
+/** Move focus to the composer, closing any open menu first. */
+function focusComposer() {
+  if (state.settings.mode !== "native" || !ui.chatInput) return;
+  closePopovers();
+  ui.chatInput.focus();
+  const end = ui.chatInput.value.length;
+  ui.chatInput.setSelectionRange(end, end);
+}
+
+/**
+ * The browser-wide command opens the panel and leaves a flag for it; consume
+ * it once the panel is ready so a command that raced page load still focuses.
+ */
+async function consumeFocusComposerPending() {
+  const area = chrome.storage.session;
+  if (!area) return;
+  const stored = await area.get(FOCUS_COMPOSER_KEY).catch(() => null);
+  if (!stored?.[FOCUS_COMPOSER_KEY]) return;
+  await area.remove(FOCUS_COMPOSER_KEY).catch(() => {});
+  focusComposer();
+}
+
 function isTypingTarget(target) {
   if (!(target instanceof Element)) return false;
   const field = target.closest("input, textarea, select, [contenteditable]");
@@ -1735,14 +1765,9 @@ function handleEscapeShortcut() {
 
 function runShortcutAction(actionId) {
   switch (actionId) {
-    case "focus-composer": {
-      if (state.settings.mode !== "native") return;
-      closePopovers();
-      ui.chatInput.focus();
-      const end = ui.chatInput.value.length;
-      ui.chatInput.setSelectionRange(end, end);
+    case "focus-composer":
+      focusComposer();
       return;
-    }
     case "send-or-stop":
       if (state.streaming) abortActiveStream();
       else sendMessage().catch((error) => toast(error?.message || String(error), true));

@@ -53,6 +53,13 @@
         "mac": "Alt+Shift+S"
       },
       "description": "Capture a screenshot region from the active tab and send to chat"
+    },
+    "focus-sidebar": {
+      "suggested_key": {
+        "default": "Alt+I",
+        "mac": "Alt+I"
+      },
+      "description": "Focus the Browse Plus Agent Side Panel message input"
     }
   },
   "options_ui": {

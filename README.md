@@ -306,6 +306,11 @@ against the other actions):
 Use Ctrl or Alt plus a key (Escape may be used alone). Press Backspace on a
 shortcut in Settings to disable it, or **Reset all** to restore the defaults.
 
+`Alt+I` is also registered as a browser-wide extension command, so it focuses
+the Side Panel from any tab, even when the page (not the panel) has focus.
+Manage that binding on the browser's extension shortcuts page (Chrome:
+`chrome://extensions/shortcuts`).
+
 > **Custom T3 host?** Embedded mode dynamically registers `content.js` and an
 > extension-scoped framing rule for whichever **Embedded Web UI URL** you
 > configure in Settings (supported by `host_permissions`), so no manifest edits
