@@ -11,9 +11,16 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readdirSync,
+  readSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -36,6 +43,7 @@ import {
   resolveArdiaChromiumRoots,
   terminateBoundedExecChildren,
 } from "../bridge/discovery-helpers.mjs";
+import { ARDIA_PROBE_NONCE_PATTERN } from "../lib/ardia.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "bpa-ardia-unit-"));
@@ -309,7 +317,7 @@ describe("Ardia profile storage nonce probe", () => {
     return file;
   }
 
-  it("resolves ARDIA_DATA_DIR, XDG_DATA_HOME, default home, and the macOS candidate", () => {
+  it("resolves ARDIA_DATA_DIR, XDG_DATA_HOME, default home, and prefers the macOS Application Support candidate", () => {
     assert.deepEqual(resolveArdiaChromiumRoots({ env: { ARDIA_DATA_DIR: "/tmp/ardia-data" }, home: "/home/x", platform: "linux" }), [
       "/tmp/ardia-data/Chromium",
     ]);
@@ -324,10 +332,11 @@ describe("Ardia profile storage nonce probe", () => {
     assert.deepEqual(
       resolveArdiaChromiumRoots({ env: { XDG_DATA_HOME: "" }, home: "/Users/x", platform: "darwin" }),
       [
-        "/Users/x/.local/share/ardia-gpui/Chromium",
         "/Users/x/Library/Application Support/ardia-gpui/Chromium",
+        "/Users/x/.local/share/ardia-gpui/Chromium",
       ],
     );
+    assert.equal(ARDIA_BROWSER_PROBE_NONCE_RE, ARDIA_PROBE_NONCE_PATTERN);
     assert.match(uniqueNonce("x"), ARDIA_BROWSER_PROBE_NONCE_RE);
   });
 
@@ -461,6 +470,157 @@ describe("Ardia profile storage nonce probe", () => {
         maxFilesPerDir: 2,
       }),
       true,
+    );
+  });
+
+  it("gives every profile and root its own byte budget so Default cannot starve Profile 1", () => {
+    const root = makeRoot("profile-budget");
+    const nonce = uniqueNonce("p");
+    writeStorage(root, "Default", EXT_ID, "000003.log", "x".repeat(240));
+    writeStorage(root, "Profile 1", EXT_ID, "000003.log", `nonce ${nonce}`);
+    assert.equal(
+      probeArdiaProfileStorageForNonce({
+        extensionId: EXT_ID,
+        nonce,
+        env: { ARDIA_DATA_DIR: root },
+        home: root,
+        platform: "linux",
+        maxBytesPerFile: 64,
+        maxTotalBytes: 64,
+      }),
+      true,
+      "Profile 1 must get its own budget after Default exhausts its budget",
+    );
+
+    const rootA = makeRoot("root-budget-a");
+    const rootB = makeRoot("root-budget-b");
+    const rootNonce = uniqueNonce("q");
+    writeStorage(rootA, "Default", EXT_ID, "000003.log", "y".repeat(240));
+    writeStorage(rootB, "Default", EXT_ID, "000003.log", `root ${rootNonce}`);
+    assert.equal(
+      probeArdiaProfileStorageForNonce({
+        extensionId: EXT_ID,
+        nonce: rootNonce,
+        roots: [path.join(rootA, "Chromium"), path.join(rootB, "Chromium")],
+        env: { ARDIA_DATA_DIR: rootA },
+        home: rootA,
+        platform: "linux",
+        maxBytesPerFile: 64,
+        maxTotalBytes: 64,
+      }),
+      true,
+      "a later root must get its own budget after the first root is exhausted",
+    );
+  });
+
+  it("rejects ancestor symlinks in the Ardia profile path", () => {
+    const realBase = makeRoot("ancestor-real");
+    const nonce = uniqueNonce("a");
+    writeStorage(realBase, "Default", EXT_ID, "000003.log", `secret ${nonce}`);
+    const linkBase = path.join(tmpRoot, `ardia-ancestor-link-${Date.now()}`);
+    symlinkSync(realBase, linkBase);
+    assert.equal(
+      probeArdiaProfileStorageForNonce({
+        extensionId: EXT_ID,
+        nonce,
+        env: { ARDIA_DATA_DIR: linkBase },
+        home: linkBase,
+        platform: "linux",
+      }),
+      false,
+      "a symlinked ARDIA_DATA_DIR ancestor must not redirect the scan",
+    );
+
+    const realParent = makeRoot("ancestor-xdg-real");
+    writeStorage(realParent, "Default", EXT_ID, "000003.log", `xdg ${nonce}`);
+    const fakeHome = path.join(tmpRoot, `ardia-ancestor-home-${Date.now()}`);
+    mkdirSync(path.join(fakeHome, ".local"), { recursive: true });
+    symlinkSync(realParent, path.join(fakeHome, ".local", "share"));
+    assert.equal(
+      probeArdiaProfileStorageForNonce({
+        extensionId: EXT_ID,
+        nonce,
+        env: { XDG_DATA_HOME: "" },
+        home: fakeHome,
+        platform: "linux",
+      }),
+      false,
+      "a symlinked ~/.local/share ancestor must not redirect the scan",
+    );
+  });
+
+  it("uses O_NONBLOCK and O_NOFOLLOW when available and handles the O_NOFOLLOW ELOOP path", () => {
+    const root = makeRoot("eloop");
+    const nonce = uniqueNonce("e");
+    const outside = path.join(root, "outside.log");
+    writeFileSync(outside, `outside ${nonce}`);
+    const dir = path.join(root, "Chromium", "Default", "Local Extension Settings", EXT_ID);
+    mkdirSync(dir, { recursive: true });
+    const symlinkFile = path.join(dir, "000003.log");
+    symlinkSync(outside, symlinkFile);
+
+    const flagsSeen = [];
+    const lyingFs = {
+      lstatSync(target) {
+        // Simulate the file being swapped to a symlink after the pre-open lstat.
+        if (target === symlinkFile) {
+          return {
+            isFile: () => true,
+            isDirectory: () => false,
+            isSymbolicLink: () => false,
+            mtimeMs: Date.now(),
+            size: 64,
+          };
+        }
+        return lstatSync(target);
+      },
+      readdirSync: (...args) => readdirSync(...args),
+      openSync(target, flags, ...rest) {
+        flagsSeen.push(flags);
+        return openSync(target, flags, ...rest);
+      },
+      fstatSync: (fd) => fstatSync(fd),
+      readSync: (...args) => readSync(...args),
+      closeSync: (...args) => closeSync(...args),
+    };
+
+    const env = { ARDIA_DATA_DIR: root };
+    // Windows has no O_NOFOLLOW/O_NONBLOCK (0); the pre-open lstat still skips
+    // real symlinks on every platform (verified below). The ELOOP race-path
+    // test only applies when the POSIX flags exist.
+    if ((fsConstants.O_NOFOLLOW ?? 0) !== 0) {
+      assert.equal(
+        probeArdiaProfileStorageForNonce({
+          extensionId: EXT_ID,
+          nonce,
+          env,
+          home: root,
+          platform: "linux",
+          fsImpl: lyingFs,
+        }),
+        false,
+        "O_NOFOLLOW ELOOP must return no match instead of crashing or following the link",
+      );
+      const expectedFlags =
+        fsConstants.O_RDONLY |
+        (fsConstants.O_NOFOLLOW ?? 0) |
+        (fsConstants.O_NONBLOCK ?? 0);
+      assert.ok(flagsSeen.length >= 1, "open must have been attempted");
+      assert.ok(
+        flagsSeen.every((flags) => (flags & expectedFlags) === expectedFlags),
+        `expected O_NOFOLLOW/O_NONBLOCK flags (${expectedFlags}), saw ${flagsSeen.join(",")}`,
+      );
+    }
+    assert.equal(
+      probeArdiaProfileStorageForNonce({
+        extensionId: EXT_ID,
+        nonce,
+        env,
+        home: root,
+        platform: "linux",
+      }),
+      false,
+      "the pre-open lstat still rejects the real symlink on every platform",
     );
   });
 });

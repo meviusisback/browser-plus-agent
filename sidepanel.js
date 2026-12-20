@@ -34,7 +34,9 @@ import {
   BROWSER_CONTROL_PROVIDER_LABELS,
   buildPromptWithProviderInstruction,
   classifyArdiaStatusResponse,
+  cleanupArdiaProbeStorageKeys,
   copyTextWithFallback,
+  detectInsideArdiaForPage,
   formatDetectedEnvironment,
   getActiveArdiaTabId,
   getArdiaStatusView,
@@ -42,9 +44,7 @@ import {
   getProviderSnippetButtonLabel,
   getProviderSnippetName,
   normalizeBrowserControlProvider,
-  probeInsideArdiaViaBridge,
   resolveEffectiveBrowserControlProvider,
-  resolveInsideArdiaDetection,
   shouldIncludeOpenCodeMcpHint,
   shouldShowArdiaUi,
   shouldShowBrowseChip,
@@ -279,6 +279,12 @@ const state = {
   ardiaNotice: "",
   insideArdia: false,
   ardiaProbeNonce: "",
+  ardiaProbeWritten: false,
+  ardiaProbeResolved: false,
+  ardiaProbeCachedResult: null,
+  ardiaProbeInFlight: null,
+  ardiaDetectionSettled: false,
+  ardiaDetectionInFlight: null,
   effectiveBrowserProvider: "opencode",
   activeTab: null,
   attachTab: true,
@@ -326,6 +332,7 @@ async function init() {
     state.apiKeys = local[API_KEYS_KEY] || {};
     state.bridgeToken = String(local[BRIDGE_TOKEN_KEY] || "").trim();
     state.userProfile = { ...PROFILE_DEFAULTS, ...(local[USER_PROFILE_KEY] || {}) };
+    await cleanupArdiaProbeStorageKeys({ storageLocal: chrome.storage?.local });
 
     let savedSession = null;
     if (state.settings.persistChatHistory) {
@@ -1367,6 +1374,7 @@ async function fetchBridgeJson(url, timeoutMs = 2000, options = {}) {
 }
 
 async function probeNativeBackends({ forceRefresh = false } = {}) {
+  const wasBridgeOnline = state.bridgeOnline;
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
   const ollamaUrl = (state.settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
   const llamaCppUrl = (state.settings.llamaCppUrl || DEFAULTS.llamaCppUrl).replace(/\/$/, "");
@@ -1472,7 +1480,9 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   state.backendsProbed = true;
   renderAgentSelect();
   renderBrowsePill();
-  await refreshArdiaEnvironment();
+  await refreshArdiaEnvironment({
+    force: forceRefresh || (!wasBridgeOnline && state.bridgeOnline),
+  });
   if (state.messages.length === 0) renderMessages();
   if (state.bridgeOnline) warmupActiveAgent();
 }
@@ -2293,25 +2303,14 @@ function renderArdiaPill() {
   ui.ardiaPill.setAttribute("aria-label", `Ardia browser control: ${view.pillText}`);
 }
 
-async function refreshArdiaEnvironment() {
-  let tabs = [];
-  try {
-    const queried = await chrome.tabs.query({});
-    tabs = Array.isArray(queried) ? queried : [];
-  } catch {
-    tabs = [];
-  }
+async function refreshArdiaEnvironment({ force = false } = {}) {
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
-  const probeResult = await probeInsideArdiaViaBridge({
+  state.insideArdia = await detectInsideArdiaForPage({
     fetchJson: fetchBridgeJson,
     storageLocal: chrome.storage?.local,
     bridgeUrl,
     state,
-  });
-  state.insideArdia = resolveInsideArdiaDetection({
-    probeResult,
-    browserTabs: tabs,
-    ardiaStatus: state.ardiaStatus,
+    force,
   });
   state.effectiveBrowserProvider = getCurrentEffectiveBrowserProvider();
   renderArdiaPill();
@@ -2368,7 +2367,7 @@ async function refreshArdiaStatus() {
     state.ardiaNotice = "Could not reach the bridge. Start or restart the bridge service, then Refresh status.";
     toast(state.ardiaNotice, true);
   }
-  await refreshArdiaEnvironment();
+  await refreshArdiaEnvironment({ force: true });
 }
 
 async function activateArdiaTab(tabId) {

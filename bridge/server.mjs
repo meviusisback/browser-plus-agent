@@ -50,12 +50,12 @@ import { createOpenCodeManager, streamOpenCodeServerChat } from "./opencode-clie
 import { createPersistentWorkerPool, makeWorkerConfigKey } from "./persistent-workers.mjs";
 import { CLI_STREAM_MODES, createCliStreamParser } from "./stream-parsers.mjs";
 import {
-  ARDIA_BROWSER_PROBE_NONCE_RE,
   boundedExecAsync,
   createArdiaDiscoverer,
   createFastBrowseDiscoverer,
   createStaleWhileRevalidateCache,
   findArdiaBinary,
+  isValidArdiaProbeNonce,
   probeArdiaProfileStorageForNonce,
   terminateBoundedExecChildren,
 } from "./discovery-helpers.mjs";
@@ -2422,7 +2422,7 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readJsonBody(req, { maxBytes: 1024 });
       const nonce = typeof body.nonce === "string" ? body.nonce : "";
-      if (!ARDIA_BROWSER_PROBE_NONCE_RE.test(nonce)) {
+      if (!isValidArdiaProbeNonce(nonce)) {
         sendJson(req, res, 400, { ok: false, error: "Invalid nonce." });
         return;
       }

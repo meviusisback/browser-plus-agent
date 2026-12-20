@@ -28,6 +28,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ARDIA_PROBE_NONCE_PATTERN, isValidArdiaProbeNonce } from "../lib/ardia.js";
 
 export const DEFAULT_RELAY_URL = "http://127.0.0.1:19988/extension/status";
 export const DEFAULT_SETUP_TTL_MS = 5 * 60 * 1000;
@@ -949,7 +950,8 @@ export const ARDIA_CLI_CONTROL_TOGGLE = "Let the ardia command control Ardia";
 export const ARDIA_SETUP_HINT = `Open Ardia → Settings and enable "${ARDIA_CLI_CONTROL_TOGGLE}".`;
 export const ARDIA_CLI_CONTROL_OFF_MESSAGE = `Ardia CLI control is off or Ardia is unreachable. ${ARDIA_SETUP_HINT}`;
 
-export const ARDIA_BROWSER_PROBE_NONCE_RE = /^[A-Za-z0-9_-]{32,128}$/;
+export { ARDIA_PROBE_NONCE_PATTERN, isValidArdiaProbeNonce };
+export const ARDIA_BROWSER_PROBE_NONCE_RE = ARDIA_PROBE_NONCE_PATTERN;
 export const ARDIA_EXTENSION_ID_RE = /^[a-p]{32}$/;
 const ARDIA_PROFILE_DIR_RE = /^(?:Default|Profile \d+)$/;
 const DEFAULT_ARDIA_PROBE_MAX_FILES = 16;
@@ -978,10 +980,12 @@ export function resolveArdiaChromiumRoots({
   const explicit = String(env.ARDIA_DATA_DIR ?? "").trim();
   if (explicit) return [path.join(explicit, "Chromium")];
   const xdgDataHome = String(env.XDG_DATA_HOME ?? "").trim() || path.join(home, ".local", "share");
-  const roots = [path.join(xdgDataHome, "ardia-gpui", "Chromium")];
+  const roots = [];
   if (platform === "darwin") {
+    // Prefer the conventional macOS Application Support location over XDG.
     roots.push(path.join(home, "Library", "Application Support", "ardia-gpui", "Chromium"));
   }
+  roots.push(path.join(xdgDataHome, "ardia-gpui", "Chromium"));
   return Array.from(new Set(roots));
 }
 
@@ -992,6 +996,44 @@ function isNoFollowDirectory(fsImpl, target) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Validate that every path component from the filesystem root to `target`
+ * exists, is not a symbolic link, and that intermediate components are
+ * directories and the final component is a directory. This rejects ancestor
+ * symlinks (for example ~/.local/share or ARDIA_DATA_DIR parents) before any
+ * profile data is read.
+ */
+function isNoFollowDirectoryChain(fsImpl, target) {
+  if (typeof target !== "string" || !target) return false;
+  const resolved = path.resolve(target);
+  const parsed = path.parse(resolved);
+  let current = parsed.root;
+  if (!current) return false;
+  try {
+    const rootStats = fsImpl.lstatSync(current);
+    if (!rootStats || !rootStats.isDirectory() || rootStats.isSymbolicLink?.()) return false;
+  } catch {
+    return false;
+  }
+  const segments = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  for (let index = 0; index < segments.length; index += 1) {
+    current = path.join(current, segments[index]);
+    let stats;
+    try {
+      stats = fsImpl.lstatSync(current);
+    } catch {
+      return false;
+    }
+    if (!stats || stats.isSymbolicLink?.()) return false;
+    if (index === segments.length - 1) {
+      if (!stats.isDirectory()) return false;
+    } else if (!stats.isDirectory()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function listArdiaProfileDirs(fsImpl, chromiumRoot) {
@@ -1010,9 +1052,17 @@ function listArdiaProfileDirs(fsImpl, chromiumRoot) {
 function readBoundedRegularFile(fsImpl, filePath, maxBytes) {
   if (maxBytes <= 0) return null;
   const constants = fsImpl.constants?.O_RDONLY !== undefined ? fsImpl.constants : fsConstants;
+  // O_NONBLOCK prevents a FIFO race from blocking the event loop before fstat;
+  // O_NOFOLLOW rejects a final-component symlink swap on POSIX. On Windows both
+  // constants are unavailable (0), so the pre-open lstat and post-open fstat
+  // regular-file checks are the fallback protection.
+  const openFlags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0);
   let fd = -1;
   try {
-    fd = fsImpl.openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = fsImpl.openSync(filePath, openFlags);
     const stats = fsImpl.fstatSync(fd);
     if (!stats || !stats.isFile()) return null;
     const size = Number(stats.size) || 0;
@@ -1061,7 +1111,7 @@ export function probeArdiaProfileStorageForNonce({
   const id = typeof extensionId === "string" ? extensionId : "";
   const probe = typeof nonce === "string" ? nonce : "";
   if (!ARDIA_EXTENSION_ID_RE.test(id)) return false;
-  if (!ARDIA_BROWSER_PROBE_NONCE_RE.test(probe)) return false;
+  if (!isValidArdiaProbeNonce(probe)) return false;
 
   const search = Buffer.from(probe, "utf8");
   const candidateRoots = Array.isArray(roots)
@@ -1069,13 +1119,14 @@ export function probeArdiaProfileStorageForNonce({
     : resolveArdiaChromiumRoots({ env, home, platform });
   const fileLimit = Math.max(1, Number(maxFilesPerDir) || DEFAULT_ARDIA_PROBE_MAX_FILES);
   const fileBytes = Math.max(1, Number(maxBytesPerFile) || DEFAULT_ARDIA_PROBE_MAX_FILE_BYTES);
-  let remainingTotal = Math.max(1, Number(maxTotalBytes) || DEFAULT_ARDIA_PROBE_MAX_TOTAL_BYTES);
+  const profileBudget = Math.max(1, Number(maxTotalBytes) || DEFAULT_ARDIA_PROBE_MAX_TOTAL_BYTES);
 
   for (const root of candidateRoots) {
-    if (remainingTotal <= 0) break;
-    if (typeof root !== "string" || !isNoFollowDirectory(fsImpl, root)) continue;
+    if (typeof root !== "string" || !isNoFollowDirectoryChain(fsImpl, root)) continue;
     for (const profileName of listArdiaProfileDirs(fsImpl, root)) {
-      if (remainingTotal <= 0) break;
+      // Give every root/profile its own byte budget so an exhausted Default
+      // profile cannot starve Profile 1 or a later macOS/XDG root.
+      let remainingTotal = profileBudget;
       const storageRoot = path.join(root, profileName, "Local Extension Settings");
       if (!isNoFollowDirectory(fsImpl, storageRoot)) continue;
       const extensionDir = path.join(storageRoot, id);

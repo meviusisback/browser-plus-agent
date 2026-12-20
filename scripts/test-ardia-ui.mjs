@@ -16,11 +16,13 @@ import { fileURLToPath } from "node:url";
 import { DEFAULTS } from "../lib/config.js";
 import {
   ARDIA_AGENT_SNIPPET,
+  ARDIA_BROWSER_CONFIRMED_KEY,
   ARDIA_BROWSER_CONTEXT_PATH,
   ARDIA_CLI_CONTROL_TOGGLE,
   ARDIA_ENV_NOT_READY,
   ARDIA_OLD_BRIDGE_MESSAGE,
   ARDIA_OLD_BRIDGE_RESTART_HINT,
+  ARDIA_PROBE_FALSE_RETRY_MS,
   ARDIA_PROBE_KEY_PREFIX,
   ARDIA_PROMPT_INSTRUCTION,
   ARDIA_QUICK_COMMANDS,
@@ -33,8 +35,11 @@ import {
   applyProviderPromptInstruction,
   buildPromptWithProviderInstruction,
   classifyArdiaStatusResponse,
+  cleanupArdiaProbeStorageKeys,
+  clearArdiaBrowserConfirmation,
   copyTextWithFallback,
   detectInsideArdia,
+  detectInsideArdiaForPage,
   formatDetectedEnvironment,
   generateArdiaProbeNonce,
   getActiveArdiaTabId,
@@ -47,11 +52,13 @@ import {
   isValidArdiaProbeNonce,
   normalizeBrowserControlProvider,
   probeInsideArdiaViaBridge,
+  readArdiaBrowserConfirmation,
   resolveEffectiveBrowserControlProvider,
   resolveInsideArdiaDetection,
   shouldIncludeOpenCodeMcpHint,
   shouldShowArdiaUi,
   shouldShowBrowseChip,
+  writeArdiaBrowserConfirmation,
 } from "../lib/ardia.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -152,6 +159,38 @@ describe("effective browser control provider", () => {
 });
 
 describe("Ardia browser probe helpers", () => {
+  function makeStorageLocal(initial = {}) {
+    const data = { ...initial };
+    const writes = [];
+    const removes = [];
+    return {
+      data,
+      writes,
+      removes,
+      async get(key) {
+        if (key === null || key === undefined) return { ...data };
+        if (Array.isArray(key)) {
+          const out = {};
+          for (const k of key) if (k in data) out[k] = data[k];
+          return out;
+        }
+        if (typeof key === "string") return key in data ? { [key]: data[key] } : {};
+        return {};
+      },
+      async set(patch) {
+        writes.push(patch);
+        Object.assign(data, patch);
+      },
+      async remove(keys) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) {
+          removes.push(k);
+          delete data[k];
+        }
+      },
+    };
+  }
+
   it("generates a 48-char hex probe nonce and validates the probe pattern", () => {
     const nonce = generateArdiaProbeNonce({
       cryptoImpl: {
@@ -173,17 +212,13 @@ describe("Ardia browser probe helpers", () => {
     assert.equal(isValidArdiaProbeNonce(42), false);
     assert.equal(getArdiaProbeStorageKey(nonce), `${ARDIA_PROBE_KEY_PREFIX}${nonce}`);
     assert.equal(ARDIA_PROBE_KEY_PREFIX, "__bpaArdiaProbe_");
+    assert.equal(ARDIA_BROWSER_CONFIRMED_KEY, "__bpaArdiaBrowserConfirmed");
   });
 
-  it("writes one stable nonce key per page state and posts it to the bridge endpoint", async () => {
+  it("writes the nonce key once, removes it after resolution, and caches the page answer", async () => {
     const state = {};
-    const writes = [];
+    const storageLocal = makeStorageLocal();
     const calls = [];
-    const storageLocal = {
-      set: async (patch) => {
-        writes.push(patch);
-      },
-    };
     const fetchJson = async (url, timeoutMs, options) => {
       calls.push({ url, timeoutMs, options });
       return { ok: true, insideArdia: true };
@@ -204,16 +239,35 @@ describe("Ardia browser probe helpers", () => {
       true,
     );
     const nonce = state.ardiaProbeNonce;
+    const probeKey = getArdiaProbeStorageKey(nonce);
     assert.equal(isValidArdiaProbeNonce(nonce), true);
     assert.equal(nonce, "07".repeat(24));
-    assert.equal(writes.length, 1);
-    assert.deepEqual(Object.keys(writes[0]), [getArdiaProbeStorageKey(nonce)]);
-    assert.equal(typeof writes[0][getArdiaProbeStorageKey(nonce)], "number");
+    assert.equal(storageLocal.writes.length, 1);
+    assert.deepEqual(Object.keys(storageLocal.writes[0]), [probeKey]);
+    assert.equal(typeof storageLocal.writes[0][probeKey], "number");
+    assert.deepEqual(storageLocal.removes, [probeKey]);
+    assert.equal(probeKey in storageLocal.data, false);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, `http://127.0.0.1:4773${ARDIA_BROWSER_CONTEXT_PATH}`);
     assert.equal(calls[0].options.method, "POST");
     assert.deepEqual(calls[0].options.headers, { "Content-Type": "application/json" });
     assert.deepEqual(JSON.parse(calls[0].options.body), { nonce });
+    assert.equal(state.ardiaProbeResolved, true);
+    assert.equal(state.ardiaProbeCachedResult, true);
+
+    assert.equal(
+      await probeInsideArdiaViaBridge({
+        fetchJson,
+        storageLocal,
+        bridgeUrl: "http://127.0.0.1:4773",
+        state,
+        cryptoImpl: fixedCrypto,
+      }),
+      true,
+    );
+    assert.equal(calls.length, 1, "cached page result must not re-probe");
+    assert.equal(storageLocal.writes.length, 1, "cached page result must not re-write the probe key");
+    assert.equal(state.ardiaProbeNonce, nonce, "same page load must keep one nonce");
 
     await probeInsideArdiaViaBridge({
       fetchJson,
@@ -221,28 +275,126 @@ describe("Ardia browser probe helpers", () => {
       bridgeUrl: "http://127.0.0.1:4773",
       state,
       cryptoImpl: fixedCrypto,
+      force: true,
     });
-    assert.equal(state.ardiaProbeNonce, nonce, "same page load must keep one nonce");
-    assert.equal(calls.length, 2);
-    assert.equal(JSON.parse(calls[1].options.body).nonce, nonce);
+    assert.equal(calls.length, 2, "force re-probes");
+    assert.equal(JSON.parse(calls[1].options.body).nonce, nonce, "force keeps the same page nonce");
   });
 
-  it("returns false when the bridge answers insideArdia:false and null when the endpoint is unavailable", async () => {
+  it("writes the nonce key only once while the probe stays unavailable", async () => {
     const state = {};
-    const storageLocal = { set: async () => {} };
+    const storageLocal = makeStorageLocal();
+    const calls = [];
+    const fetchJson = async () => {
+      calls.push(1);
+      return null;
+    };
     const fixedCrypto = { getRandomValues: (bytes) => bytes.fill(3) };
-    const probe = (res) =>
+    const probe = () =>
       probeInsideArdiaViaBridge({
-        fetchJson: async () => res,
+        fetchJson,
         storageLocal,
         bridgeUrl: "http://127.0.0.1:4773",
         state,
         cryptoImpl: fixedCrypto,
       });
+    assert.equal(await probe(), null);
+    assert.equal(await probe(), null);
+    assert.equal(calls.length, 2, "unavailable probe retries on later refreshes");
+    assert.equal(storageLocal.writes.length, 1, "the page nonce key is written once, not per poll");
+    assert.equal(storageLocal.removes.length, 0, "unresolved probe key stays for the next attempt");
+    assert.equal(state.ardiaProbeWritten, true);
+    assert.equal(state.ardiaProbeResolved, false);
+  });
 
-    assert.equal(await probe({ ok: true, insideArdia: false }), false);
-    assert.equal(await probe({ ok: true, insideArdia: true }), true);
-    for (const unavailable of [
+  it("retries an explicit false once after a short delay before trusting it", async () => {
+    const fixedCrypto = { getRandomValues: (bytes) => bytes.fill(4) };
+    const run = async (responses) => {
+      const state = {};
+      const storageLocal = makeStorageLocal();
+      const sleeps = [];
+      let index = 0;
+      const fetchJson = async () => {
+        const res = responses[Math.min(index, responses.length - 1)];
+        index += 1;
+        return res;
+      };
+      const result = await probeInsideArdiaViaBridge({
+        fetchJson,
+        storageLocal,
+        bridgeUrl: "http://127.0.0.1:4773",
+        state,
+        cryptoImpl: fixedCrypto,
+        sleepImpl: async (ms) => sleeps.push(ms),
+      });
+      return { result, sleeps, calls: index, state, storageLocal };
+    };
+
+    const falseFalse = await run([
+      { ok: true, insideArdia: false },
+      { ok: true, insideArdia: false },
+    ]);
+    assert.equal(falseFalse.result, false);
+    assert.equal(falseFalse.calls, 2);
+    assert.deepEqual(falseFalse.sleeps, [ARDIA_PROBE_FALSE_RETRY_MS]);
+    assert.equal(falseFalse.state.ardiaProbeResolved, true);
+    assert.equal(falseFalse.storageLocal.removes.length, 1);
+
+    const falseTrue = await run([
+      { ok: true, insideArdia: false },
+      { ok: true, insideArdia: true },
+    ]);
+    assert.equal(falseTrue.result, true, "storage flush timing retry can still prove Ardia");
+    assert.equal(falseTrue.calls, 2);
+    assert.equal(falseTrue.storageLocal.removes.length, 1);
+
+    const falseUnavailable = await run([
+      { ok: true, insideArdia: false },
+      null,
+    ]);
+    assert.equal(falseUnavailable.result, false, "the explicit first false is trusted after one retry");
+    assert.equal(falseUnavailable.calls, 2);
+
+    const nullOnly = await run([null]);
+    assert.equal(nullOnly.result, null);
+    assert.equal(nullOnly.calls, 1, "unavailable responses are not retried as an explicit false");
+  });
+
+  it("single-flights concurrent probes for the same page state", async () => {
+    const state = {};
+    const storageLocal = makeStorageLocal();
+    let resolveFetch = null;
+    let calls = 0;
+    const fetchJson = () => {
+      calls += 1;
+      return new Promise((resolve) => {
+        resolveFetch = resolve;
+      });
+    };
+    const fixedCrypto = { getRandomValues: (bytes) => bytes.fill(5) };
+    const first = probeInsideArdiaViaBridge({
+      fetchJson,
+      storageLocal,
+      bridgeUrl: "http://127.0.0.1:4773",
+      state,
+      cryptoImpl: fixedCrypto,
+    });
+    const second = probeInsideArdiaViaBridge({
+      fetchJson,
+      storageLocal,
+      bridgeUrl: "http://127.0.0.1:4773",
+      state,
+      cryptoImpl: fixedCrypto,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 1);
+    assert.equal(storageLocal.writes.length, 1);
+    resolveFetch({ ok: true, insideArdia: true });
+    assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  });
+
+  it("returns null when the endpoint is unavailable or the nonce key cannot be written", async () => {
+    const responses = [
       null,
       undefined,
       { ok: false, error: "Not found", httpStatus: 404 },
@@ -251,15 +403,35 @@ describe("Ardia browser probe helpers", () => {
       { ok: true },
       { ok: true, insideArdia: "true" },
       { insideArdia: true },
-    ]) {
-      assert.equal(await probe(unavailable), null, JSON.stringify(unavailable));
+    ];
+    const fixedCrypto = { getRandomValues: (bytes) => bytes.fill(3) };
+    for (const response of responses) {
+      const state = {};
+      const storageLocal = makeStorageLocal();
+      assert.equal(
+        await probeInsideArdiaViaBridge({
+          fetchJson: async () => response,
+          storageLocal,
+          bridgeUrl: "http://127.0.0.1:4773",
+          state,
+          cryptoImpl: fixedCrypto,
+          sleepImpl: async () => {},
+        }),
+        null,
+        JSON.stringify(response),
+      );
+      assert.equal(state.ardiaProbeResolved, false);
     }
     assert.equal(
       await probeInsideArdiaViaBridge({
         fetchJson: async () => ({ ok: true, insideArdia: true }),
-        storageLocal: { set: async () => { throw new Error("quota"); } },
+        storageLocal: {
+          set: async () => {
+            throw new Error("quota");
+          },
+        },
         bridgeUrl: "http://127.0.0.1:4773",
-        state,
+        state: {},
         cryptoImpl: fixedCrypto,
       }),
       null,
@@ -269,60 +441,227 @@ describe("Ardia browser probe helpers", () => {
         fetchJson: async () => {
           throw new Error("offline");
         },
-        storageLocal,
+        storageLocal: makeStorageLocal(),
         bridgeUrl: "http://127.0.0.1:4773",
-        state,
+        state: {},
         cryptoImpl: fixedCrypto,
       }),
       null,
     );
   });
 
-  it("resolves probe true/false directly and falls back to CLI-ready tab overlap only when unknown", () => {
+  it("resolves only probe true/false or the persisted confirmation marker (no tab-overlap fallback)", () => {
     const overlapping = [{ url: "https://docs.example.test/a", title: "Alpha", active: true }];
-    assert.equal(
-      resolveInsideArdiaDetection({ probeResult: true, browserTabs: [], ardiaStatus: null }),
-      true,
-      "probe true wins even without CLI status or tab overlap",
-    );
-    assert.equal(
-      resolveInsideArdiaDetection({
-        probeResult: true,
-        browserTabs: overlapping,
-        ardiaStatus: { ...READY_STATUS, status: "cli-control-off" },
-      }),
-      true,
-    );
+    assert.equal(resolveInsideArdiaDetection({ probeResult: true }), true);
+    assert.equal(resolveInsideArdiaDetection({ probeResult: true, confirmedProof: false }), true);
+    assert.equal(resolveInsideArdiaDetection({ probeResult: false, confirmedProof: true }), false);
+    assert.equal(resolveInsideArdiaDetection({ probeResult: true, confirmedProof: true }), true);
+    assert.equal(resolveInsideArdiaDetection({ probeResult: null, confirmedProof: true }), true);
+    assert.equal(resolveInsideArdiaDetection({ probeResult: null, confirmedProof: false }), false);
+    assert.equal(resolveInsideArdiaDetection({ probeResult: null }), false);
     assert.equal(
       resolveInsideArdiaDetection({
-        probeResult: false,
+        probeResult: null,
+        confirmedProof: false,
         browserTabs: overlapping,
         ardiaStatus: READY_STATUS,
       }),
       false,
-      "probe false must hide Ardia even when CLI tabs overlap",
+      "legacy tab overlap arguments must not enable insideArdia in production resolution",
     );
-    assert.equal(
-      resolveInsideArdiaDetection({
-        probeResult: null,
-        browserTabs: overlapping,
-        ardiaStatus: READY_STATUS,
-      }),
-      true,
-      "unknown probe falls back to legacy tab overlap",
-    );
-    assert.equal(
-      resolveInsideArdiaDetection({
-        probeResult: null,
-        browserTabs: overlapping,
-        ardiaStatus: { ...READY_STATUS, status: "cli-control-off" },
-      }),
-      false,
-    );
-    assert.equal(
-      resolveInsideArdiaDetection({ probeResult: undefined, browserTabs: [], ardiaStatus: null }),
-      false,
-    );
+  });
+
+  it("reads, writes, clears, and cleans probe storage keys safely", async () => {
+    const now = 10_000_000;
+    const oldKey = `${ARDIA_PROBE_KEY_PREFIX}${"o".repeat(48)}`;
+    const otherPageKey = `${ARDIA_PROBE_KEY_PREFIX}${"r".repeat(48)}`;
+    const keepKey = `${ARDIA_PROBE_KEY_PREFIX}${"k".repeat(48)}`;
+    const storageLocal = makeStorageLocal({
+      [oldKey]: now - 3_600_001,
+      [otherPageKey]: now - 1000,
+      [keepKey]: 1,
+      [ARDIA_BROWSER_CONFIRMED_KEY]: now - 1000,
+      unrelated: "keep",
+    });
+    assert.equal(await readArdiaBrowserConfirmation({ storageLocal }), true);
+    assert.equal(await writeArdiaBrowserConfirmation({ storageLocal, now: () => now }), true);
+    assert.equal(storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY], now);
+    assert.equal(await clearArdiaBrowserConfirmation({ storageLocal }), true);
+    assert.equal(ARDIA_BROWSER_CONFIRMED_KEY in storageLocal.data, false);
+    assert.equal(await readArdiaBrowserConfirmation({ storageLocal }), false);
+
+    const removed = await cleanupArdiaProbeStorageKeys({ storageLocal, keepKey });
+    assert.equal(removed, 2);
+    assert.equal(oldKey in storageLocal.data, false);
+    assert.equal(otherPageKey in storageLocal.data, false);
+    assert.equal(keepKey in storageLocal.data, true);
+    assert.equal("unrelated" in storageLocal.data, true);
+  });
+
+  it("page detection writes the marker on true, clears it on explicit false, and survives bridge outages only with the marker", async () => {
+    const fixedCrypto = { getRandomValues: (bytes) => bytes.fill(9) };
+    const probeUrl = `http://127.0.0.1:4773${ARDIA_BROWSER_CONTEXT_PATH}`;
+
+    // Probe true -> marker written, probe key removed, decision cached.
+    {
+      const state = {};
+      const storageLocal = makeStorageLocal();
+      let calls = 0;
+      const fetchJson = async () => {
+        calls += 1;
+        return { ok: true, insideArdia: true };
+      };
+      const inside = await detectInsideArdiaForPage({
+        fetchJson,
+        storageLocal,
+        bridgeUrl: "http://127.0.0.1:4773",
+        state,
+        cryptoImpl: fixedCrypto,
+        now: () => 12345,
+        sleepImpl: async () => {},
+      });
+      assert.equal(inside, true);
+      assert.equal(state.insideArdia, true);
+      assert.equal(state.ardiaDetectionSettled, true);
+      assert.equal(storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY], 12345);
+      assert.equal(storageLocal.removes.includes(getArdiaProbeStorageKey(state.ardiaProbeNonce)), true);
+      assert.equal(
+        await detectInsideArdiaForPage({
+          fetchJson,
+          storageLocal,
+          bridgeUrl: "http://127.0.0.1:4773",
+          state,
+          cryptoImpl: fixedCrypto,
+          sleepImpl: async () => {},
+        }),
+        true,
+      );
+      assert.equal(calls, 1, "settled page must not keep probing");
+    }
+
+    // Explicit false (retried once) clears a previous marker and hides.
+    {
+      const state = {};
+      const storageLocal = makeStorageLocal({ [ARDIA_BROWSER_CONFIRMED_KEY]: 777 });
+      let calls = 0;
+      const sleeps = [];
+      const fetchJson = async () => {
+        calls += 1;
+        return { ok: true, insideArdia: false };
+      };
+      const inside = await detectInsideArdiaForPage({
+        fetchJson,
+        storageLocal,
+        bridgeUrl: "http://127.0.0.1:4773",
+        state,
+        cryptoImpl: fixedCrypto,
+        sleepImpl: async (ms) => sleeps.push(ms),
+      });
+      assert.equal(inside, false);
+      assert.equal(calls, 2);
+      assert.deepEqual(sleeps, [ARDIA_PROBE_FALSE_RETRY_MS]);
+      assert.equal(storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY], undefined);
+      assert.equal(state.insideArdia, false);
+      assert.equal(state.ardiaDetectionSettled, true);
+    }
+
+    // Probe unavailable + marker true -> visible, probe key removed, cached.
+    {
+      const state = {};
+      const storageLocal = makeStorageLocal({ [ARDIA_BROWSER_CONFIRMED_KEY]: 777 });
+      let calls = 0;
+      const fetchJson = async () => {
+        calls += 1;
+        throw new Error("offline");
+      };
+      assert.equal(
+        await detectInsideArdiaForPage({
+          fetchJson,
+          storageLocal,
+          bridgeUrl: "http://127.0.0.1:4773",
+          state,
+          cryptoImpl: fixedCrypto,
+          sleepImpl: async () => {},
+        }),
+        true,
+      );
+      assert.equal(calls, 1);
+      assert.equal(storageLocal.data[ARDIA_BROWSER_CONFIRMED_KEY], 777);
+      assert.equal(storageLocal.removes.includes(getArdiaProbeStorageKey(state.ardiaProbeNonce)), true);
+      assert.equal(state.insideArdia, true);
+      assert.equal(state.ardiaDetectionSettled, true);
+      assert.equal(
+        await detectInsideArdiaForPage({
+          fetchJson,
+          storageLocal,
+          bridgeUrl: "http://127.0.0.1:4773",
+          state,
+          cryptoImpl: fixedCrypto,
+          sleepImpl: async () => {},
+        }),
+        true,
+      );
+      assert.equal(calls, 1, "marker-resolved page is cached");
+    }
+
+    // Probe unavailable + no marker -> hidden, unresolved, retries without rewriting.
+    {
+      const state = {};
+      const storageLocal = makeStorageLocal();
+      let calls = 0;
+      const fetchJson = async () => {
+        calls += 1;
+        return null;
+      };
+      const options = {
+        fetchJson,
+        storageLocal,
+        bridgeUrl: "http://127.0.0.1:4773",
+        state,
+        cryptoImpl: fixedCrypto,
+        sleepImpl: async () => {},
+      };
+      assert.equal(await detectInsideArdiaForPage(options), false);
+      assert.equal(state.insideArdia, false);
+      assert.equal(state.ardiaDetectionSettled, false);
+      assert.equal(storageLocal.writes.length, 1);
+      assert.equal(ARDIA_BROWSER_CONFIRMED_KEY in storageLocal.data, false);
+      assert.equal(await detectInsideArdiaForPage(options), false);
+      assert.equal(calls, 2, "unresolved page retries on later refreshes");
+      assert.equal(storageLocal.writes.length, 1, "retry must not rewrite the probe key");
+    }
+
+    // Explicit false after marker true and force re-probe clears marker.
+    {
+      const state = {};
+      const storageLocal = makeStorageLocal({ [ARDIA_BROWSER_CONFIRMED_KEY]: 777 });
+      const fetchJson = async () => ({ ok: true, insideArdia: false });
+      assert.equal(
+        await detectInsideArdiaForPage({
+          fetchJson,
+          storageLocal,
+          bridgeUrl: "http://127.0.0.1:4773",
+          state,
+          cryptoImpl: fixedCrypto,
+          sleepImpl: async () => {},
+        }),
+        false,
+      );
+      assert.equal(ARDIA_BROWSER_CONFIRMED_KEY in storageLocal.data, false);
+      assert.equal(
+        await detectInsideArdiaForPage({
+          fetchJson,
+          storageLocal,
+          bridgeUrl: "http://127.0.0.1:4773",
+          state,
+          cryptoImpl: fixedCrypto,
+          sleepImpl: async () => {},
+          force: true,
+        }),
+        false,
+      );
+    }
+    assert.match(probeUrl, /browser-context$/);
   });
 });
 
@@ -707,7 +1046,11 @@ describe("Ardia snippet and quick commands", () => {
       assert.match(doc, /\/api\/ardia\/browser-context/);
       assert.match(doc, /CLI control is off|CLI control off|cannot detect Ardia with CLI control off/i);
       assert.match(doc, /Browse/i);
-      assert.match(doc, /fallback|falls back/i);
+      assert.match(doc, /no tab-overlap fallback/i);
+      assert.match(doc, /__bpaArdiaBrowserConfirmed|confirmation marker/i);
+      assert.match(doc, /offline|old bridge/i);
+      assert.match(doc, /copy controls stay\s+usable/i);
+      assert.match(doc, /tabs section stays visible/i);
     }
     assert.match(readme, /Browse\*\* chip is hidden|Browse\*\* chip hidden|Browse\*\* chip is visible/i);
     assert.match(skill, /Browse\*\* chip is hidden/i);
@@ -801,12 +1144,13 @@ describe("extension controls and rendering safety", () => {
     assert.match(sidepanelJs, /insideArdia:\s*state\.insideArdia === true/);
     assert.doesNotMatch(sidepanelJs, /applyProviderPromptInstruction\(/);
     assert.match(sidepanelJs, /shouldIncludeOpenCodeMcpHint\(/);
-    assert.match(sidepanelJs, /probeInsideArdiaViaBridge\(/);
-    assert.match(sidepanelJs, /resolveInsideArdiaDetection\(/);
+    assert.match(sidepanelJs, /detectInsideArdiaForPage\(/);
+    assert.match(sidepanelJs, /cleanupArdiaProbeStorageKeys\(/);
+    assert.doesNotMatch(sidepanelJs, /detectInsideArdia\(/, "production side panel must not use tab-overlap detection");
     assert.match(sidepanelJs, /shouldShowArdiaUi\(state\.insideArdia\)/);
     assert.match(sidepanelJs, /shouldShowBrowseChip\(/);
     assert.match(sidepanelJs, /function renderBrowsePill\(\)[\s\S]*?ui\.browsePill\.hidden = true[\s\S]*?ui\.browsePill\.hidden = false/);
-    assert.match(sidepanelJs, /async function refreshArdiaEnvironment\(\)[\s\S]*?renderArdiaPill\(\)[\s\S]*?renderArdiaPanel\(\)[\s\S]*?renderBrowsePill\(\)/);
+    assert.match(sidepanelJs, /async function refreshArdiaEnvironment\(\{ force = false \} = \{\}\)[\s\S]*?detectInsideArdiaForPage\([\s\S]*?renderArdiaPill\(\)[\s\S]*?renderArdiaPanel\(\)[\s\S]*?renderBrowsePill\(\)/);
     assert.match(sidepanelJs, /ui\.ardiaPill\.setAttribute\("aria-expanded", "false"\)/);
     assert.match(sidepanelJs, /quickNav && browseMcpConfigured/);
     assert.doesNotMatch(sidepanelJs, /quickNav && usesBrowseMcp/);
@@ -894,8 +1238,9 @@ describe("extension controls and rendering safety", () => {
     assert.match(optionsCss, /\.ardia-provider-block\[hidden\]\s*\{[^}]*display:\s*none\s*!important/);
     assert.match(optionsJs, /ardiaProvider:\s*document\.getElementById\("ardia-provider"\)/);
     assert.match(optionsJs, /ui\.ardiaProvider\.hidden = !shouldShowArdiaUi\(insideArdia\)/);
-    assert.match(optionsJs, /probeInsideArdiaViaBridge\(/);
-    assert.match(optionsJs, /resolveInsideArdiaDetection\(/);
+    assert.match(optionsJs, /detectInsideArdiaForPage\(/);
+    assert.match(optionsJs, /cleanupArdiaProbeStorageKeys\(/);
+    assert.doesNotMatch(optionsJs, /detectInsideArdia\(/, "production options page must not use tab-overlap detection");
     assert.match(optionsJs, /\/api\/ardia\/status\?refresh=1/);
     assert.match(optionsJs, /\/api\/ardia\/tabs\/activate/);
     assert.match(optionsJs, /BROWSER_CONTROL_PROVIDER_LABELS/);
