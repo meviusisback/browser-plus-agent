@@ -25,6 +25,27 @@ import {
 } from "./lib/config.js";
 import { buildToolConfirmationView, runDirectChat } from "./lib/direct-llm.js";
 import { escapeHtml, renderMarkdownLite } from "./lib/markdown.js";
+import {
+  ARDIA_OLD_BRIDGE_MESSAGE,
+  ARDIA_OLD_BRIDGE_RESTART_HINT,
+  ARDIA_QUICK_COMMANDS_TEXT,
+  ARDIA_TAB_ID_CLIENT_RE,
+  BROWSER_CONTROL_AUTO_DESCRIPTION,
+  BROWSER_CONTROL_PROVIDER_LABELS,
+  buildPromptWithProviderInstruction,
+  classifyArdiaStatusResponse,
+  copyTextWithFallback,
+  detectInsideArdia,
+  formatDetectedEnvironment,
+  getActiveArdiaTabId,
+  getArdiaStatusView,
+  getProviderAgentSnippet,
+  getProviderSnippetButtonLabel,
+  getProviderSnippetName,
+  normalizeBrowserControlProvider,
+  resolveEffectiveBrowserControlProvider,
+  shouldIncludeOpenCodeMcpHint,
+} from "./lib/ardia.js";
 import { isWebLookupPrompt } from "./lib/web-tools.js";
 import { createWorkflowUI } from "./lib/workflow-ui.js";
 import { WORKFLOWS_KEY } from "./lib/workflows.js";
@@ -72,7 +93,7 @@ const BROWSE_ACTIONS = [
     desc: "Inspect fields and fill inputs",
     autoSend: false,
     prompt:
-      "Use browse to inspect the form on the active page, ask me for any details you need, and fill out the fields: ",
+      "Inspect the form on the active page, ask me for any details you need, and fill out the fields: ",
   },
   {
     id: "complete-flow",
@@ -81,7 +102,7 @@ const BROWSE_ACTIONS = [
     desc: "Step through multi-step UI",
     autoSend: false,
     prompt:
-      "Use browse to walk through and complete the current flow on the active page, pausing before any final irreversible submit. Goal: ",
+      "Walk through and complete the current flow on the active page, pausing before any final irreversible submit. Goal: ",
   },
   {
     id: "checkout",
@@ -90,7 +111,7 @@ const BROWSE_ACTIONS = [
     desc: "Prepares cart, pauses to pay",
     autoSend: false,
     prompt:
-      "Use browse to review the product or cart on this page, fill in checkout steps, and STOP right before final payment confirmation so I can review and approve. Details: ",
+      "Review the product or cart on this page, fill in checkout steps, and STOP right before final payment confirmation so I can review and approve. Details: ",
   },
   {
     id: "extract",
@@ -99,7 +120,7 @@ const BROWSE_ACTIONS = [
     desc: "Pull table, prices or links",
     autoSend: true,
     prompt:
-      "Use browse to inspect the active page and extract its main structured data, prices, or links into a clean table.",
+      "Inspect the active page and extract its main structured data, prices, or links into a clean table.",
   },
   {
     id: "summarize",
@@ -108,7 +129,7 @@ const BROWSE_ACTIONS = [
     desc: "Concise key takeaways",
     autoSend: true,
     prompt:
-      "Use browse to read the active page and give me a concise summary with the key takeaways.",
+      "Read the active page and give me a concise summary with the key takeaways.",
   },
   {
     id: "act",
@@ -116,7 +137,7 @@ const BROWSE_ACTIONS = [
     title: "Click & navigate",
     desc: "Tell Browse what to do",
     autoSend: false,
-    prompt: "Use browse on the active page to: ",
+    prompt: "On the active page, do this: ",
   },
 ];
 
@@ -174,6 +195,29 @@ const ui = {
   effortPills: document.getElementById("effortPills"),
   browsePill: document.getElementById("browsePill"),
   ardiaPill: document.getElementById("ardiaPill"),
+  ardiaPanel: document.getElementById("ardiaPanel"),
+  ardiaPanelClose: document.getElementById("ardiaPanelClose"),
+  ardiaPanelStatus: document.getElementById("ardiaPanelStatus"),
+  ardiaEffectiveProvider: document.getElementById("ardiaEffectiveProvider"),
+  ardiaDetectedEnv: document.getElementById("ardiaDetectedEnv"),
+  ardiaProviderSelect: document.getElementById("ardiaProviderSelect"),
+  ardiaProviderHint: document.getElementById("ardiaProviderHint"),
+  ardiaRefreshBtn: document.getElementById("ardiaRefreshBtn"),
+  ardiaFocusActiveBtn: document.getElementById("ardiaFocusActiveBtn"),
+  ardiaOpenGuideBtn: document.getElementById("ardiaOpenGuideBtn"),
+  ardiaOldBridge: document.getElementById("ardiaOldBridge"),
+  ardiaOldBridgeMessage: document.getElementById("ardiaOldBridgeMessage"),
+  ardiaOldBridgeHint: document.getElementById("ardiaOldBridgeHint"),
+  ardiaSetup: document.getElementById("ardiaSetup"),
+  ardiaSetupMessage: document.getElementById("ardiaSetupMessage"),
+  ardiaSetupSteps: document.getElementById("ardiaSetupSteps"),
+  ardiaTabsSection: document.getElementById("ardiaTabsSection"),
+  ardiaTabsList: document.getElementById("ardiaTabsList"),
+  ardiaCopySnippetBtn: document.getElementById("ardiaCopySnippetBtn"),
+  ardiaCopyCommandsBtn: document.getElementById("ardiaCopyCommandsBtn"),
+  ardiaSnippetText: document.getElementById("ardiaSnippetText"),
+  ardiaCommandsText: document.getElementById("ardiaCommandsText"),
+  ardiaCopyFeedback: document.getElementById("ardiaCopyFeedback"),
   newChat: document.getElementById("newChat"),
   workflowsToggle: document.getElementById("workflowsToggle"),
   workflowsRunDot: document.getElementById("workflowsRunDot"),
@@ -226,6 +270,12 @@ const state = {
   backendsProbed: false,
   browseStatus: null,
   ardiaStatus: null,
+  ardiaBridgeStale: false,
+  ardiaRefreshing: false,
+  ardiaActivatingTabId: "",
+  ardiaNotice: "",
+  insideArdia: false,
+  effectiveBrowserProvider: "opencode",
   activeTab: null,
   attachTab: true,
   attachProfile: false,
@@ -548,35 +598,30 @@ function bindEvents() {
     }
     openOptions();
   });
-  ui.ardiaPill?.addEventListener("click", async () => {
-    const ardia = state.ardiaStatus;
-    if (!state.bridgeOnline || !ardia || ardia.status !== "ready") {
-      openOptions();
-      return;
-    }
-    const targetId =
-      ardia.activeTabId ||
-      (Array.isArray(ardia.tabs) ? (ardia.tabs.find((t) => t.active) || ardia.tabs[0])?.id : null);
-    if (!targetId) {
-      toast("No Ardia tab is open to focus.", true);
-      return;
-    }
-    const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
-    const res = await fetchBridgeJson(
-      `${bridgeUrl}/api/ardia/tabs/activate`,
-      4000,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tabId: targetId }),
-      },
-    );
-    if (res?.ok) {
-      toast("Focused the Ardia tab.");
-      return;
-    }
-    toast(res?.error || "Could not focus the Ardia tab.", true);
+  ui.ardiaPill?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!ui.ardiaPanel) return;
+    const opening = ui.ardiaPanel.hidden;
+    closePopovers();
+    ui.ardiaPanel.hidden = !opening;
+    ui.ardiaPill.setAttribute("aria-expanded", String(opening));
+    if (opening) renderArdiaPanel();
   });
+  ui.ardiaPanelClose?.addEventListener("click", () => closeArdiaPanel());
+  ui.ardiaProviderSelect?.addEventListener("change", async () => {
+    const provider = normalizeBrowserControlProvider(ui.ardiaProviderSelect.value);
+    state.settings.browserControlProvider = provider;
+    await chrome.storage.sync.set({ browserControlProvider: provider });
+    await refreshArdiaEnvironment();
+  });
+  ui.ardiaRefreshBtn?.addEventListener("click", () => refreshArdiaStatus());
+  ui.ardiaFocusActiveBtn?.addEventListener("click", () => {
+    const targetId = getActiveArdiaTabId(state.ardiaStatus);
+    if (targetId) activateArdiaTab(targetId);
+  });
+  ui.ardiaOpenGuideBtn?.addEventListener("click", openArdiaOptions);
+  ui.ardiaCopySnippetBtn?.addEventListener("click", () => copyCurrentProviderSnippet());
+  ui.ardiaCopyCommandsBtn?.addEventListener("click", () => copyArdiaText(ARDIA_QUICK_COMMANDS_TEXT, "quick commands"));
   ui.retry.addEventListener("click", () => probeEmbedServer({ loadFrame: true }));
 
   ui.toolbarMenuBtn?.addEventListener("click", (event) => {
@@ -654,7 +699,9 @@ function bindEvents() {
       !ui.agentDropdown.contains(event.target) &&
       !ui.profileDropdown.contains(event.target) &&
       !ui.modelDropdown.contains(event.target) &&
-      !ui.toolbarMenuWrap?.contains(event.target)
+      !ui.toolbarMenuWrap?.contains(event.target) &&
+      !ui.ardiaPanel?.contains(event.target) &&
+      !ui.ardiaPill?.contains(event.target)
     ) {
       closePopovers();
     }
@@ -999,9 +1046,14 @@ function onStorageChanged(changes, area) {
     let modeChanged = false;
     let embedUrlChanged = false;
     let bridgeChanged = false;
+    let providerChanged = false;
 
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in DEFAULTS) state.settings[key] = newValue;
+      if (key === "browserControlProvider") {
+        state.settings.browserControlProvider = normalizeBrowserControlProvider(newValue);
+        providerChanged = true;
+      }
       if (key === "theme") applyTheme(newValue);
       if (key === "includePageContext") renderTabContext();
       if (key === "persistChatHistory" && !newValue) {
@@ -1019,6 +1071,9 @@ function onStorageChanged(changes, area) {
     }
 
     renderToolbar();
+    if (providerChanged) {
+      refreshArdiaEnvironment().catch(() => {});
+    }
     if (modeChanged) {
       applyMode();
       return;
@@ -1292,8 +1347,12 @@ async function fetchBridgeJson(url, timeoutMs = 2000, options = {}) {
       return { ok: false, forbidden: true };
     }
     if (!res.ok) {
-      // Preserve a structured error body (e.g. Ardia CLI control off) when present.
-      return await res.json().catch(() => null);
+      // Preserve a structured error body (e.g. Ardia CLI control off) and the HTTP status.
+      const body = await res.json().catch(() => null);
+      if (body && typeof body === "object" && !Array.isArray(body)) {
+        return { ...body, ok: false, httpStatus: res.status };
+      }
+      return { ok: false, error: `HTTP ${res.status}`, httpStatus: res.status };
     }
     return await res.json();
   } catch {
@@ -1357,13 +1416,17 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   if (state.bridgeOnline) {
     state.discoveredAgents = [...directApiAgents, ...(bridgeRes.agents || [])];
     state.browseStatus = bridgeRes.browse || null;
+    const hasArdiaField = Object.prototype.hasOwnProperty.call(bridgeRes, "ardia");
     state.ardiaStatus = bridgeRes.ardia || null;
+    state.ardiaBridgeStale = !hasArdiaField;
+    state.ardiaNotice = "";
     ui.bridgeBanner.hidden = true;
     setStatusDot("online", `Bridge connected (${bridgeUrl})`);
   } else if (state.bridgeAuthFailed) {
     state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
     state.ardiaStatus = null;
+    state.ardiaBridgeStale = false;
     ui.bridgeBanner.hidden = false;
     if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge token required";
     if (ui.bridgeBannerDetail) {
@@ -1376,6 +1439,7 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
     state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
     state.ardiaStatus = null;
+    state.ardiaBridgeStale = false;
     ui.bridgeBanner.hidden = false;
     if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge rejected extension origin";
     if (ui.bridgeBannerDetail) {
@@ -1387,6 +1451,7 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
     state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
     state.ardiaStatus = null;
+    state.ardiaBridgeStale = false;
     if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge offline";
     if (ui.bridgeBannerDetail) {
       ui.bridgeBannerDetail.innerHTML = "Run <code>npm run bridge</code> in the extension folder.";
@@ -1403,7 +1468,7 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   state.backendsProbed = true;
   renderAgentSelect();
   renderBrowsePill();
-  renderArdiaPill();
+  await refreshArdiaEnvironment();
   if (state.messages.length === 0) renderMessages();
   if (state.bridgeOnline) warmupActiveAgent();
 }
@@ -1506,6 +1571,11 @@ function closeToolbarMenu() {
   }
 }
 
+function closeArdiaPanel() {
+  if (ui.ardiaPanel) ui.ardiaPanel.hidden = true;
+  ui.ardiaPill?.setAttribute("aria-expanded", "false");
+}
+
 function closePopovers() {
   ui.agentMenu.hidden = true;
   ui.agentTrigger.setAttribute("aria-expanded", "false");
@@ -1513,6 +1583,7 @@ function closePopovers() {
   ui.profileTrigger.setAttribute("aria-expanded", "false");
   ui.modelMenu.hidden = true;
   ui.modelTrigger.setAttribute("aria-expanded", "false");
+  closeArdiaPanel();
   closeToolbarMenu();
 }
 
@@ -2090,9 +2161,14 @@ async function refreshBrowseStatus({ finalCheck = false } = {}) {
   const res = await fetchBridgeJson(`${bridgeUrl}/api/browse/status`, 1800);
   if (res?.ok && res.browse) {
     state.browseStatus = res.browse;
-    if (res.ardia) state.ardiaStatus = res.ardia;
+    if (Object.prototype.hasOwnProperty.call(res, "ardia")) {
+      state.ardiaBridgeStale = false;
+      state.ardiaStatus = res.ardia || null;
+    } else if (state.bridgeOnline) {
+      state.ardiaBridgeStale = true;
+    }
     renderBrowsePill();
-    renderArdiaPill();
+    await refreshArdiaEnvironment();
     maybeFocusNewRelayTab(res.browse, { finalCheck });
   }
 }
@@ -2172,45 +2248,246 @@ function renderBrowsePill() {
   }
 }
 
+function getCurrentEffectiveBrowserProvider() {
+  return resolveEffectiveBrowserControlProvider({
+    preference: state.settings.browserControlProvider,
+    insideArdia: state.insideArdia,
+    ardiaStatus: state.ardiaStatus,
+  });
+}
+
 function renderArdiaPill() {
   if (!ui.ardiaPill) return;
   const ardia = state.ardiaStatus;
   ui.ardiaPill.classList.remove("is-ok", "is-warn", "is-err");
   ui.ardiaPill.removeAttribute("title");
 
-  if (!state.bridgeOnline || !ardia) {
+  if (!state.bridgeOnline || (!ardia && !state.ardiaBridgeStale)) {
     ui.ardiaPill.hidden = true;
     return;
   }
   ui.ardiaPill.hidden = false;
 
-  if (ardia.status === "ready") {
-    ui.ardiaPill.textContent = "Ardia";
-    ui.ardiaPill.classList.add("is-ok");
-    ui.ardiaPill.dataset.tooltip =
-      `Ardia CLI provider connected (${ardia.tabCount || 0} tab${ardia.tabCount === 1 ? "" : "s"}).\nClick to focus the active Ardia tab.\nOpenCode Browse works alongside this provider.`;
+  const view = getArdiaStatusView({
+    ardia,
+    oldBridge: state.ardiaBridgeStale,
+    bridgeOnline: state.bridgeOnline,
+    effectiveProvider: state.effectiveBrowserProvider,
+  });
+  ui.ardiaPill.textContent = view.pillText;
+  if (view.tone === "ok") ui.ardiaPill.classList.add("is-ok");
+  else if (view.tone === "warn") ui.ardiaPill.classList.add("is-warn");
+  else ui.ardiaPill.classList.add("is-err");
+  ui.ardiaPill.dataset.tooltip = `${view.message}${view.nextStep ? `\n${view.nextStep}` : ""}\nClick to open Ardia controls.`;
+  ui.ardiaPill.setAttribute("aria-label", `Ardia browser control: ${view.pillText}`);
+}
+
+async function refreshArdiaEnvironment() {
+  let tabs = [];
+  try {
+    const queried = await chrome.tabs.query({});
+    tabs = Array.isArray(queried) ? queried : [];
+  } catch {
+    tabs = [];
+  }
+  state.insideArdia = detectInsideArdia({ browserTabs: tabs, ardiaStatus: state.ardiaStatus });
+  state.effectiveBrowserProvider = getCurrentEffectiveBrowserProvider();
+  renderArdiaPill();
+  renderArdiaPanel();
+}
+
+function openArdiaOptions() {
+  try {
+    const url = chrome.runtime.getURL("options.html#ardia-provider");
+    if (chrome.tabs?.create) {
+      const result = chrome.tabs.create({ url });
+      if (result?.catch) result.catch(() => openOptions());
+      return;
+    }
+  } catch {
+    /* fall back to the standard options opener */
+  }
+  openOptions();
+}
+
+async function refreshArdiaStatus() {
+  if (state.ardiaRefreshing) return;
+  state.ardiaRefreshing = true;
+  state.ardiaNotice = "";
+  renderArdiaPanel();
+  const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const res = await fetchBridgeJson(`${bridgeUrl}/api/ardia/status?refresh=1`, 5000);
+  state.ardiaRefreshing = false;
+  const outcome = classifyArdiaStatusResponse(res);
+  if (outcome.kind === "status") {
+    state.bridgeOnline = true;
+    state.ardiaBridgeStale = false;
+    state.ardiaStatus = outcome.ardia;
+    state.ardiaNotice = "";
+    toast(
+      outcome.ardia.status === "ready" ? "Ardia status refreshed." : outcome.ardia.message || "Ardia status refreshed.",
+      outcome.ardia.status !== "ready",
+    );
+  } else if (outcome.kind === "old-bridge") {
+    state.ardiaBridgeStale = true;
+    state.ardiaStatus = null;
+    toast(ARDIA_OLD_BRIDGE_MESSAGE, true);
+  } else if (outcome.kind === "unauthorized") {
+    state.ardiaNotice = "Bridge token required — paste the token from ~/.config/browse-plus-agent/bridge.token in Settings.";
+    toast(state.ardiaNotice, true);
+  } else if (outcome.kind === "forbidden") {
+    state.ardiaNotice = "Bridge rejected this extension origin. Restart the bridge with BPA_ALLOWED_EXTENSION_ID set.";
+    toast(state.ardiaNotice, true);
+  } else if (outcome.kind === "error") {
+    state.ardiaNotice = outcome.error;
+    toast(state.ardiaNotice, true);
+  } else {
+    state.ardiaNotice = "Could not reach the bridge. Start or restart the bridge service, then Refresh status.";
+    toast(state.ardiaNotice, true);
+  }
+  await refreshArdiaEnvironment();
+}
+
+async function activateArdiaTab(tabId) {
+  const id = String(tabId || "").trim();
+  if (!ARDIA_TAB_ID_CLIENT_RE.test(id) || state.ardiaStatus?.status !== "ready") return;
+  if (state.ardiaActivatingTabId) return;
+  state.ardiaActivatingTabId = id;
+  renderArdiaPanel();
+  const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
+  const res = await fetchBridgeJson(`${bridgeUrl}/api/ardia/tabs/activate`, 5000, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tabId: id }),
+  });
+  state.ardiaActivatingTabId = "";
+  if (res?.ok) {
+    toast("Focused the Ardia tab.");
+  } else {
+    toast(res?.error || "Could not focus the Ardia tab.", true);
+  }
+  renderArdiaPanel();
+}
+
+function truncateArdiaText(value, maxLen) {
+  const text = String(value ?? "");
+  return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
+}
+
+function renderArdiaTabRows(ardia, container) {
+  const allTabs = Array.isArray(ardia.tabs) ? ardia.tabs : [];
+  const tabs = allTabs.slice(0, 12);
+  if (tabs.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "ardia-hint";
+    empty.textContent = "No Ardia tabs are open.";
+    container.appendChild(empty);
     return;
   }
-
-  if (ardia.status === "cli-control-off") {
-    ui.ardiaPill.textContent = "Ardia off";
-    ui.ardiaPill.classList.add("is-warn");
-    ui.ardiaPill.dataset.tooltip =
-      `Ardia CLI control is off or Ardia is unreachable.\nOpen Ardia → Settings and enable "Let the ardia command control Ardia".\nClick to open Settings.`;
-    return;
+  const activeId = getActiveArdiaTabId(ardia);
+  for (const tab of tabs) {
+    const id = String(tab?.id || "").trim();
+    if (!ARDIA_TAB_ID_CLIENT_RE.test(id)) continue;
+    const isActive = id === activeId || Boolean(tab.active);
+    const row = document.createElement("div");
+    row.className = `ardia-tab-row${isActive ? " is-active" : ""}`;
+    const text = document.createElement("div");
+    text.className = "ardia-tab-text";
+    const rawTitle = String(tab.title || "(untitled)");
+    const rawUrl = String(tab.url || "");
+    const title = document.createElement("span");
+    title.className = "ardia-tab-title";
+    title.textContent = `${isActive ? "● " : ""}${truncateArdiaText(rawTitle, 80)}`;
+    title.title = truncateArdiaText(rawTitle, 300);
+    const url = document.createElement("span");
+    url.className = "ardia-tab-url";
+    url.textContent = truncateArdiaText(rawUrl, 120);
+    url.title = truncateArdiaText(rawUrl, 300);
+    text.append(title, url);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-tonal btn-sm";
+    btn.textContent = state.ardiaActivatingTabId === id ? "Focusing…" : "Focus";
+    btn.disabled = Boolean(state.ardiaActivatingTabId);
+    btn.addEventListener("click", () => activateArdiaTab(id));
+    row.append(text, btn);
+    container.appendChild(row);
   }
-
-  if (!ardia.installed || ardia.status === "not-installed") {
-    ui.ardiaPill.textContent = "Ardia Setup";
-    ui.ardiaPill.classList.add("is-warn");
-    ui.ardiaPill.dataset.tooltip =
-      "Ardia CLI not found. Install Ardia or make sure `ardia` is on PATH or in ~/.local/bin.\nClick to open Settings.";
-    return;
+  if (allTabs.length > 12) {
+    const more = document.createElement("p");
+    more.className = "ardia-hint";
+    more.textContent = `Showing first 12 of ${allTabs.length} Ardia tabs.`;
+    container.appendChild(more);
   }
+}
 
-  ui.ardiaPill.textContent = "Ardia";
-  ui.ardiaPill.classList.add("is-err");
-  ui.ardiaPill.dataset.tooltip = `${ardia.message || "Ardia CLI status unavailable."}\nClick to open Settings.`;
+function renderArdiaPanel() {
+  if (!ui.ardiaPanel) return;
+  const ardia = state.ardiaStatus;
+  const effectiveProvider = getCurrentEffectiveBrowserProvider();
+  const provider = effectiveProvider === "ardia" ? "ardia" : "opencode";
+  if (ui.ardiaSnippetText) ui.ardiaSnippetText.textContent = getProviderAgentSnippet(provider);
+  if (ui.ardiaCommandsText) ui.ardiaCommandsText.textContent = ARDIA_QUICK_COMMANDS_TEXT;
+  if (ui.ardiaCopySnippetBtn) ui.ardiaCopySnippetBtn.textContent = getProviderSnippetButtonLabel(provider);
+  const preference = normalizeBrowserControlProvider(state.settings.browserControlProvider);
+  if (ui.ardiaProviderSelect && ui.ardiaProviderSelect.value !== preference) {
+    ui.ardiaProviderSelect.value = preference;
+  }
+  if (ui.ardiaProviderHint) ui.ardiaProviderHint.textContent = `Auto = ${BROWSER_CONTROL_AUTO_DESCRIPTION}`;
+  const view = getArdiaStatusView({
+    ardia,
+    oldBridge: state.ardiaBridgeStale,
+    bridgeOnline: state.bridgeOnline,
+    effectiveProvider,
+  });
+  const effectiveLabel = BROWSER_CONTROL_PROVIDER_LABELS[effectiveProvider] || effectiveProvider;
+  if (ui.ardiaEffectiveProvider) ui.ardiaEffectiveProvider.textContent = `Effective provider: ${effectiveLabel}`;
+  if (ui.ardiaDetectedEnv) {
+    ui.ardiaDetectedEnv.textContent = formatDetectedEnvironment(state.insideArdia, {
+      ardiaReady: ardia?.status === "ready",
+    });
+  }
+  if (ui.ardiaPanelStatus) {
+    const notice = String(state.ardiaNotice || "").trim();
+    ui.ardiaPanelStatus.textContent = notice || `${view.message}${view.nextStep ? ` ${view.nextStep}` : ""}`;
+  }
+  if (ui.ardiaOldBridge) ui.ardiaOldBridge.hidden = !state.ardiaBridgeStale;
+  if (ui.ardiaOldBridgeMessage) ui.ardiaOldBridgeMessage.textContent = ARDIA_OLD_BRIDGE_MESSAGE;
+  if (ui.ardiaOldBridgeHint) ui.ardiaOldBridgeHint.textContent = ARDIA_OLD_BRIDGE_RESTART_HINT;
+  const setupStates = new Set(["cli-control-off", "not-installed", "error"]);
+  const showSetup = !state.ardiaBridgeStale && setupStates.has(view.state);
+  if (ui.ardiaSetup) ui.ardiaSetup.hidden = !showSetup;
+  if (ui.ardiaSetupMessage) {
+    ui.ardiaSetupMessage.textContent = showSetup ? `${view.message}${view.nextStep ? ` ${view.nextStep}` : ""}`.trim() : "";
+  }
+  const ready = !state.ardiaBridgeStale && ardia?.status === "ready";
+  if (ui.ardiaTabsSection) ui.ardiaTabsSection.hidden = !ready;
+  if (ui.ardiaTabsList) {
+    ui.ardiaTabsList.textContent = "";
+    if (ready) renderArdiaTabRows(ardia, ui.ardiaTabsList);
+  }
+  if (ui.ardiaRefreshBtn) {
+    ui.ardiaRefreshBtn.disabled = state.ardiaRefreshing;
+    ui.ardiaRefreshBtn.textContent = state.ardiaRefreshing ? "Refreshing…" : "Refresh status";
+  }
+  if (ui.ardiaFocusActiveBtn) {
+    ui.ardiaFocusActiveBtn.disabled = !ready || !getActiveArdiaTabId(ardia);
+    ui.ardiaFocusActiveBtn.textContent = state.ardiaActivatingTabId ? "Focusing…" : "Focus active Ardia tab";
+  }
+}
+
+async function copyCurrentProviderSnippet() {
+  const effectiveProvider = getCurrentEffectiveBrowserProvider();
+  return copyArdiaText(getProviderAgentSnippet(effectiveProvider), getProviderSnippetName(effectiveProvider));
+}
+
+async function copyArdiaText(text, label) {
+  const ok = await copyTextWithFallback(text);
+  const message = ok
+    ? `Copied ${label}.`
+    : "Copy failed — select the text above and copy it manually.";
+  if (ui.ardiaCopyFeedback) ui.ardiaCopyFeedback.textContent = message;
+  toast(message, !ok);
 }
 
 function buildThinkingHtml(label = "Thinking") {
@@ -3121,8 +3398,11 @@ async function buildOptimizedPrompt(
   { includeProfile = false, attachTab = state.attachTab, skipPageSnapshot = false } = {},
 ) {
   const agent = getAvailableChatAgents().find((a) => a.id === agentId);
-  const usesBrowseMcp =
+  const agentMeta = agent || AGENT_CATALOG.find((a) => a.id === agentId) || null;
+  const effectiveProvider = getCurrentEffectiveBrowserProvider();
+  const browseMcpConfigured =
     agent && (agent.browseSupport === "mcp" || agent.browseSupport === "builtin+mcp") && Boolean(agent.browseConfigured);
+  const usesBrowseMcp = browseMcpConfigured && shouldIncludeOpenCodeMcpHint(effectiveProvider);
   const quickNav = isQuickNavPrompt(rawPrompt);
 
   const hints = [];
@@ -3145,7 +3425,7 @@ async function buildOptimizedPrompt(
     let pageBlock = "";
     // Live page content is strictly opt-in via includePageContext (defaults to false).
     const shouldExtract =
-      Boolean(state.settings.includePageContext) && !skipPageSnapshot && !(quickNav && usesBrowseMcp);
+      Boolean(state.settings.includePageContext) && !skipPageSnapshot && !(quickNav && browseMcpConfigured);
     if (shouldExtract) {
       const extracted = await chrome.runtime
         .sendMessage({
@@ -3187,7 +3467,13 @@ async function buildOptimizedPrompt(
   }
 
   const hintBlock = hints.length > 0 ? `${hints.join("\n")}\n` : "";
-  return `${header}${hintBlock}${rawPrompt}`;
+  return buildPromptWithProviderInstruction({
+    header,
+    body: `${hintBlock}${rawPrompt}`,
+    effectiveProvider,
+    agentId,
+    agent: agentMeta,
+  });
 }
 
 async function executeAgentPromptTurn({

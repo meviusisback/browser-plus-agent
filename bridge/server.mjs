@@ -17,7 +17,7 @@
 
 import http from "node:http";
 import net from "node:net";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import {
   closeSync,
@@ -50,10 +50,12 @@ import { createOpenCodeManager, streamOpenCodeServerChat } from "./opencode-clie
 import { createPersistentWorkerPool, makeWorkerConfigKey } from "./persistent-workers.mjs";
 import { CLI_STREAM_MODES, createCliStreamParser } from "./stream-parsers.mjs";
 import {
+  boundedExecAsync,
   createArdiaDiscoverer,
   createFastBrowseDiscoverer,
   createStaleWhileRevalidateCache,
   findArdiaBinary,
+  terminateBoundedExecChildren,
 } from "./discovery-helpers.mjs";
 
 const HOST = "127.0.0.1";
@@ -791,22 +793,12 @@ function findBinary(names) {
 }
 
 function execAsync(bin, args, { timeout = 4000, cwd = HOME } = {}) {
-  return new Promise((resolve) => {
-    execFile(
-      bin,
-      args,
-      { env: RUNTIME_ENV, timeout, cwd, maxBuffer: 2 * 1024 * 1024, shell: false },
-      (error, stdout, stderr) => {
-        resolve({
-          ok: !error,
-          code: error?.code ?? 0,
-          timedOut: Boolean(error?.killed && error?.signal === "SIGTERM"),
-          signal: error?.signal ?? null,
-          stdout: String(stdout || ""),
-          stderr: String(stderr || ""),
-        });
-      },
-    );
+  return boundedExecAsync(bin, args, {
+    timeout,
+    cwd,
+    env: RUNTIME_ENV,
+    maxBuffer: 2 * 1024 * 1024,
+    graceMs: 300,
   });
 }
 
@@ -2382,7 +2374,6 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/api/discover") {
       const force = url.searchParams.get("refresh") === "1";
-      if (force) ardiaDiscoverer.invalidate();
       const data = await getDiscovery({ force });
       sendJson(req, res, 200, data);
       return;
@@ -2542,8 +2533,13 @@ if (process.platform !== "win32") {
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
-    // Release every warm runtime we own: the managed OpenCode server and all
-    // persistent CLI workers. Never leave orphaned child processes behind.
+    // Release every warm runtime we own and every detached bounded child
+    // process group. Never leave orphaned child processes behind.
+    try {
+      terminateBoundedExecChildren("SIGKILL");
+    } catch {
+      /* ignore */
+    }
     try {
       openCodeManager.stop();
     } catch {
@@ -2557,3 +2553,12 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
     process.exit(0);
   });
 }
+
+process.on("exit", () => {
+  // Best-effort synchronous last resort for any exit path.
+  try {
+    terminateBoundedExecChildren("SIGKILL");
+  } catch {
+    /* ignore */
+  }
+});

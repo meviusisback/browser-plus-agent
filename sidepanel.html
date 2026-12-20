@@ -156,6 +156,62 @@
               Attach tab
             </button>
           </div>
+
+          <div class="ardia-panel" id="ardiaPanel" role="dialog" aria-label="Ardia browser control" hidden>
+            <div class="ardia-panel-head">
+              <strong>Ardia browser control</strong>
+              <button type="button" class="ardia-panel-close" id="ardiaPanelClose" aria-label="Close Ardia panel">×</button>
+            </div>
+            <p class="ardia-panel-status" id="ardiaPanelStatus" role="status" aria-live="polite"></p>
+            <div class="ardia-panel-meta">
+              <span id="ardiaEffectiveProvider"></span>
+              <span id="ardiaDetectedEnv"></span>
+            </div>
+            <div class="ardia-panel-field">
+              <label for="ardiaProviderSelect">Browser control provider</label>
+              <select id="ardiaProviderSelect" class="ardia-select">
+                <option value="auto">Auto — Use Ardia CLI inside Ardia browser when Ardia CLI is ready, otherwise OpenCode Browse (default)</option>
+                <option value="ardia">Ardia CLI</option>
+                <option value="opencode">OpenCode Browse</option>
+              </select>
+              <span class="ardia-hint" id="ardiaProviderHint">Auto = Use Ardia CLI inside Ardia browser when Ardia CLI is ready, otherwise OpenCode Browse (default)</span>
+            </div>
+            <div class="ardia-panel-actions">
+              <button type="button" class="btn btn-tonal btn-sm" id="ardiaRefreshBtn">Refresh status</button>
+              <button type="button" class="btn btn-tonal btn-sm" id="ardiaFocusActiveBtn" disabled>Focus active Ardia tab</button>
+              <button type="button" class="btn btn-sm" id="ardiaOpenGuideBtn">Open Ardia guide</button>
+            </div>
+            <div class="ardia-old-bridge" id="ardiaOldBridge" hidden>
+              <p id="ardiaOldBridgeMessage">Bridge is running an old build — restart the bridge service, then Refresh.</p>
+              <p class="ardia-hint" id="ardiaOldBridgeHint">Restart the bridge service (for example: systemctl --user restart browse-plus-agent-bridge.service), then click Refresh.</p>
+            </div>
+            <div class="ardia-setup" id="ardiaSetup" hidden>
+              <p id="ardiaSetupMessage"></p>
+              <ol class="ardia-steps" id="ardiaSetupSteps">
+                <li>Open Ardia → Settings</li>
+                <li>Enable “Let the ardia command control Ardia”</li>
+                <li>Click Refresh status</li>
+              </ol>
+            </div>
+            <div class="ardia-tabs" id="ardiaTabsSection" hidden>
+              <span class="ardia-section-label">Ardia tabs</span>
+              <div class="ardia-tabs-list" id="ardiaTabsList"></div>
+            </div>
+            <div class="ardia-copy">
+              <div class="ardia-copy-row">
+                <span class="ardia-section-label">Agent snippet</span>
+                <button type="button" class="btn btn-tonal btn-sm" id="ardiaCopySnippetBtn">Copy agent snippet</button>
+              </div>
+              <pre class="ardia-snippet" id="ardiaSnippetText"></pre>
+              <div class="ardia-copy-row">
+                <span class="ardia-section-label">Quick commands</span>
+                <button type="button" class="btn btn-tonal btn-sm" id="ardiaCopyCommandsBtn">Copy quick commands</button>
+              </div>
+              <pre class="ardia-snippet" id="ardiaCommandsText"></pre>
+              <span class="ardia-copy-feedback" id="ardiaCopyFeedback" role="status" aria-live="polite"></span>
+            </div>
+          </div>
+
           <form class="composer-box" id="chatForm">
             <!-- Compact curved agent, model & reasoning bar docked at top of composer -->
             <div class="composer-top">
@@ -256,7 +312,7 @@
                 <button type="button" class="browse-pill" id="browsePill" title="Open Browse setup in settings">
                   Browse
                 </button>
-                <button type="button" class="browse-pill" id="ardiaPill" title="Ardia CLI provider status" hidden>
+                <button type="button" class="browse-pill" id="ardiaPill" title="Ardia CLI provider status" aria-haspopup="dialog" aria-expanded="false" hidden>
                   Ardia
                 </button>
               </div>

@@ -12,8 +12,8 @@
  *   expensive CLI setup metadata is cached for `setupTtlMs`.
  */
 
-import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -47,31 +47,295 @@ function defaultFindBinary(names) {
   return null;
 }
 
+export const DEFAULT_EXEC_GRACE_MS = 300;
+
+/** Process-group registry for in-flight boundedExecAsync children. */
+const activeBoundedChildren = new Map();
+
+function registerBoundedChild(child) {
+  if (child && child.pid) activeBoundedChildren.set(child, { pid: child.pid });
+}
+
+function unregisterBoundedChild(child) {
+  if (child) activeBoundedChildren.delete(child);
+}
+
 /**
- * Promise-shaped `execFile`, mirroring `bridge/server.mjs`'s `execAsync()`.
+ * Synchronously kill every tracked boundedExecAsync child process group.
+ * Safe to call repeatedly; intended for bridge SIGINT/SIGTERM/exit cleanup.
+ */
+export function terminateBoundedExecChildren(signal = "SIGKILL", killImpl = process.kill) {
+  const sig = typeof signal === "string" && signal ? signal : "SIGKILL";
+  const killer = typeof killImpl === "function" ? killImpl : process.kill;
+  const children = Array.from(activeBoundedChildren.keys());
+  let killed = 0;
+  for (const child of children) {
+    let delivered = false;
+    try {
+      delivered = killExecTree(child, sig, killer);
+    } catch {
+      delivered = false;
+    }
+    if (delivered) {
+      activeBoundedChildren.delete(child);
+      killed += 1;
+    }
+  }
+  return killed;
+}
+
+/** Number of tracked in-flight bounded children (test/diagnostic helper). */
+export function getTrackedBoundedChildCount() {
+  return activeBoundedChildren.size;
+}
+
+function boundedErrorMessage(error) {
+  const raw = String(
+    typeof error === "object" && error !== null ? error.message || error.code || "" : error ?? "",
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+  return raw.slice(0, 200);
+}
+
+function killExecTree(child, signal, killImpl = process.kill) {
+  if (!child || !child.pid) return false;
+  if (process.platform !== "win32") {
+    try {
+      // Negative pid targets the detached process group so grandchildren cannot
+      // keep stdio open and survive after the direct child is killed.
+      if (killImpl(-child.pid, signal) === false) return false;
+      return true;
+    } catch (error) {
+      // ESRCH: the whole process group is already gone, so nothing remains to kill.
+      if (error?.code === "ESRCH") return true;
+      /* EPERM/invalid signal: fall back to a direct signal */
+    }
+  }
+  try {
+    return child.kill(signal) !== false;
+  } catch {
+    /* already gone */
+    return false;
+  }
+}
+
+/**
+ * Bounded child execution with an independent hard deadline and SIGTERM ->
+ * SIGKILL escalation. The child is spawned detached (POSIX) so process-group
+ * kills also stop grandchildren that would otherwise hold stdio open; a child
+ * that ignores SIGTERM is force-killed after `graceMs` and the promise always
+ * settles even if its `close` event never fires.
+ *
+ * @param {string} bin
+ * @param {string[]} args
+ * @param {{
+ *   timeout?: number,
+ *   cwd?: string,
+ *   env?: Record<string, string | undefined>,
+ *   maxBuffer?: number,
+ *   graceMs?: number,
+ *   spawnImpl?: typeof spawn,
+ *   killImpl?: typeof process.kill,
+ * }} [options]
+ * @returns {Promise<{ ok: boolean, code: number | string | null, stdout: string, stderr: string, timedOut: boolean, signal: string | null, error?: string }>}
+ */
+export function boundedExecAsync(
+  bin,
+  args,
+  {
+    timeout = 4000,
+    cwd = os.homedir(),
+    env = process.env,
+    maxBuffer = 2 * 1024 * 1024,
+    graceMs = DEFAULT_EXEC_GRACE_MS,
+    spawnImpl = spawn,
+    killImpl = process.kill,
+  } = {},
+) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let deadlineTimer = null;
+    let killTimer = null;
+    let child = null;
+    let closeInfo = null;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+
+    const clearTimers = () => {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (killTimer) clearTimeout(killTimer);
+      deadlineTimer = null;
+      killTimer = null;
+    };
+
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const finishImmediate = (result) => {
+      if (settled) return;
+      settle(result);
+      clearTimers();
+      unregisterBoundedChild(child);
+    };
+
+    const output = () => ({
+      stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+      stderr: Buffer.concat(stderrChunks).toString("utf8"),
+    });
+
+    const boundedTimeout = Math.max(0, Number(timeout) || 0);
+    const boundedGrace = Math.max(0, Number(graceMs) || 0);
+    const boundedMaxBuffer = Math.max(1, Number(maxBuffer) || 2 * 1024 * 1024);
+
+    try {
+      child = spawnImpl(bin, args, {
+        env,
+        cwd,
+        shell: false,
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      settle({
+        ok: false,
+        code: typeof error?.code === "string" ? error.code : "ERROR",
+        timedOut: false,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        error: boundedErrorMessage(error) || "Failed to start process.",
+      });
+      return;
+    }
+    registerBoundedChild(child);
+
+    const collect = (chunk, streamName) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      if (streamName === "stdout") {
+        stdoutBytes += buf.length;
+        stdoutChunks.push(buf);
+        if (stdoutBytes > boundedMaxBuffer) {
+          const killed = killExecTree(child, "SIGKILL", killImpl);
+          const result = {
+            ok: false,
+            code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+            timedOut: Boolean(timedOut),
+            signal: "SIGKILL",
+            ...output(),
+            error: `stdout exceeded maxBuffer of ${boundedMaxBuffer} bytes`,
+          };
+          settle(result);
+          clearTimers();
+          if (killed) unregisterBoundedChild(child);
+        }
+      } else {
+        stderrBytes += buf.length;
+        stderrChunks.push(buf);
+        if (stderrBytes > boundedMaxBuffer) {
+          const killed = killExecTree(child, "SIGKILL", killImpl);
+          const result = {
+            ok: false,
+            code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+            timedOut: Boolean(timedOut),
+            signal: "SIGKILL",
+            ...output(),
+            error: `stderr exceeded maxBuffer of ${boundedMaxBuffer} bytes`,
+          };
+          settle(result);
+          clearTimers();
+          if (killed) unregisterBoundedChild(child);
+        }
+      }
+    };
+
+    child.stdout?.on("data", (chunk) => collect(chunk, "stdout"));
+    child.stderr?.on("data", (chunk) => collect(chunk, "stderr"));
+
+    child.on("error", (error) => {
+      if (settled) return;
+      finishImmediate({
+        ok: false,
+        code: typeof error?.code === "string" ? error.code : "ERROR",
+        timedOut: Boolean(timedOut),
+        signal: null,
+        ...output(),
+        error: boundedErrorMessage(error) || "Failed to start process.",
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      const numericCode = typeof code === "number" ? code : null;
+      if (timedOut) {
+        // S4: keep the SIGKILL grace timer armed even if the direct child closed
+        // early; SIGTERM-trapping grandchildren in the group must still be killed.
+        closeInfo = { code: numericCode, signal: signal || null };
+        return;
+      }
+      finishImmediate({
+        ok: numericCode === 0 && !signal,
+        code: numericCode ?? (signal ? null : 0),
+        timedOut: false,
+        signal: signal || null,
+        ...output(),
+      });
+    });
+
+    deadlineTimer = setTimeout(() => {
+      deadlineTimer = null;
+      if (settled) return;
+      timedOut = true;
+      killExecTree(child, "SIGTERM", killImpl);
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        const groupKilled = killExecTree(child, "SIGKILL", killImpl);
+        // Remove only after successful process-group SIGKILL delivery.
+        if (groupKilled) unregisterBoundedChild(child);
+        if (settled) return;
+        // C7: report the real close code/signal when the child closed early;
+        // never synthesize SIGTERM for a normal close.
+        const code = closeInfo
+          ? closeInfo.code ?? (closeInfo.signal ? null : 0)
+          : null;
+        const signal = closeInfo ? closeInfo.signal : "SIGKILL";
+        settle({
+          ok: false,
+          code,
+          timedOut: true,
+          signal,
+          ...output(),
+          error: `Timed out after ${boundedTimeout}ms`,
+        });
+        clearTimers();
+      }, boundedGrace);
+    }, boundedTimeout);
+  });
+}
+
+/**
+ * Promise-shaped bounded exec, mirroring `bridge/server.mjs`'s `execAsync()`.
  *
  * @param {string} bin
  * @param {string[]} args
  * @param {{ timeout?: number, cwd?: string }} [options]
- * @returns {Promise<{ ok: boolean, code: number | string, stdout: string, stderr: string }>}
+ * @returns {Promise<{ ok: boolean, code: number | string | null, stdout: string, stderr: string, timedOut: boolean, signal: string | null, error?: string }>}
  */
 function defaultExecAsync(bin, args, { timeout = 4000, cwd = os.homedir() } = {}) {
-  return new Promise((resolve) => {
-    execFile(
-      bin,
-      args,
-      { env: process.env, timeout, cwd, maxBuffer: 2 * 1024 * 1024, shell: false },
-      (error, stdout, stderr) => {
-        resolve({
-          ok: !error,
-          code: error?.code ?? 0,
-          timedOut: Boolean(error?.killed && error?.signal === "SIGTERM"),
-          signal: error?.signal ?? null,
-          stdout: String(stdout || ""),
-          stderr: String(stderr || ""),
-        });
-      },
-    );
+  return boundedExecAsync(bin, args, {
+    timeout,
+    cwd,
+    env: process.env,
+    maxBuffer: 2 * 1024 * 1024,
+    graceMs: DEFAULT_EXEC_GRACE_MS,
   });
 }
 
@@ -673,26 +937,38 @@ export const ARDIA_CLI_CONTROL_TOGGLE = "Let the ardia command control Ardia";
 export const ARDIA_SETUP_HINT = `Open Ardia → Settings and enable "${ARDIA_CLI_CONTROL_TOGGLE}".`;
 export const ARDIA_CLI_CONTROL_OFF_MESSAGE = `Ardia CLI control is off or Ardia is unreachable. ${ARDIA_SETUP_HINT}`;
 
-const ARDIA_TAB_ID_PATTERN = /^tab-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const ARDIA_TAB_ID_PATTERN = /^tab-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** Accept only regular executable files (rejects directories, 0644 files, broken links). */
+function defaultIsExecutableFile(candidate) {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Locate the Ardia CLI without spawning anything.
  *
  * Searches PATH plus the XDG and per-user locations Ardia installs its
  * launcher/CLI into (`~/.local/bin`, `$XDG_BIN_HOME`, and the
- * `ardia-gpui/ProgramsV3/cli` data directory).
+ * `ardia-gpui/ProgramsV3/cli` data directory). Candidates are accepted only
+ * when they are regular executable files.
  *
  * @param {{
  *   env?: Record<string, string | undefined>,
  *   home?: string,
- *   exists?: (candidate: string) => boolean,
+ *   isExecutableFile?: (candidate: string) => boolean,
  * }} [options]
  * @returns {string | null}
  */
 export function findArdiaBinary({
   env = process.env,
   home = os.homedir(),
-  exists = existsSync,
+  isExecutableFile = defaultIsExecutableFile,
 } = {}) {
   const pathDirs = String(env.PATH || "")
     .split(path.delimiter)
@@ -713,7 +989,7 @@ export function findArdiaBinary({
   for (const dir of plainDirs) {
     const candidate = path.join(dir, "ardia");
     try {
-      if (exists(candidate)) return candidate;
+      if (isExecutableFile(candidate)) return candidate;
     } catch {
       /* try the next candidate */
     }
@@ -730,7 +1006,7 @@ export function findArdiaBinary({
     for (const name of [".browser-launcher", "ardia"]) {
       const candidate = path.join(dir, name);
       try {
-        if (exists(candidate)) return candidate;
+        if (isExecutableFile(candidate)) return candidate;
       } catch {
         /* try the next candidate */
       }
@@ -797,7 +1073,7 @@ export function parseArdiaTabs(stdout) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     if (entry.type !== undefined && entry.type !== "tab") continue;
     const id = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : null;
-    if (!id) continue;
+    if (!id || !ARDIA_TAB_ID_PATTERN.test(id)) continue;
     const customTitle = typeof entry.customTitle === "string" ? entry.customTitle : "";
     const rawTitle = typeof entry.title === "string" ? entry.title : "";
     const title = customTitle.trim() || rawTitle;
@@ -931,7 +1207,7 @@ export function createArdiaDiscoverer({
       return failureStatus(
         executable,
         "error",
-        `Could not run ardia: ${error?.message || String(error)}`,
+        `Could not run ardia: ${boundedErrorMessage(error) || "unknown error"}`.slice(0, 200),
       );
     }
 
@@ -947,14 +1223,16 @@ export function createArdiaDiscoverer({
     }
     if (!res?.ok) {
       const code = res?.code ?? "unknown";
-      const detail = String(res?.stderr || "")
-        .trim()
-        .split(/\r?\n/)[0]
-        .slice(0, 200);
+      const spawnError = typeof code === "string" && !/^\d+$/.test(code);
+      const rawDetail = spawnError && res?.error
+        ? String(res.error)
+        : String(res?.stderr || "").trim().split(/\r?\n/)[0];
+      const prefix = `ardia tabs failed (exit ${code})`;
+      const detail = rawDetail.replace(/\s+/g, " ").trim().slice(0, Math.max(20, 200 - prefix.length - 2));
       return failureStatus(
         executable,
         "error",
-        `ardia tabs failed (exit ${code})${detail ? `: ${detail}` : "."}`,
+        `${prefix}${detail ? `: ${detail}` : "."}`.slice(0, 200),
       );
     }
 
@@ -984,10 +1262,9 @@ export function createArdiaDiscoverer({
     return statusCache.get({ force });
   }
 
-  /** Explicit fresh check (invalidates the cache first). */
+  /** Explicit fresh check through the force path (honours minForceIntervalMs and single-flight). */
   async function refresh() {
-    statusCache.invalidate();
-    return statusCache.get();
+    return statusCache.get({ force: true });
   }
 
   function invalidate() {
@@ -1032,7 +1309,7 @@ export function createArdiaDiscoverer({
       return {
         ok: false,
         status: "error",
-        error: `Could not run ardia: ${error?.message || String(error)}`,
+        error: `Could not run ardia: ${boundedErrorMessage(error) || "unknown error"}`.slice(0, 200),
         nextStep: ARDIA_SETUP_HINT,
       };
     }
@@ -1055,15 +1332,17 @@ export function createArdiaDiscoverer({
     }
     if (!res?.ok) {
       const code = res?.code ?? "unknown";
-      const detail = String(res?.stderr || "")
-        .trim()
-        .split(/\r?\n/)[0]
-        .slice(0, 200);
+      const spawnError = typeof code === "string" && !/^\d+$/.test(code);
+      const rawDetail = spawnError && res?.error
+        ? String(res.error)
+        : String(res?.stderr || "").trim().split(/\r?\n/)[0];
+      const prefix = `ardia tabs activate failed (exit ${code})`;
+      const detail = rawDetail.replace(/\s+/g, " ").trim().slice(0, Math.max(20, 200 - prefix.length - 2));
       return {
         ok: false,
         status: "error",
         code: typeof res?.code === "number" ? res.code : code,
-        error: `ardia tabs activate failed (exit ${code})${detail ? `: ${detail}` : "."}`,
+        error: `${prefix}${detail ? `: ${detail}` : "."}`.slice(0, 200),
         nextStep: ARDIA_SETUP_HINT,
       };
     }
