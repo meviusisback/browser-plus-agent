@@ -1700,6 +1700,29 @@ function isTypingTarget(target) {
 
 function bindShortcutKeys() {
   document.addEventListener("keydown", onGlobalShortcutKeydown, true);
+  // Entering the Side Panel with the keyboard (e.g. Shift+F6 in Ardia) should
+  // land in the composer instead of on whatever control was focused last.
+  window.addEventListener("focus", () => requestAnimationFrame(onPanelWindowFocus));
+}
+
+function hasOpenPopover() {
+  return Boolean(
+    (ui.agentMenu && !ui.agentMenu.hidden) ||
+      (ui.profileMenu && !ui.profileMenu.hidden) ||
+      (ui.modelMenu && !ui.modelMenu.hidden) ||
+      (ui.ardiaPanel && !ui.ardiaPanel.hidden),
+  );
+}
+
+function onPanelWindowFocus() {
+  if (state.settings.mode !== "native") return;
+  if (ui.toolConfirmBar && !ui.toolConfirmBar.hidden) return;
+  if (ui.imageLightbox && !ui.imageLightbox.hidden) return;
+  if ((ui.toolbarMenu && !ui.toolbarMenu.hidden) || hasOpenPopover()) return;
+  const active = document.activeElement;
+  if (active === ui.chatInput) return;
+  if (active instanceof HTMLElement && active.closest("input, textarea, select, [contenteditable]")) return;
+  focusComposer();
 }
 
 function onGlobalShortcutKeydown(event) {
@@ -1746,12 +1769,7 @@ function handleEscapeShortcut() {
     closeImageLightbox();
     return true;
   }
-  const popoverOpen =
-    (ui.agentMenu && !ui.agentMenu.hidden) ||
-    (ui.profileMenu && !ui.profileMenu.hidden) ||
-    (ui.modelMenu && !ui.modelMenu.hidden) ||
-    (ui.ardiaPanel && !ui.ardiaPanel.hidden);
-  if (popoverOpen) {
+  if (hasOpenPopover()) {
     closePopovers();
     return true;
   }
