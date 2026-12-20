@@ -311,7 +311,8 @@ that dispatch extension commands it focuses the Side Panel from any tab.
 Manage that binding on the browser's extension shortcuts page (Chrome:
 `chrome://extensions/shortcuts`). Ardia's shell does not deliver these
 keybindings, so Settings hides the keyboard shortcuts section when the browser
-is detected as Ardia.
+is detected as Ardia, and the side panel menu hides its Keyboard shortcuts
+entry there too.
 
 > **Custom T3 host?** Embedded mode dynamically registers `content.js` and an
 > extension-scoped framing rule for whichever **Embedded Web UI URL** you

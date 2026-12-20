@@ -1624,6 +1624,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
       effectiveBrowserProvider: "opencode",
     };
     const scope = {
+      ui: { openShortcuts: makeEl({ hidden: false }) },
       state,
       chrome: {
         tabs: {
@@ -1652,6 +1653,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
     );
     return {
       state,
+      ui: scope.ui,
       refreshArdiaEnvironment,
       renderCalls,
       tabsQueries: () => tabsQueries,
@@ -1666,13 +1668,14 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
       fetchCalls.push({ url, timeoutMs, options });
       return probeAnswer;
     };
-    const { state, refreshArdiaEnvironment, renderCalls, tabsQueries } = loadRefreshEnv({
+    const { state, ui, refreshArdiaEnvironment, renderCalls, tabsQueries } = loadRefreshEnv({
       storageLocal,
       fetchBridgeJson,
     });
 
     await refreshArdiaEnvironment();
     assert.equal(state.insideArdia, true, "bridge probe true detects Ardia even with CLI control off");
+    assert.equal(ui.openShortcuts.hidden, true, "inside Ardia the side panel Keyboard shortcuts menu entry is hidden");
     assert.equal(state.effectiveBrowserProvider, "opencode", "auto falls back to OpenCode when CLI is off");
     assert.deepEqual(renderCalls, ["pill", "panel", "browse"]);
     assert.equal(fetchCalls.length, 1);
@@ -1706,6 +1709,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
     renderCalls.length = 0;
     await refreshArdiaEnvironment({ force: true });
     assert.equal(state.insideArdia, false, "bridge insideArdia:false wins over overlapping CLI tabs");
+    assert.equal(ui.openShortcuts.hidden, false, "leaving Ardia shows the side panel Keyboard shortcuts menu entry again");
     assert.equal(state.effectiveBrowserProvider, "opencode", "stored ardia is coerced outside Ardia");
     assert.deepEqual(renderCalls, ["pill", "panel", "browse"]);
     assert.equal(fetchCalls.length, 3, "explicit false is retried once before being trusted");
@@ -1745,6 +1749,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
       effectiveBrowserProvider: "opencode",
     };
     const scope = {
+      ui: { openShortcuts: makeEl({ hidden: false }) },
       state,
       chrome: {
         tabs: {
@@ -1772,6 +1777,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
     // Old bridge / unavailable endpoint + no marker + ready CLI + overlapping tabs: hidden.
     await refreshArdiaEnvironment();
     assert.equal(state.insideArdia, false, "probe unavailable without a marker must stay hidden");
+    assert.equal(scope.ui.openShortcuts.hidden, false, "outside Ardia the Keyboard shortcuts menu entry stays visible");
     assert.equal(state.effectiveBrowserProvider, "opencode");
     assert.equal(fetchCalls.length, 1);
     assert.equal(tabsQueries, 0, "ready CLI status and overlapping tabs must not be consulted");
@@ -1807,6 +1813,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
     );
     await markerEnv.refreshArdiaEnvironment();
     assert.equal(markerState.insideArdia, true, "persisted marker keeps Ardia UI visible when bridge is old/offline");
+    assert.equal(scope.ui.openShortcuts.hidden, true, "inside Ardia with an offline bridge the Keyboard shortcuts menu entry is hidden");
     assert.equal(
       markerStorage.data[ARDIA_BROWSER_CONFIRMED_KEY],
       777,
@@ -2008,6 +2015,7 @@ describe("Ardia UI visibility outside vs inside Ardia", () => {
       storageInitial: { [ARDIA_BROWSER_CONFIRMED_KEY]: 777 },
       fetchOutcome: { ok: true, insideArdia: false },
     });
+    explicitFalse.ui.shortcutsSection.hidden = true; // start hidden as it is inside Ardia
     await explicitFalse.updateProviderEnvironment({ force: true });
     assert.equal(explicitFalse.ui.ardiaProvider.hidden, true, "explicit false hides/clears a marker");
     assert.equal(explicitFalse.ui.shortcutsSection.hidden, false, "leaving Ardia shows the shortcuts section again");
