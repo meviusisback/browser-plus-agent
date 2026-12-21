@@ -729,6 +729,21 @@
               </span>
             </label>
           </div>
+
+          <div class="field">
+            <label for="reasoningEffort">Default reasoning effort</label>
+            <select class="input" id="reasoningEffort" name="reasoningEffort">
+              <option value="">Auto (agent default)</option>
+              <option value="off">Off</option>
+              <option value="minimal">Minimal</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="xhigh">XHigh</option>
+              <option value="max">Max</option>
+            </select>
+            <p class="hint">Low by default for faster replies. Each agent only receives a level it supports; quick navigation and web lookups use the lowest allowed level automatically.</p>
+          </div>
         </div>
 
         <div class="form-actions">

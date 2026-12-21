@@ -35,6 +35,12 @@ export const PERSISTENT_WORKER_AGENTS = new Set(["claude", "pi", "omp", "agy", "
 /** Reject/garbage-collect absurd single output lines instead of buffering forever. */
 export const MAX_LINE_BUFFER_CHARS = 1024 * 1024;
 
+/** Idle warm worker retention: long enough to survive user pauses between turns. */
+export const DEFAULT_WORKER_IDLE_TTL_MS = 30 * 60 * 1000;
+
+/** Default cap on idle warm config variants kept per agent (e.g. model/effort tweaks). */
+export const DEFAULT_MAX_CONFIG_VARIANTS = 2;
+
 const MAX_STDERR_CHARS = 256 * 1024;
 const CODEX_INITIALIZE_TIMEOUT_MS = 4000;
 const CODEX_RPC_TIMEOUT_MS = 15000;
@@ -261,6 +267,7 @@ function codexItemStatus(item) {
  * @param {string} [options.homeDir]                             cwd for spawned workers
  * @param {string} [options.screenshotTmpDir]                    added via `--add-dir` when set
  * @param {number} [options.idleTtlMs]                           idle worker lifetime
+ * @param {number} [options.maxConfigVariants]                   idle config variants kept per agent
  * @param {Function} [options.spawnFn]                           injectable spawn (tests)
  */
 export function createPersistentWorkerPool(options = {}) {
@@ -269,9 +276,13 @@ export function createPersistentWorkerPool(options = {}) {
     buildChildEnv = () => ({ ...process.env }),
     homeDir = process.cwd(),
     screenshotTmpDir = "",
-    idleTtlMs = 10 * 60 * 1000,
+    idleTtlMs = DEFAULT_WORKER_IDLE_TTL_MS,
+    maxConfigVariants = DEFAULT_MAX_CONFIG_VARIANTS,
     spawnFn = nodeSpawn,
   } = options;
+  const variantLimit = Number.isFinite(maxConfigVariants) && maxConfigVariants > 0
+    ? Math.floor(maxConfigVariants)
+    : DEFAULT_MAX_CONFIG_VARIANTS;
 
   if (typeof findBinary !== "function") {
     throw new TypeError("createPersistentWorkerPool requires a findBinary(names) function.");
@@ -1209,20 +1220,44 @@ export function createPersistentWorkerPool(options = {}) {
     }
   }
 
+  /**
+   * Keep the active config plus at most `variantLimit - 1` recently used idle
+   * config variants for the same agent. Switching model/profile/effort briefly
+   * must not force a cold CLI start when the user switches back, while other
+   * agents are still cooled down and the pool stays bounded.
+   */
+  function pruneIdleVariants(agentId, keepConfigKey) {
+    const targetAgent = String(agentId || "").trim();
+    const keepKey = String(keepConfigKey || "");
+    const extras = [...workers]
+      .filter(
+        (worker) =>
+          !worker.dead &&
+          !worker.busy &&
+          !worker.retireAfterTurn &&
+          worker.agentId === targetAgent &&
+          worker.configKey !== keepKey,
+      )
+      .sort((a, b) => (b.lastUsedAt || 0) - (a.lastUsedAt || 0));
+    const keepExtras = Math.max(0, variantLimit - 1);
+    for (const worker of extras.slice(keepExtras)) killWorker(worker);
+  }
+
   // -- public API ------------------------------------------------------------
 
   /**
-   * Kill every idle worker that does not match the agent/config we keep warm.
-   * Busy workers are only marked for retirement so a live turn is never truncated.
+   * Kill every idle worker that belongs to a different agent than the one we keep
+   * warm. Same-agent config variants (model/profile/effort tweaks) are retained
+   * briefly via `pruneIdleVariants` so switching back stays warm. Busy workers
+   * are only marked for retirement so a live turn is never truncated.
    */
   function cooldownExcept(agentId, configKey) {
     const targetAgent = String(agentId || "").trim();
-    const keepKey = String(configKey || "");
     let killed = 0;
     for (const worker of [...workers]) {
       if (worker.dead) continue;
-      const matches = (!targetAgent || worker.agentId === targetAgent) && (!keepKey || worker.configKey === keepKey);
-      if (matches) continue;
+      const sameAgent = !targetAgent || worker.agentId === targetAgent;
+      if (sameAgent) continue;
       worker.retireAfterTurn = true;
       if (!worker.busy) {
         killWorker(worker);
@@ -1238,6 +1273,7 @@ export function createPersistentWorkerPool(options = {}) {
     const profile = String(params.profile || "").trim();
     const reasoning = String(params.reasoning || "").trim().toLowerCase();
     const sessionId = String(params.sessionId || "").trim();
+    const fresh = params.fresh === true;
 
     if (!supports(agentId)) {
       return {
@@ -1251,16 +1287,29 @@ export function createPersistentWorkerPool(options = {}) {
     }
 
     const configKey = makeWorkerConfigKey(agentId, model, profile, reasoning);
+    if (fresh) {
+      // Retire any worker that already ran the old conversation, even if its last
+      // turn is still draining, so the next New-chat turn never reuses it.
+      for (const worker of [...workers]) {
+        if (worker.dead || worker.configKey !== configKey || !worker.hasRunTurn) continue;
+        worker.retireAfterTurn = true;
+        if (!worker.busy) killWorker(worker);
+      }
+    }
     const existing = [...workers].find(
       (worker) =>
         !worker.dead &&
         !worker.busy &&
         !worker.retireAfterTurn &&
         worker.configKey === configKey &&
+        // `fresh` rotates past a worker that already holds a conversation so the
+        // next turn starts isolated; existing no-conversation workers stay reusable.
+        !(fresh && worker.hasRunTurn) &&
         // A warmup without a session id only asks "is something warm for this config?".
         (!sessionId || isSessionCompatible(worker, sessionId)),
     );
     if (existing) {
+      existing.lastUsedAt = Date.now();
       armIdleTimer(existing);
       return {
         ok: true,
@@ -1272,13 +1321,16 @@ export function createPersistentWorkerPool(options = {}) {
       };
     }
 
-    // Switching agent/model must not leak the previous runtime (and its MCP servers).
+    // Switching agent must not leak the previous runtime (and its MCP servers);
+    // same-agent config variants stay warm within the bounded LRU cap.
     cooldownExcept(agentId, configKey);
-    retireIncompatibleIdle(configKey, sessionId);
+    retireIncompatibleIdle(configKey, fresh ? "" : sessionId);
+    pruneIdleVariants(agentId, configKey);
 
     try {
       const worker = await startWorker({ agentId, model, profile, reasoning, sessionId });
       armIdleTimer(worker);
+      pruneIdleVariants(agentId, configKey);
       return { ok: true, warm: true, agentId, mode: worker.protocol, pid: worker.pid, reused: false };
     } catch (error) {
       return {
@@ -1326,6 +1378,7 @@ export function createPersistentWorkerPool(options = {}) {
         sessionId,
         dedicated: concurrent,
       });
+      pruneIdleVariants(agentId, configKey);
     } else {
       clearIdleTimer(worker);
     }

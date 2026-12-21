@@ -32,6 +32,7 @@ import {
   toAriaShortcut,
 } from "./lib/shortcuts.js";
 import { buildToolConfirmationView, runDirectChat } from "./lib/direct-llm.js";
+import { TURN_CONTEXT_LIMITS, boundTurnHistory, resolveReasoningEffort } from "./lib/latency.js";
 import { escapeHtml, renderMarkdownLite } from "./lib/markdown.js";
 import {
   ARDIA_OLD_BRIDGE_MESSAGE,
@@ -340,10 +341,14 @@ async function init() {
       BRIDGE_TOKEN_KEY,
       USER_PROFILE_KEY,
       LAST_SESSION_KEY,
+      ACTIVE_TAB_KEY,
     ]);
     state.apiKeys = local[API_KEYS_KEY] || {};
     state.bridgeToken = String(local[BRIDGE_TOKEN_KEY] || "").trim();
     state.userProfile = { ...PROFILE_DEFAULTS, ...(local[USER_PROFILE_KEY] || {}) };
+    if (local[ACTIVE_TAB_KEY] && typeof local[ACTIVE_TAB_KEY] === "object") {
+      state.activeTab = local[ACTIVE_TAB_KEY];
+    }
     await cleanupArdiaProbeStorageKeys({ storageLocal: chrome.storage?.local });
 
     let savedSession = null;
@@ -396,7 +401,10 @@ async function init() {
   renderToolbar();
   applyShortcutHints();
   consumeFocusComposerPending();
-  await refreshActiveTab();
+  // Paint from the cached tab immediately; the live tab lookup (which may wait
+  // on the bridge's Ardia status) updates in the background without blocking UI.
+  renderTabContext();
+  refreshActiveTab().catch(() => {});
 
   state.workflowUI = createWorkflowUI({
     panelEl: ui.workflowPanel,
@@ -751,6 +759,9 @@ function bindEvents() {
     ui.chatMessages.innerHTML = "";
     renderMessages();
     ui.chatInput.focus();
+    // Rotate to a fresh warm CLI worker now, so the first New-chat turn is
+    // isolated from the old conversation without paying a cold start.
+    warmupActiveAgent({ fresh: true });
   });
 
   ui.copyBridgeCmd.addEventListener("click", async () => {
@@ -1081,7 +1092,9 @@ async function applyMode() {
     renderAgentSelect();
     renderTabContext();
     renderMessages();
-    await probeNativeBackends();
+    // Fast local/health probes paint immediately; slow /api/discover finishes in
+    // the background instead of blocking the first usable frame of the panel.
+    probeNativeBackends({ nonBlocking: true }).catch(() => {});
     state.browsePollTimer = setInterval(() => {
       if (!document.hidden) refreshBrowseStatus().catch(() => {});
     }, 2000);
@@ -1099,6 +1112,7 @@ function onStorageChanged(changes, area) {
     let embedUrlChanged = false;
     let bridgeChanged = false;
     let providerChanged = false;
+    let reasoningChanged = false;
 
     for (const [key, { newValue }] of Object.entries(changes)) {
       if (key in DEFAULTS) state.settings[key] = newValue;
@@ -1108,6 +1122,7 @@ function onStorageChanged(changes, area) {
         providerChanged = true;
       }
       if (key === "theme") applyTheme(newValue);
+      if (key === "reasoningEffort") reasoningChanged = true;
       if (key === "includePageContext") renderTabContext();
       if (key === "persistChatHistory" && !newValue) {
         chrome.storage.local.remove(LAST_SESSION_KEY).catch(() => {});
@@ -1124,6 +1139,10 @@ function onStorageChanged(changes, area) {
     }
 
     renderToolbar();
+    if (reasoningChanged) {
+      renderModelMenu();
+      if (state.settings.mode === "native" && state.bridgeOnline) warmupActiveAgent();
+    }
     if (providerChanged) {
       refreshArdiaEnvironment().catch(() => {});
     }
@@ -1421,7 +1440,10 @@ async function fetchBridgeJson(url, timeoutMs = 2000, options = {}) {
   }
 }
 
-async function probeNativeBackends({ forceRefresh = false } = {}) {
+const FAST_BACKEND_PROBE_TIMEOUT_MS = 900;
+const FULL_DISCOVERY_TIMEOUT_MS = 12000;
+
+async function probeNativeBackends({ forceRefresh = false, nonBlocking = false } = {}) {
   const wasBridgeOnline = state.bridgeOnline;
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
   const ollamaUrl = (state.settings.ollamaUrl || DEFAULTS.ollamaUrl).replace(/\/$/, "");
@@ -1429,17 +1451,18 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
   const opencodeUrl = (state.settings.opencodeServeUrl || DEFAULTS.opencodeServeUrl).replace(/\/$/, "");
   const discoverUrl = `${bridgeUrl}/api/discover${forceRefresh ? "?refresh=1" : ""}`;
 
-  const [bridgeRes, ollamaRes, llamaCppRes, opencodeHealth, opencodeAgentsRes] = await Promise.all([
-    fetchBridgeJson(discoverUrl, 3000),
-    fetchJson(`${ollamaUrl}/api/tags`, 1500),
-    fetchJson(`${llamaCppUrl}/v1/models`, 1500),
-    fetchJson(`${opencodeUrl}/global/health`, 1200),
-    fetchJson(`${opencodeUrl}/agent`, 1200),
+  // Kick off the potentially slow CLI/model discovery immediately, but never
+  // make the first usable UI frame wait for it: fast health + local probes paint
+  // the panel while `/api/discover` settles in the background.
+  const discoverPromise = fetchBridgeJson(discoverUrl, FULL_DISCOVERY_TIMEOUT_MS);
+  const [healthRes, ollamaRes, llamaCppRes, opencodeHealth, opencodeAgentsRes] = await Promise.all([
+    fetchBridgeJson(`${bridgeUrl}/api/health`, FAST_BACKEND_PROBE_TIMEOUT_MS),
+    fetchJson(`${ollamaUrl}/api/tags`, FAST_BACKEND_PROBE_TIMEOUT_MS),
+    fetchJson(`${llamaCppUrl}/v1/models`, FAST_BACKEND_PROBE_TIMEOUT_MS),
+    fetchJson(`${opencodeUrl}/global/health`, FAST_BACKEND_PROBE_TIMEOUT_MS),
+    fetchJson(`${opencodeUrl}/agent`, FAST_BACKEND_PROBE_TIMEOUT_MS),
   ]);
 
-  state.bridgeAuthFailed = Boolean(bridgeRes?.unauthorized);
-  state.bridgeOriginRejected = Boolean(bridgeRes?.forbidden);
-  state.bridgeOnline = Boolean(bridgeRes?.ok);
   state.ollamaDirectOnline = Boolean(ollamaRes && Array.isArray(ollamaRes.models));
   state.llamaCppDirectOnline = Boolean(llamaCppRes && (Array.isArray(llamaCppRes.data) || Array.isArray(llamaCppRes.models)));
   state.opencodeServeOnline = Boolean(opencodeHealth);
@@ -1459,59 +1482,49 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
     ? (llamaCppRes.data || llamaCppRes.models).map((m) => m.id || m.name).filter(Boolean)
     : [];
 
-  const directApiAgents = AGENT_CATALOG.filter((a) => a.directApi).map((a) => ({
-    ...a,
-    installed: Boolean(state.apiKeys?.[a.id]),
-    running: Boolean(state.apiKeys?.[a.id]),
-    models: a.suggestedModels || [],
-    browseConfigured: Boolean(state.apiKeys?.[a.id]),
-  }));
+  const buildDirectApiAgents = () =>
+    AGENT_CATALOG.filter((a) => a.directApi).map((a) => ({
+      ...a,
+      installed: Boolean(state.apiKeys?.[a.id]),
+      running: Boolean(state.apiKeys?.[a.id]),
+      models: a.suggestedModels || [],
+      browseConfigured: Boolean(state.apiKeys?.[a.id]),
+    }));
 
-  const hasZeroBridgeBackend =
-    directApiAgents.some((a) => a.installed) ||
-    state.ollamaDirectOnline ||
-    state.llamaCppDirectOnline ||
-    state.opencodeServeOnline;
-
-  if (state.bridgeOnline) {
-    state.discoveredAgents = [...directApiAgents, ...(bridgeRes.agents || [])];
-    state.browseStatus = bridgeRes.browse || null;
-    const hasArdiaField = Object.prototype.hasOwnProperty.call(bridgeRes, "ardia");
-    state.ardiaStatus = bridgeRes.ardia || null;
-    state.ardiaBridgeStale = !hasArdiaField;
-    state.ardiaNotice = "";
-    ui.bridgeBanner.hidden = true;
-    setStatusDot("online", `Bridge connected (${bridgeUrl})`);
-  } else if (state.bridgeAuthFailed) {
+  const showBridgeUnavailable = (probeResult, directApiAgents) => {
+    const hasZeroBridgeBackend =
+      directApiAgents.some((a) => a.installed) ||
+      state.ollamaDirectOnline ||
+      state.llamaCppDirectOnline ||
+      state.opencodeServeOnline;
+    state.bridgeAuthFailed = Boolean(probeResult?.unauthorized);
+    state.bridgeOriginRejected = Boolean(probeResult?.forbidden);
+    state.bridgeOnline = false;
     state.discoveredAgents = directApiAgents;
     state.browseStatus = null;
     state.ardiaStatus = null;
     state.ardiaBridgeStale = false;
-    ui.bridgeBanner.hidden = false;
-    if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge token required";
-    if (ui.bridgeBannerDetail) {
-      ui.bridgeBannerDetail.textContent = "Paste the token from ~/.config/browse-plus-agent/bridge.token in Settings.";
+    if (state.bridgeAuthFailed) {
+      ui.bridgeBanner.hidden = false;
+      if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge token required";
+      if (ui.bridgeBannerDetail) {
+        ui.bridgeBannerDetail.textContent = "Paste the token from ~/.config/browse-plus-agent/bridge.token in Settings.";
+      }
+      if (ui.copyBridgeCmd) ui.copyBridgeCmd.textContent = "Settings";
+      setStatusDot("warn", "Bridge running — paste auth token in Settings");
+      return;
     }
-    if (ui.copyBridgeCmd) ui.copyBridgeCmd.textContent = "Settings";
-    setStatusDot("warn", "Bridge running — paste auth token in Settings");
-  } else if (state.bridgeOriginRejected) {
-    const envLine = `Environment=BPA_ALLOWED_EXTENSION_ID=${chrome.runtime.id}`;
-    state.discoveredAgents = directApiAgents;
-    state.browseStatus = null;
-    state.ardiaStatus = null;
-    state.ardiaBridgeStale = false;
-    ui.bridgeBanner.hidden = false;
-    if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge rejected extension origin";
-    if (ui.bridgeBannerDetail) {
-      ui.bridgeBannerDetail.textContent = `Add ${envLine} to the bridge service and restart it.`;
+    if (state.bridgeOriginRejected) {
+      const envLine = `Environment=BPA_ALLOWED_EXTENSION_ID=${chrome.runtime.id}`;
+      ui.bridgeBanner.hidden = false;
+      if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge rejected extension origin";
+      if (ui.bridgeBannerDetail) {
+        ui.bridgeBannerDetail.textContent = `Add ${envLine} to the bridge service and restart it.`;
+      }
+      if (ui.copyBridgeCmd) ui.copyBridgeCmd.textContent = "Copy env line";
+      setStatusDot("warn", "Bridge rejected this extension's origin (HTTP 403)");
+      return;
     }
-    if (ui.copyBridgeCmd) ui.copyBridgeCmd.textContent = "Copy env line";
-    setStatusDot("warn", "Bridge rejected this extension's origin (HTTP 403)");
-  } else {
-    state.discoveredAgents = directApiAgents;
-    state.browseStatus = null;
-    state.ardiaStatus = null;
-    state.ardiaBridgeStale = false;
     if (ui.bridgeBannerTitle) ui.bridgeBannerTitle.textContent = "Bridge offline";
     if (ui.bridgeBannerDetail) {
       ui.bridgeBannerDetail.innerHTML = "Run <code>npm run bridge</code> in the extension folder.";
@@ -1523,16 +1536,63 @@ async function probeNativeBackends({ forceRefresh = false } = {}) {
       hasZeroBridgeBackend ? "online" : "offline",
       hasZeroBridgeBackend ? "Direct backend ready (no bridge needed)" : "No backend connected",
     );
-  }
+  };
 
-  state.backendsProbed = true;
+  const fastDirectApiAgents = buildDirectApiAgents();
+  if (healthRes?.ok) {
+    state.bridgeAuthFailed = false;
+    state.bridgeOriginRejected = false;
+    state.bridgeOnline = true;
+    ui.bridgeBanner.hidden = true;
+    setStatusDot("online", `Bridge connected (${bridgeUrl})`);
+  } else {
+    showBridgeUnavailable(healthRes, fastDirectApiAgents);
+    state.backendsProbed = true;
+  }
   renderAgentSelect();
   renderBrowsePill();
-  await refreshArdiaEnvironment({
-    force: forceRefresh || (!wasBridgeOnline && state.bridgeOnline),
-  });
-  if (state.messages.length === 0) renderMessages();
-  if (state.bridgeOnline) warmupActiveAgent();
+
+  const applyDiscovery = async (bridgeRes) => {
+    const directApiAgents = buildDirectApiAgents();
+    if (bridgeRes?.ok) {
+      state.bridgeAuthFailed = false;
+      state.bridgeOriginRejected = false;
+      state.bridgeOnline = true;
+      state.discoveredAgents = [...directApiAgents, ...(bridgeRes.agents || [])];
+      state.browseStatus = bridgeRes.browse || null;
+      const hasArdiaField = Object.prototype.hasOwnProperty.call(bridgeRes, "ardia");
+      state.ardiaStatus = bridgeRes.ardia || null;
+      state.ardiaBridgeStale = !hasArdiaField;
+      state.ardiaNotice = "";
+      ui.bridgeBanner.hidden = true;
+      setStatusDot("online", `Bridge connected (${bridgeUrl})`);
+    } else {
+      showBridgeUnavailable(bridgeRes, directApiAgents);
+      if (bridgeRes?.unauthorized || bridgeRes?.forbidden) state.backendsProbed = true;
+    }
+
+    state.backendsProbed = true;
+    renderAgentSelect();
+    renderBrowsePill();
+    try {
+      await refreshArdiaEnvironment({
+        force: forceRefresh || (!wasBridgeOnline && state.bridgeOnline),
+      });
+    } catch {
+      /* Ardia probe failure must never block the panel */
+    }
+    if (state.messages.length === 0) renderMessages();
+    if (state.bridgeOnline) warmupActiveAgent();
+  };
+
+  if (nonBlocking) {
+    discoverPromise
+      .then((bridgeRes) => applyDiscovery(bridgeRes))
+      .catch(() => {});
+    return { pending: true };
+  }
+  await applyDiscovery(await discoverPromise);
+  return { pending: false };
 }
 
 function getEffectiveActiveAgentId() {
@@ -1574,7 +1634,7 @@ function clearWarmupDedupe(signature) {
   state.warmupAt = 0;
 }
 
-function warmupActiveAgent({ eager = false } = {}) {
+function warmupActiveAgent({ eager = false, fresh = false } = {}) {
   // Eager warmup intentionally does not wait for discovery, but still needs a token.
   if (eager ? !state.bridgeToken : !state.bridgeOnline) return;
   const bridgeUrl = (state.settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
@@ -1586,7 +1646,7 @@ function warmupActiveAgent({ eager = false } = {}) {
   const ollamaNumCtx = state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx;
 
   // Collapse the eager call and the post-discovery call into one request.
-  const signature = `${agentId}|${model}|${profile}|${reasoning}|${ollamaNumCtx}`;
+  const signature = `${agentId}|${model}|${profile}|${reasoning}|${ollamaNumCtx}${fresh ? "|fresh" : ""}`;
   const now = Date.now();
   if (signature === state.warmupSignature && now - state.warmupAt < WARMUP_DEDUPE_MS) return;
   state.warmupSignature = signature;
@@ -1595,7 +1655,7 @@ function warmupActiveAgent({ eager = false } = {}) {
   fetch(`${bridgeUrl}/api/warmup`, {
     method: "POST",
     headers: bridgeHeaders(bridgeUrl, { "Content-Type": "application/json" }),
-    body: JSON.stringify({ agentId, model, profile, reasoning, ollamaNumCtx }),
+    body: JSON.stringify({ agentId, model, profile, reasoning, ollamaNumCtx, fresh }),
   })
     .then((res) => {
       // A failed warmup must not block the next attempt (bridge may still be booting).
@@ -1613,6 +1673,7 @@ function getAvailableChatAgents() {
     .filter((a) => {
       if (saved[a.id] && saved[a.id].enabled === false) return false;
       if (a.directApi) return Boolean(state.apiKeys?.[a.id]);
+      if (state.bridgeOnline && !state.backendsProbed) return true;
       if (state.bridgeOnline) return Boolean(a.installed);
       if (a.id === "ollama") return state.ollamaDirectOnline;
       if (a.id === "llamacpp") return state.llamaCppDirectOnline;
@@ -3686,13 +3747,13 @@ async function buildOptimizedPrompt(
   if (state.settings.conciseMode) {
     hints.push(
       quickNav
-        ? "[Style: Reply in the user's language in 1-2 short sentences (confirm the action + final URL only). No extra notes or page dumps.]"
-        : "[Style: Reply in the user's language. Be concise and direct for a narrow side panel.]",
+        ? "[Style: 1-2 short sentences in the user's language (confirm action + final URL only). No extra notes.]"
+        : "[Style: Concise, direct reply in the user's language for a narrow side panel.]",
     );
   }
   if (usesBrowseMcp) {
     hints.push(
-      '[Browser: Use the "browse" MCP tools on the user\'s lent tab (`execute({ tab, code })`), never a separate headless browser. IMPORTANT: While the browser Side Panel is open, `fill`/`type`/`locator.fill` moves field focus without inserting characters. Always fill text/select/checkbox fields in one `execute({ tab, code })` call via `page.evaluate(...)` using native `HTMLInputElement`/`HTMLTextAreaElement`/`HTMLSelectElement` value setters + `input`/`change`/`blur` events (matching `<select>` options by value or text), and return every field\'s read-back `.value` to verify before replying.]',
+      '[Browser: Use the "browse" MCP tools on the user\'s lent tab (`execute({ tab, code })`), never a separate headless browser. While the Side Panel is open, `fill`/`type` do not insert characters; set text/select/checkbox fields in one `execute` `page.evaluate` call with native value setters + input/change/blur events (match <select> by value/text) and return each read-back value.]',
     );
   }
 
@@ -3712,7 +3773,8 @@ async function buildOptimizedPrompt(
         })
         .catch(() => null);
       if (extracted?.ok && extracted.formatted) {
-        pageBlock = `\n${wrapUntrustedPageSnapshot(extracted.formatted)}`;
+        const boundedSnapshot = String(extracted.formatted).slice(0, 4000);
+        pageBlock = `\n${wrapUntrustedPageSnapshot(boundedSnapshot)}`;
       }
     }
     header = `${tag}${pageBlock}\n`;
@@ -3726,20 +3788,25 @@ async function buildOptimizedPrompt(
     );
   }
 
-  // When continuing from a forked/edited branch without a backend session ID, carry recent prior turns.
+  // When continuing from a forked/edited branch without a backend session ID, carry
+  // only a small bounded window of recent turns (newest first, then restored to order).
   const isDirectApi = Boolean(agent?.directApi);
   const boundSessionId = getBoundSessionId(agentId, getAgentProfile(agentId));
   if (!isDirectApi && !boundSessionId && state.messages.length > 0) {
-    const prior = state.messages
-      .filter((m) => !m.isError && !m.streaming && (m.text || (Array.isArray(m.images) && m.images.length > 0)))
-      .slice(-8)
-      .map((m) => {
-        const content = m.text || "[Attached screenshot]";
-        return `${m.role === "user" ? "User" : "Assistant"}: ${String(content).slice(0, 600)}`;
-      })
-      .join("\n");
-    if (prior) {
-      hints.push(`[Conversation History (Branched)]\n${prior}\n[/Conversation History]`);
+    const priorLines = [];
+    let priorChars = 0;
+    for (let i = state.messages.length - 1; i >= 0 && priorLines.length < 6; i -= 1) {
+      const m = state.messages[i];
+      if (!m || m.isError || m.streaming) continue;
+      if (!m.text && !(Array.isArray(m.images) && m.images.length > 0)) continue;
+      const content = m.text || "[Attached screenshot]";
+      const line = `${m.role === "user" ? "User" : "Assistant"}: ${String(content).slice(0, 400)}`;
+      if (priorLines.length > 0 && priorChars + line.length > 2400) break;
+      priorLines.unshift(line);
+      priorChars += line.length + 1;
+    }
+    if (priorLines.length > 0) {
+      hints.push(`[Conversation History (Branched)]\n${priorLines.join("\n")}\n[/Conversation History]`);
     }
   }
 
@@ -3815,6 +3882,11 @@ async function executeAgentPromptTurn({
     attachedImages.length === 0 &&
     !includeProfile &&
     isWebLookupPrompt(effectivePrompt);
+  const quickNavPrompt = isQuickNavPrompt(effectivePrompt);
+  const turnReasoning = resolveReasoningEffort(agentId, state.settings.reasoningEffort || "", {
+    levels: getAgentReasoningLevels(agentId),
+    fast: webLookupMode || quickNavPrompt,
+  });
   const lookupFastModel =
     webLookupMode && String(state.settings.fastLookupModel || "").trim()
       ? String(state.settings.fastLookupModel).trim()
@@ -3929,19 +4001,23 @@ async function executeAgentPromptTurn({
         baseUrl: resolvedBaseUrl,
         model: resolvedModel,
         ollamaNumCtx: state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx,
-        reasoning: state.settings.reasoningEffort || "",
-        history: state.messages.slice(0, -1).map((m) => ({
-          ...m,
-          images: Array.isArray(m.images)
-            ? m.images.map(({ dataUrl, mimeType, base64, width, height }) => ({
-                dataUrl,
-                mimeType,
-                base64,
-                width,
-                height,
-              }))
-            : undefined,
-        })),
+        reasoning: turnReasoning,
+        history: boundTurnHistory(
+          state.messages.slice(0, -1).map((m) => ({
+            role: m.role,
+            text: m.text || "",
+            images: Array.isArray(m.images)
+              ? m.images.map(({ dataUrl, mimeType, base64, width, height }) => ({
+                  dataUrl,
+                  mimeType,
+                  base64,
+                  width,
+                  height,
+                }))
+              : undefined,
+          })),
+          TURN_CONTEXT_LIMITS,
+        ),
         finalPrompt,
         images: imagesPayload,
         tabId: state.activeTab?.tabId,
@@ -4064,25 +4140,26 @@ async function executeAgentPromptTurn({
         model: savedAgent.model || "",
         profile: activeProfile,
         ollamaNumCtx: state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx,
-        reasoning: getAgentReasoningLevels(agentId).includes(state.settings.reasoningEffort || "")
-          ? state.settings.reasoningEffort || ""
-          : "",
+        reasoning: turnReasoning,
         history:
           agentId === "ollama" || agentId === "llamacpp"
-            ? state.messages.slice(0, -1).map((m, idx, arr) => ({
-                role: m.role,
-                content: idx === arr.length - 1 ? finalPrompt : m.text || "",
-                images:
-                  Array.isArray(m.images) && m.images.length > 0
-                    ? m.images.map(({ dataUrl, mimeType, base64, width, height }) => ({
-                        dataUrl,
-                        mimeType,
-                        base64,
-                        width,
-                        height,
-                      }))
-                    : undefined,
-              }))
+            ? boundTurnHistory(
+                state.messages.slice(0, -1).map((m, idx, arr) => ({
+                  role: m.role,
+                  content: idx === arr.length - 1 ? finalPrompt : m.text || "",
+                  images:
+                    Array.isArray(m.images) && m.images.length > 0
+                      ? m.images.map(({ dataUrl, mimeType, base64, width, height }) => ({
+                          dataUrl,
+                          mimeType,
+                          base64,
+                          width,
+                          height,
+                        }))
+                      : undefined,
+                })),
+                TURN_CONTEXT_LIMITS,
+              )
             : undefined,
       }),
       signal: state.abortController.signal,

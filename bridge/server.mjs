@@ -48,6 +48,7 @@ import {
 } from "./screenshot-utils.mjs";
 import { createOpenCodeManager, streamOpenCodeServerChat } from "./opencode-client.mjs";
 import { createPersistentWorkerPool, makeWorkerConfigKey } from "./persistent-workers.mjs";
+import { TURN_CONTEXT_LIMITS, boundTurnHistory, resolveReasoningEffort } from "../lib/latency.js";
 import { CLI_STREAM_MODES, createCliStreamParser } from "./stream-parsers.mjs";
 import {
   boundedExecAsync,
@@ -509,7 +510,7 @@ function cleanWarmupReasoning(agentId, raw) {
   return value && allowed.includes(value) ? value : "";
 }
 
-async function runWarmupAgent({ agentId, model, profile, reasoning, ollamaNumCtx }) {
+async function runWarmupAgent({ agentId, model, profile, reasoning, ollamaNumCtx, fresh }) {
   const nextAgentId = String(agentId || "").trim();
 
   // Always make sure browse relay is alive if browse is installed.
@@ -596,7 +597,14 @@ async function runWarmupAgent({ agentId, model, profile, reasoning, ollamaNumCtx
   if (workerPool.supports(nextAgentId)) {
     const cleanModel = cleanWarmupModel(model);
     const cleanProfile = cleanWarmupProfile(nextAgentId, profile);
-    const cleanReasoning = cleanWarmupReasoning(nextAgentId, reasoning);
+    const rawReasoning =
+      reasoning === undefined || reasoning === null
+        ? resolveReasoningEffort(nextAgentId, "", {
+            levels: REASONING_LEVELS[nextAgentId] || [],
+            applyDefault: true,
+          })
+        : reasoning;
+    const cleanReasoning = cleanWarmupReasoning(nextAgentId, rawReasoning);
     await cooldownPreviousAgent(
       nextAgentId,
       "",
@@ -609,6 +617,7 @@ async function runWarmupAgent({ agentId, model, profile, reasoning, ollamaNumCtx
         model: cleanModel,
         profile: cleanProfile,
         reasoning: cleanReasoning,
+        fresh: fresh === true,
       });
       return {
         ok: true,
@@ -859,7 +868,7 @@ const REASONING_LEVELS = {
 async function discoverOpenCodeModels() {
   const bin = findBinary(["opencode"]);
   if (!bin) return [];
-  const res = await execAsync(bin, ["models"], { timeout: 5000 });
+  const res = await execAsync(bin, ["models"], { timeout: 3000 });
   if (!res.ok) return [];
   return res.stdout
     .split(/\r?\n/)
@@ -870,7 +879,7 @@ async function discoverOpenCodeModels() {
 async function discoverPiModels() {
   const bin = findBinary(["pi"]);
   if (!bin) return [];
-  const res = await execAsync(bin, ["--list-models"], { timeout: 5000 });
+  const res = await execAsync(bin, ["--list-models"], { timeout: 3000 });
   if (!res.ok) return [];
   const out = [];
   for (const raw of res.stdout.split(/\r?\n/)) {
@@ -906,7 +915,7 @@ async function discoverHermesModels() {
   const result = await discoverHermesModelsFull({
     homeDir: HOME,
     execAsync,
-    timeoutMs: 5000,
+    timeoutMs: 3000,
   });
   for (const slug of result.providers) {
     knownHermesProviders.add(slug);
@@ -950,7 +959,7 @@ function discoverCodexModels() {
 async function discoverAgyModels() {
   const bin = findBinary(["agy"]);
   if (!bin) return [];
-  const res = await execAsync(bin, ["models"], { timeout: 3500 });
+  const res = await execAsync(bin, ["models"], { timeout: 2500 });
   if (!res.ok) return [];
   return res.stdout
     .split(/\r?\n/)
@@ -1608,8 +1617,11 @@ async function handleOllamaChat(req, res, body, requestId, runEntry, imageFiles 
 
     sendSse(res, "start", { requestId, agentId: "ollama", model });
 
-    const baseMessages = Array.isArray(body.history) && body.history.length > 0
-      ? body.history
+    const boundedHistory = Array.isArray(body.history) && body.history.length > 0
+      ? boundTurnHistory(body.history, TURN_CONTEXT_LIMITS)
+      : [];
+    const baseMessages = boundedHistory.length > 0
+      ? boundedHistory
       : [{ role: "user", content: body.message }];
     const messages = attachImagesToOllamaMessages(baseMessages, imageFiles);
 
@@ -1685,9 +1697,12 @@ async function handleLlamaCppChat(req, res, body, requestId, runEntry, imageFile
 
     sendSse(res, "start", { requestId, agentId: "llamacpp", model: model || "default" });
 
+    const boundedHistory = Array.isArray(body.history) && body.history.length > 0
+      ? boundTurnHistory(body.history, TURN_CONTEXT_LIMITS)
+      : [];
     const baseMessages =
-      Array.isArray(body.history) && body.history.length > 0
-        ? body.history
+      boundedHistory.length > 0
+        ? boundedHistory
         : [{ role: "user", content: body.message }];
     const messages = attachImagesToOpenAiMessages(baseMessages, imageFiles);
 
@@ -1851,7 +1866,13 @@ async function handleChat(req, res, body) {
     message: safeMessage,
     sessionId: rawSessionId,
     model: body.model || "",
-    reasoning: body.reasoning || "",
+    reasoning:
+      body.reasoning === undefined || body.reasoning === null
+        ? resolveReasoningEffort(agentId, "", {
+            levels: REASONING_LEVELS[agentId] || [],
+            applyDefault: true,
+          })
+        : body.reasoning || "",
     profile: body.profile || "",
   };
 
@@ -2444,11 +2465,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/browse/status") {
-      // Fast relay poll: HTTP only for Browse; Ardia status comes from its TTL
-      // cache so the panel's 1-4s poll does not spawn the CLI on every poll.
+      // Fast relay poll: HTTP only for Browse; Ardia status is read from its TTL
+      // cache without triggering background CLI refreshes on every poll.
+      const cachedArdia = ardiaDiscoverer.peek();
       const [browse, ardia] = await Promise.all([
         browseDiscoverer.discover({ includeCliSetup: false }),
-        ardiaDiscoverer.status(),
+        cachedArdia ? Promise.resolve(cachedArdia) : ardiaDiscoverer.status(),
       ]);
       sendJson(req, res, 200, { ok: true, browse, ardia });
       return;

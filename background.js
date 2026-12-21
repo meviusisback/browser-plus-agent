@@ -69,12 +69,19 @@ const SELF_EXT_PREFIX = chrome.runtime.getURL("");
 const DEBOUNCE_MS = 150;
 /** Poll interval while the Side Panel is open (Ardia does not emit tab-switch events). */
 const ACTIVE_TAB_POLL_MS = 1000;
+/**
+ * Ardia status is refreshed by the CLI at most this often from the active-tab
+ * poll; between refreshes the last status is reused so the 1 s poll does not
+ * force `ardia tabs --flat --json` on every tick.
+ */
+const ARDIA_ACTIVE_TAB_REFRESH_MS = 10_000;
 
 let settings = { ...DEFAULTS };
 let bridgeToken = "";
 let debounceTimer = 0;
 let activeTabPollTimer = 0;
 let restoringCookies = false;
+const ardiaActiveTabState = { checkedAt: 0, status: null, inflight: null };
 const embedPanelPorts = new Set();
 const embedContentPorts = new Set();
 const agentRunPorts = new Set();
@@ -818,25 +825,50 @@ async function resolveArdiaActiveTab() {
   if (!confirmed && !(await looksLikeArdiaTabModel())) return null;
 
   const bridgeUrl = (settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1500);
-  try {
-    const res = await fetch(`${bridgeUrl}/api/ardia/status?refresh=1`, {
-      cache: "no-store",
-      headers: buildBridgeHeaders(bridgeUrl, bridgeToken),
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    const body = await res.json();
-    const active = getActiveArdiaTab(body?.ardia);
-    if (!active) return null;
-    const tabs = await chrome.tabs.query({});
-    return matchActiveArdiaTab(active, tabs);
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+  const now = Date.now();
+  const needsRefresh =
+    ardiaActiveTabState.checkedAt === 0 ||
+    now - ardiaActiveTabState.checkedAt >= ARDIA_ACTIVE_TAB_REFRESH_MS;
+  if (needsRefresh) {
+    ardiaActiveTabState.checkedAt = now;
+    if (!ardiaActiveTabState.inflight) {
+      const run = (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1500);
+        try {
+          const statusPath = "/api/ardia/status?refresh=1";
+          const res = await fetch(`${bridgeUrl}${statusPath}`, {
+            cache: "no-store",
+            headers: buildBridgeHeaders(bridgeUrl, bridgeToken),
+            signal: controller.signal,
+          });
+          if (!res.ok) return null;
+          const body = await res.json();
+          return body?.ardia || null;
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      })();
+      let tracked;
+      tracked = run
+        .then((status) => {
+          if (status) ardiaActiveTabState.status = status;
+          return status;
+        })
+        .finally(() => {
+          if (ardiaActiveTabState.inflight === tracked) ardiaActiveTabState.inflight = null;
+        });
+      ardiaActiveTabState.inflight = tracked;
+    }
   }
+  if (ardiaActiveTabState.inflight) await ardiaActiveTabState.inflight;
+
+  const active = getActiveArdiaTab(ardiaActiveTabState.status);
+  if (!active) return null;
+  const tabs = await chrome.tabs.query({});
+  return matchActiveArdiaTab(active, tabs);
 }
 
 async function resolveActiveTab() {

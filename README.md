@@ -80,10 +80,11 @@ restarts and reaches both the Native Chat UI and the Embedded Web UI iframe.
 ## Features
 
 - **Dual-mode Side Panel**: switch between **Native Multi-Agent Chat** and **Embedded Web UI (T3 Code)** with one click.
+- **Low-latency agent defaults (all agents/CLIs)**: reasoning effort defaults to **Low** (per-agent allowed levels are respected; quick navigation and web lookups use the lowest allowed level, and lookup turns keep reasoning off). Warm persistent CLI workers stay warm for 30 minutes, retain up to two recent model/profile/effort variants per agent, and New chat rotates to a fresh warm worker instead of paying a cold start. Conversation history and prompt context are bounded per turn (newest 12 messages / 8k characters, up to 4 images; branched history 6 turns / 2.4k characters; page snapshots capped at 4k characters) while preserving the untrusted-page nonce boundary. Initial Side Panel UI paints from fast local/health probes while `/api/discover` finishes in the background.
 - **Auto-discovery & auto-configuration**: scans your machine via the local bridge (`npm run bridge`) for OpenCode, Hermes, Pi, OMP, Claude Code, Codex, Gemini, Antigravity (agy), Ollama, llama.cpp, T3 Code, and Orca.
 - **Browse Health Check & 3-Step Setup**: Settings checks `browse` CLI, local relay, browser extension pairing, and linked MCP agents, with copyable commands and 1-click MCP setup.
 - **Native Ardia CLI provider (inside Ardia only)**: all Ardia UI/options are hidden in Chrome/Chromium/Vivaldi and a stored `ardia` preference is coerced to OpenCode Browse there. Inside Ardia, detection uses a host-side nonce proof persisted in Ardia's Chromium profile storage (`POST /api/ardia/browser-context`, works with CLI control off) plus a per-profile confirmation marker (`__bpaArdiaBrowserConfirmed`) for offline/old-bridge refreshes; there is no tab-overlap fallback in production. The bridge detects `ardia` on PATH / `~/.local/bin` / XDG locations, caches its status so 1-4s polls never spawn the CLI each time, maps `ardia tabs --flat --json` into the panel's tab model, and can focus an Ardia tab with `ardia tabs activate --json <tab-id>`. Auto is the default provider (inside Ardia with a ready Ardia CLI, else OpenCode Browse); an explicit Ardia CLI choice inside Ardia stays effective even when not ready, so it hides the Side Panel **Browse** chip and sends the Ardia instruction for CLI agents. The Side Panel **Browse** chip is hidden when Ardia CLI is effective and visible when OpenCode Browse is effective. Side Panel and Settings offer provider choice, refresh, setup guidance, copyable snippets/commands, and Ardia tabs controls inside Ardia. It needs no MCP client or per-agent MCP config.
-- **Automatic tab sync**: title and URL update on tab switch, URL change, title change, and window focus, with a toggleable **Auto-sync** switch and per-message tab attachment. Inside Ardia, where each tab is its own Chromium window and tab-switch events are not emitted, the active tab is resolved through the bridge's Ardia CLI status and polled while the Side Panel is open.
+- **Automatic tab sync**: title and URL update on tab switch, URL change, title change, and window focus, with a toggleable **Auto-sync** switch and per-message tab attachment. Inside Ardia, where each tab is its own Chromium window and tab-switch events are not emitted, the active tab is resolved through the bridge's Ardia CLI status and polled while the Side Panel is open; the active-tab poll refreshes Ardia status at most once every 10 seconds instead of forcing `ardia tabs --flat --json` on every 1 s tick.
 - **Fast read-only web lookup for Direct API backends**: enable **web_search + fetch_url** in Settings to give OpenAI/Anthropic/Gemini/Ollama/llama.cpp models two zero-confirmation tools (search via DuckDuckGo, Brave, Tavily, or self-hosted SearXNG; readable `https://` page fetch with SSRF guards). Detected lookup questions route to an optional **Fast lookup model** with reasoning off, fewer tool steps, and no page-snapshot extraction delay, then print a concise answer with source links.
 - **Safe prompt updates (Web UI mode)**: replaces only the leading `[Active Tab: ...]` tag without touching your draft; supports React `<textarea>` and `[contenteditable]` / Lexical / ProseMirror composers.
 - **T3 Code iframe support**: dynamically allows framing only the configured T3 Code origin inside this extension's Side Panel (scoped via `initiatorDomains`), temporarily adjusts only `t3_session*` cookies while the embedded panel is open (restoring original attributes on close/switch), dynamically scopes `content.js` to the extension iframe, and clicks `or start without a project` automatically.
@@ -270,6 +271,7 @@ Open the extension options from the panel gear icon (or
 | **Embedded Web UI URL** | `http://127.0.0.1:3773` | Also accepts a Tailscale IP or `https://app.t3.codes`. |
 | **Active tab context tag format** | `[Active Tab: "{title}" ({url})]` | Placeholders `{title}` and `{url}`. |
 | **Auto-attach active browser tab by default** | `true` | Default for the toolbar toggle. |
+| **Default reasoning effort** | `low` | Per-agent allowed levels are respected; `Auto` uses the agent's own default. Quick navigation and web lookups use the lowest allowed level automatically. |
 
 The toolbar also has:
 
@@ -482,7 +484,10 @@ ardia tabs activate --json <tab-id>
 The bridge discovers `ardia` in `PATH`, `~/.local/bin`, `$XDG_BIN_HOME`, and
 XDG data locations such as `$XDG_DATA_HOME/ardia-gpui/ProgramsV3/cli`; only
 regular executable files are accepted. Status is cached (10s TTL) so the Side
-Panel's 1–4s polls do not spawn `ardia` on every poll. An explicit refresh
+Panel's polls do not spawn `ardia` on every poll, the Side Panel's fast
+`/api/browse/status` poll serves that cached status without triggering a
+background CLI refresh, and the service worker's 1 s active-tab poll refreshes
+Ardia status at most once every 10 s. An explicit refresh
 (`GET /api/ardia/status?refresh=1`) uses the force path and still honours the
 2s force window and single-flight, so repeated clicks cannot spawn unbounded
 `ardia` processes. `/api/discover?refresh=1` does not bypass that window.
@@ -573,6 +578,7 @@ attached to a GitHub release. `dist/` and `*.zip` are git-ignored.
 ├── options.html/.js/.css    Settings page
 ├── lib/
 │   ├── config.js            Shared defaults and URL/tag helpers
+│   ├── latency.js           Bounded history/context and reasoning-effort helpers
 │   ├── direct-llm.js        Direct API / Ollama / llama.cpp clients
 │   └── markdown.js          Dependency-free Markdown renderer and sanitizer
 ├── bridge/server.mjs        Local multi-agent discovery and streaming bridge
