@@ -35,6 +35,12 @@ export const PERSISTENT_WORKER_AGENTS = new Set(["claude", "pi", "omp", "agy", "
 /** Reject/garbage-collect absurd single output lines instead of buffering forever. */
 export const MAX_LINE_BUFFER_CHARS = 1024 * 1024;
 
+/** Idle warm worker retention: long enough to survive user pauses between turns. */
+export const DEFAULT_WORKER_IDLE_TTL_MS = 30 * 60 * 1000;
+
+/** Default cap on idle warm config variants kept per agent (e.g. model/effort tweaks). */
+export const DEFAULT_MAX_CONFIG_VARIANTS = 2;
+
 const MAX_STDERR_CHARS = 256 * 1024;
 const CODEX_INITIALIZE_TIMEOUT_MS = 4000;
 const CODEX_RPC_TIMEOUT_MS = 15000;
@@ -261,6 +267,7 @@ function codexItemStatus(item) {
  * @param {string} [options.homeDir]                             cwd for spawned workers
  * @param {string} [options.screenshotTmpDir]                    added via `--add-dir` when set
  * @param {number} [options.idleTtlMs]                           idle worker lifetime
+ * @param {number} [options.maxConfigVariants]                   idle config variants kept per agent
  * @param {Function} [options.spawnFn]                           injectable spawn (tests)
  */
 export function createPersistentWorkerPool(options = {}) {
@@ -269,9 +276,13 @@ export function createPersistentWorkerPool(options = {}) {
     buildChildEnv = () => ({ ...process.env }),
     homeDir = process.cwd(),
     screenshotTmpDir = "",
-    idleTtlMs = 10 * 60 * 1000,
+    idleTtlMs = DEFAULT_WORKER_IDLE_TTL_MS,
+    maxConfigVariants = DEFAULT_MAX_CONFIG_VARIANTS,
     spawnFn = nodeSpawn,
   } = options;
+  const variantLimit = Number.isFinite(maxConfigVariants) && maxConfigVariants > 0
+    ? Math.floor(maxConfigVariants)
+    : DEFAULT_MAX_CONFIG_VARIANTS;
 
   if (typeof findBinary !== "function") {
     throw new TypeError("createPersistentWorkerPool requires a findBinary(names) function.");
@@ -579,6 +590,7 @@ export function createPersistentWorkerPool(options = {}) {
     reasoning = "",
     sessionId = "",
     dedicated = false,
+    forTurn = false,
   }) {
     const names = BINARY_NAMES[agentId];
     if (!names) throw new Error(`Agent "${agentId}" has no persistent worker protocol.`);
@@ -620,7 +632,7 @@ export function createPersistentWorkerPool(options = {}) {
       announcedSessionId: "",
       threadId: "",
       hasRunTurn: false,
-      busy: false,
+      busy: Boolean(forTurn),
       dead: false,
       spawned: false,
       terminating: false,
@@ -974,7 +986,10 @@ export function createPersistentWorkerPool(options = {}) {
     const result = { emittedAnyText: turn.emittedAnyText, sessionId: worker.sessionId || turn.sessionId || "" };
     turn.resolve(result);
     if (worker.retireAfterTurn) killWorker(worker);
-    else armIdleTimer(worker);
+    else {
+      armIdleTimer(worker);
+      pruneIdleVariants(worker.agentId, worker.configKey, worker.profile);
+    }
   }
 
   function failTurn(worker, error, { kill = true } = {}) {
@@ -1186,7 +1201,33 @@ export function createPersistentWorkerPool(options = {}) {
     if (worker.sessionId) return worker.sessionId === wanted;
     // Boolean-continuation agents (pi/omp) never report a session id.
     if (worker.threadId) return worker.threadId === wanted;
+    // Spawn-time gate: a worker started for a specific session may only serve
+    // that same session; a worker started with no session can bind once on its
+    // first non-empty session request (see runTurn).
+    if (worker.spawnSessionId) return worker.spawnSessionId === wanted;
     return true;
+  }
+
+  /** Retire every same-agent worker that already holds a conversation (New chat). */
+  function retireAgentConversationWorkers(agentId) {
+    const targetAgent = String(agentId || "").trim();
+    for (const worker of [...workers]) {
+      if (worker.dead || worker.agentId !== targetAgent || !worker.hasRunTurn) continue;
+      worker.retireAfterTurn = true;
+      if (!worker.busy) killWorker(worker);
+    }
+  }
+
+  /** Keep only the active profile warm for an agent; other profiles are isolated. */
+  function retireOtherProfileIdle(agentId, profile) {
+    const targetAgent = String(agentId || "").trim();
+    const targetProfile = String(profile ?? "");
+    for (const worker of [...workers]) {
+      if (worker.dead || worker.agentId !== targetAgent) continue;
+      if (String(worker.profile ?? "") === targetProfile) continue;
+      worker.retireAfterTurn = true;
+      if (!worker.busy) killWorker(worker);
+    }
   }
 
   function pickWorker({ configKey, sessionId }) {
@@ -1209,20 +1250,51 @@ export function createPersistentWorkerPool(options = {}) {
     }
   }
 
+  /**
+   * Keep the active config plus at most `variantLimit - 1` recently used idle
+   * config variants for the same agent and profile. Busy workers are counted
+   * against the cap and pruned when they become idle, so concurrent turns
+   * cannot let the pool exceed the cap indefinitely. Other profiles are never
+   * retained as variants.
+   */
+  function pruneIdleVariants(agentId, keepConfigKey, profile = "") {
+    const targetAgent = String(agentId || "").trim();
+    const targetProfile = String(profile ?? "");
+    const keepKey = String(keepConfigKey || "");
+    const same = [...workers].filter(
+      (worker) =>
+        !worker.dead &&
+        !worker.retireAfterTurn &&
+        worker.agentId === targetAgent &&
+        String(worker.profile ?? "") === targetProfile,
+    );
+    const protectedCount = same.filter(
+      (worker) => worker.busy || worker.configKey === keepKey,
+    ).length;
+    const keepPresent = same.some((worker) => worker.configKey === keepKey);
+    const reservedKeep = keepPresent ? 0 : 1;
+    const allowedExtras = Math.max(0, variantLimit - protectedCount - reservedKeep);
+    const extras = same
+      .filter((worker) => !worker.busy && worker.configKey !== keepKey)
+      .sort((a, b) => (b.lastUsedAt || 0) - (a.lastUsedAt || 0));
+    for (const worker of extras.slice(allowedExtras)) killWorker(worker);
+  }
+
   // -- public API ------------------------------------------------------------
 
   /**
-   * Kill every idle worker that does not match the agent/config we keep warm.
-   * Busy workers are only marked for retirement so a live turn is never truncated.
+   * Kill every idle worker that belongs to a different agent than the one we keep
+   * warm. Same-agent config variants (model/profile/effort tweaks) are retained
+   * briefly via `pruneIdleVariants` so switching back stays warm. Busy workers
+   * are only marked for retirement so a live turn is never truncated.
    */
   function cooldownExcept(agentId, configKey) {
     const targetAgent = String(agentId || "").trim();
-    const keepKey = String(configKey || "");
     let killed = 0;
     for (const worker of [...workers]) {
       if (worker.dead) continue;
-      const matches = (!targetAgent || worker.agentId === targetAgent) && (!keepKey || worker.configKey === keepKey);
-      if (matches) continue;
+      const sameAgent = !targetAgent || worker.agentId === targetAgent;
+      if (sameAgent) continue;
       worker.retireAfterTurn = true;
       if (!worker.busy) {
         killWorker(worker);
@@ -1238,6 +1310,7 @@ export function createPersistentWorkerPool(options = {}) {
     const profile = String(params.profile || "").trim();
     const reasoning = String(params.reasoning || "").trim().toLowerCase();
     const sessionId = String(params.sessionId || "").trim();
+    const fresh = params.fresh === true;
 
     if (!supports(agentId)) {
       return {
@@ -1251,16 +1324,22 @@ export function createPersistentWorkerPool(options = {}) {
     }
 
     const configKey = makeWorkerConfigKey(agentId, model, profile, reasoning);
+    if (fresh) retireAgentConversationWorkers(agentId);
+    retireOtherProfileIdle(agentId, profile);
     const existing = [...workers].find(
       (worker) =>
         !worker.dead &&
         !worker.busy &&
         !worker.retireAfterTurn &&
         worker.configKey === configKey &&
+        // `fresh` rotates past a worker that already holds a conversation so the
+        // next turn starts isolated; existing no-conversation workers stay reusable.
+        !(fresh && worker.hasRunTurn) &&
         // A warmup without a session id only asks "is something warm for this config?".
         (!sessionId || isSessionCompatible(worker, sessionId)),
     );
     if (existing) {
+      existing.lastUsedAt = Date.now();
       armIdleTimer(existing);
       return {
         ok: true,
@@ -1272,13 +1351,16 @@ export function createPersistentWorkerPool(options = {}) {
       };
     }
 
-    // Switching agent/model must not leak the previous runtime (and its MCP servers).
+    // Switching agent must not leak the previous runtime (and its MCP servers);
+    // same-agent config variants stay warm within the bounded LRU cap.
     cooldownExcept(agentId, configKey);
-    retireIncompatibleIdle(configKey, sessionId);
+    retireIncompatibleIdle(configKey, fresh ? "" : sessionId);
+    pruneIdleVariants(agentId, configKey, profile);
 
     try {
       const worker = await startWorker({ agentId, model, profile, reasoning, sessionId });
       armIdleTimer(worker);
+      pruneIdleVariants(agentId, configKey, profile);
       return { ok: true, warm: true, agentId, mode: worker.protocol, pid: worker.pid, reused: false };
     } catch (error) {
       return {
@@ -1308,6 +1390,9 @@ export function createPersistentWorkerPool(options = {}) {
     if (signal?.aborted) throw abortError();
 
     const configKey = makeWorkerConfigKey(agentId, model, profile, reasoning);
+    const freshTurn = params.fresh === true || !sessionId;
+    if (freshTurn) retireAgentConversationWorkers(agentId);
+    retireOtherProfileIdle(agentId, profile);
     let worker = pickWorker({ configKey, sessionId });
     const usedWarmWorker = Boolean(worker);
 
@@ -1325,9 +1410,23 @@ export function createPersistentWorkerPool(options = {}) {
         reasoning,
         sessionId,
         dedicated: concurrent,
+        forTurn: true,
       });
+      pruneIdleVariants(agentId, configKey, profile);
     } else {
       clearIdleTimer(worker);
+    }
+
+    // Bind boolean-continuation workers to the first session that requests them
+    // so a later different session cannot match an unknown-session worker.
+    if (
+      sessionId &&
+      worker.protocol === "pi-rpc" &&
+      !worker.sessionId &&
+      !worker.threadId &&
+      !worker.spawnSessionId
+    ) {
+      worker.sessionId = sessionId;
     }
 
     const turnParams = { ...params, agentId, model, profile, reasoning, sessionId, message, imageFiles };
@@ -1401,6 +1500,7 @@ export function createPersistentWorkerPool(options = {}) {
       .map((worker) => ({
         agentId: worker.agentId,
         configKey: worker.configKey,
+        profile: worker.profile,
         protocol: worker.protocol,
         pid: worker.pid,
         busy: worker.busy,

@@ -678,8 +678,10 @@ describe("createArdiaDiscoverer status cache", () => {
       assert.equal(polled.tabs[0].title, "Round 1");
     }
     assert.equal(calls.length, 1, "1-4s status polls must not spawn ardia every poll");
+    assert.equal(discoverer.peek().tabs[0].title, "Round 1");
 
     clock.advance(10_001);
+    assert.equal(discoverer.peek(), null, "expired Ardia status is not exposed as fresh");
     const stale = await discoverer.status();
     assert.equal(stale.tabs[0].title, "Round 1", "stale read answers immediately from cache");
     assert.ok(

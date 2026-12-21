@@ -256,6 +256,7 @@ const ui = {
   includePageContext: document.getElementById("includePageContext"),
   persistChatHistory: document.getElementById("persistChatHistory"),
   conciseMode: document.getElementById("conciseMode"),
+  reasoningEffort: document.getElementById("reasoningEffort"),
   previewTag: document.getElementById("previewTag"),
   shortcutsSection: document.getElementById("shortcuts"),
   shortcutList: document.getElementById("shortcutList"),
@@ -377,6 +378,11 @@ function hydrateForm() {
   ui.includePageContext.checked = Boolean(settings.includePageContext);
   if (ui.persistChatHistory) ui.persistChatHistory.checked = Boolean(settings.persistChatHistory);
   ui.conciseMode.checked = Boolean(settings.conciseMode);
+  if (ui.reasoningEffort) {
+    const effort = String(settings.reasoningEffort ?? DEFAULTS.reasoningEffort).trim().toLowerCase();
+    ui.reasoningEffort.value = effort;
+    if (ui.reasoningEffort.value !== effort) ui.reasoningEffort.value = DEFAULTS.reasoningEffort;
+  }
   hydrateProviderControl();
   renderFavouriteSelect(renderedAgents.length > 0 ? renderedAgents : AGENT_CATALOG);
   renderPreview();
@@ -1787,6 +1793,15 @@ async function onSave(event) {
   const includePageContext = ui.includePageContext.checked;
   const persistChatHistory = Boolean(ui.persistChatHistory?.checked);
   const conciseMode = ui.conciseMode.checked;
+  const reasoningOptions = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const rawReasoningEffort = String(
+    ui.reasoningEffort?.value ?? settings.reasoningEffort ?? DEFAULTS.reasoningEffort,
+  )
+    .trim()
+    .toLowerCase();
+  const reasoningEffort = reasoningOptions.includes(rawReasoningEffort)
+    ? rawReasoningEffort
+    : DEFAULTS.reasoningEffort;
   const browserControlProvider = normalizeBrowserControlProvider(
     ui.browserControlProvider?.value || settings.browserControlProvider,
   );
@@ -1820,6 +1835,7 @@ async function onSave(event) {
       includePageContext,
       persistChatHistory,
       conciseMode,
+      reasoningEffort,
       browserControlProvider,
     };
     await chrome.storage.sync.set({
@@ -1835,6 +1851,7 @@ async function onSave(event) {
       includePageContext,
       persistChatHistory,
       conciseMode,
+      reasoningEffort,
       browserControlProvider,
     });
     savedBridgeUrl = bridgeUrl;

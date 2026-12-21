@@ -505,9 +505,14 @@ export function createStaleWhileRevalidateCache({
     inflight = null;
   }
 
-  /** Cached value (no fetch, no refresh), or `null`. */
+  /**
+   * Fresh cached value only. Past the TTL this returns `null` so callers fall
+   * back to the normal stale-while-revalidate `get()` path instead of serving an
+   * expired snapshot indefinitely.
+   */
   function peek() {
-    return hasValue ? data : null;
+    if (!hasValue) return null;
+    return age() < ttl ? data : null;
   }
 
   return { get, invalidate, peek };
