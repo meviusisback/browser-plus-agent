@@ -657,11 +657,12 @@ describe("live active-tab send guard", () => {
       activeTab: cachedTab,
       activeTabLive: false,
       activeTabRefreshInFlight: null,
+      activeTabRefreshGeneration: 0,
     };
     let renders = 0;
-    const { refreshActiveTab, resolveLiveTabForSend } = loadFunctions(
+    const { refreshActiveTab, resolveLiveTabForSend, resolveTurnTab } = loadFunctions(
       SIDEPANEL,
-      ["refreshActiveTab", "resolveLiveTabForSend"],
+      ["refreshActiveTab", "resolveLiveTabForSend", "resolveTurnTab"],
       {
         state,
         ACTIVE_TAB_KEY,
@@ -678,7 +679,7 @@ describe("live active-tab send guard", () => {
         },
       },
     );
-    return { state, refreshActiveTab, resolveLiveTabForSend, renders: () => renders };
+    return { state, refreshActiveTab, resolveLiveTabForSend, resolveTurnTab, renders: () => renders };
   }
 
   it("awaits the in-flight init refresh and rejects the cached tab when it fails", async () => {
@@ -730,10 +731,83 @@ describe("live active-tab send guard", () => {
     assert.deepEqual(h.state.activeTab, live);
   });
 
-  it("send path awaits live tab resolution and turns tab attachment off on failure", () => {
-    assert.match(SIDEPANEL, /const liveTab = await resolveLiveTabForSend\(\)/);
-    assert.match(SIDEPANEL, /resolvedAttachTab = false;/);
-    assert.match(SIDEPANEL, /state\.activeTab = null;\s*\n\s*state\.activeTabLive = false;\s*\n\s*resolvedAttachTab = false;/);
+  it("single-flights concurrent refreshes and discards stale-generation results", async () => {
+    const liveA = { tabId: 11, url: "https://a.example.test/", title: "A" };
+    const liveB = { tabId: 22, url: "https://b.example.test/", title: "B" };
+    let calls = 0;
+    let resolveLookup;
+    const h = makeTabHarness({
+      sendMessage: () => {
+        calls += 1;
+        return new Promise((resolve) => {
+          resolveLookup = resolve;
+        });
+      },
+    });
+
+    const p1 = h.refreshActiveTab();
+    const p2 = h.refreshActiveTab();
+    assert.equal(calls, 1, "concurrent refreshes must share one in-flight lookup");
+    resolveLookup({ injectable: true, tab: liveA });
+    assert.equal(await p1, true);
+    assert.equal(await p2, true);
+    assert.deepEqual(h.state.activeTab, liveA);
+    assert.equal(calls, 1);
+
+    const p3 = h.refreshActiveTab();
+    assert.equal(calls, 2, "a refresh after completion starts a new generation");
+    h.state.activeTabRefreshGeneration += 1;
+    resolveLookup({ injectable: true, tab: liveB });
+    assert.equal(await p3, false, "stale generation must not publish");
+    assert.deepEqual(h.state.activeTab, liveA, "stale generation must not overwrite the live tab");
+  });
+
+  it("resolves a live tab for direct tools even when tab attachment is off and captures it", async () => {
+    const stale = { tabId: 9, url: "https://stale.example.test/", title: "Stale" };
+    const live = { tabId: 42, url: "https://live.example.test/", title: "Live" };
+    let calls = 0;
+    const h = makeTabHarness({
+      cachedTab: stale,
+      sendMessage: async () => {
+        calls += 1;
+        return { injectable: true, tab: live };
+      },
+    });
+    h.state.activeTab = stale;
+
+    const turn = await h.resolveTurnTab({ attachTab: false, needsTools: true });
+    assert.equal(calls, 1, "tools bind requires a live tab even with attachment off");
+    assert.equal(turn.attachTab, false, "tab attachment stays off when it was requested off");
+    assert.deepEqual(turn.boundTab, live);
+    assert.equal(turn.boundTabId, 42);
+
+    // A later paint refresh must not swap the already captured turn target.
+    h.state.activeTab = { tabId: 99, url: "https://other.example.test/", title: "Other" };
+    assert.equal(turn.boundTabId, 42);
+    assert.equal(turn.boundTab.tabId, 42);
+  });
+
+  it("refuses the cached tab for direct tools when live resolution fails", async () => {
+    const stale = { tabId: 9, url: "https://stale.example.test/", title: "Stale" };
+    const h = makeTabHarness({ cachedTab: stale, sendMessage: async () => ({ injectable: false }) });
+    h.state.activeTab = stale;
+    const turn = await h.resolveTurnTab({ attachTab: false, needsTools: true });
+    assert.deepEqual(turn, { attachTab: false, boundTab: null, boundTabId: null });
+    assert.equal(h.state.activeTab, null, "no stale cached tab may remain after failed live resolution");
+  });
+
+  it("direct/opencode tool requests and prompt use the captured bound tab", () => {
+    assert.match(
+      SIDEPANEL,
+      /const turnTab = await resolveTurnTab\(\{[\s\S]*?needsTools: useDirectLlm \|\| usesOpenCodeServe/,
+    );
+    assert.match(SIDEPANEL, /const boundTabId = turnTab\.boundTabId;/);
+    assert.match(SIDEPANEL, /activeTab: boundTab,/);
+    assert.match(SIDEPANEL, /if \(attachTab && activeTab\?\.url\)/);
+    assert.match(SIDEPANEL, /tabId: activeTab\.tabId,/);
+    assert.match(SIDEPANEL, /tabId: boundTabId,\s*\n\s*pageContextAllowed/);
+    assert.match(SIDEPANEL, /providerId: "opencode-serve"[\s\S]*?tabId: boundTabId/);
+    assert.doesNotMatch(SIDEPANEL, /tabId: state\.activeTab\?\.tabId/);
   });
 });
 

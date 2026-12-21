@@ -331,6 +331,7 @@ const state = {
   handledCaptureIds: new Set(),
   activeTabLive: false,
   activeTabRefreshInFlight: null,
+  activeTabRefreshGeneration: 0,
 };
 
 init();
@@ -1319,31 +1320,41 @@ function setStatusDot(kind, title) {
 // ---------------------------------------------------------------------------
 
 async function refreshActiveTab({ strict = false } = {}) {
+  // Single-flight: concurrent paint/turn refreshes share one IPC lookup so an
+  // older response can never overlap and overwrite a newer live tab.
+  if (state.activeTabRefreshInFlight) return state.activeTabRefreshInFlight;
+  const generation = (Number(state.activeTabRefreshGeneration) || 0) + 1;
+  state.activeTabRefreshGeneration = generation;
   const run = (async () => {
+    let liveTab = null;
     let live = false;
+    let fallbackTab = null;
     try {
       const res = await chrome.runtime.sendMessage({ type: "GET_ACTIVE_TAB" });
       if (res?.injectable && res.tab) {
-        state.activeTab = res.tab;
-        state.activeTabLive = true;
+        liveTab = res.tab;
         live = true;
-      } else if (strict) {
-        state.activeTab = null;
-        state.activeTabLive = false;
-      } else {
+      } else if (!strict) {
         const local = await chrome.storage.local.get(ACTIVE_TAB_KEY).catch(() => ({}));
-        state.activeTab = local?.[ACTIVE_TAB_KEY] || null;
-        state.activeTabLive = false;
+        fallbackTab = local?.[ACTIVE_TAB_KEY] || null;
       }
     } catch {
-      if (strict) {
-        state.activeTab = null;
-        state.activeTabLive = false;
-      } else {
+      if (!strict) {
         const local = await chrome.storage.local.get(ACTIVE_TAB_KEY).catch(() => ({}));
-        state.activeTab = local?.[ACTIVE_TAB_KEY] || null;
-        state.activeTabLive = false;
+        fallbackTab = local?.[ACTIVE_TAB_KEY] || null;
       }
+    }
+    // Generation guard: only the newest refresh may publish state.
+    if (generation !== state.activeTabRefreshGeneration) return false;
+    if (live && liveTab) {
+      state.activeTab = liveTab;
+      state.activeTabLive = true;
+    } else if (strict) {
+      state.activeTab = null;
+      state.activeTabLive = false;
+    } else {
+      state.activeTab = fallbackTab;
+      state.activeTabLive = false;
     }
     renderTabContext();
     return live;
@@ -1376,6 +1387,29 @@ async function resolveLiveTabForSend() {
   state.activeTabLive = false;
   renderTabContext();
   return null;
+}
+
+/**
+ * Capture one live tab for a turn: needed when the prompt attaches the tab or
+ * when built-in tools will bind to it (even if tab attachment is off). Returns
+ * a local bound tab/id so later state refreshes cannot swap the turn target.
+ */
+async function resolveTurnTab({ attachTab = false, needsTools = false } = {}) {
+  const wantsAttach = Boolean(attachTab);
+  if (!wantsAttach && !needsTools) {
+    return { attachTab: false, boundTab: null, boundTabId: null };
+  }
+  const liveTab = await resolveLiveTabForSend();
+  if (!liveTab) {
+    state.activeTab = null;
+    state.activeTabLive = false;
+    return { attachTab: false, boundTab: null, boundTabId: null };
+  }
+  state.activeTab = liveTab;
+  state.activeTabLive = true;
+  const numericId = Number(liveTab.tabId);
+  const boundTabId = Number.isInteger(numericId) && numericId > 0 ? numericId : null;
+  return { attachTab: wantsAttach, boundTab: liveTab, boundTabId };
 }
 
 function triggerTabPagePulse() {
@@ -3780,7 +3814,7 @@ async function requestToolConfirmation({ tool, args, tabId }) {
 async function buildOptimizedPrompt(
   rawPrompt,
   agentId,
-  { includeProfile = false, attachTab = state.attachTab, skipPageSnapshot = false } = {},
+  { includeProfile = false, attachTab = state.attachTab, skipPageSnapshot = false, activeTab = state.activeTab } = {},
 ) {
   const agent = getAvailableChatAgents().find((a) => a.id === agentId);
   const agentMeta = agent || AGENT_CATALOG.find((a) => a.id === agentId) || null;
@@ -3805,8 +3839,8 @@ async function buildOptimizedPrompt(
   }
 
   let header = "";
-  if (attachTab && state.activeTab?.url) {
-    const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, state.activeTab);
+  if (attachTab && activeTab?.url) {
+    const tag = formatTag(state.settings.tagTemplate || DEFAULTS.tagTemplate, activeTab);
     let pageBlock = "";
     // Live page content is strictly opt-in via includePageContext (defaults to false).
     const shouldExtract =
@@ -3815,7 +3849,7 @@ async function buildOptimizedPrompt(
       const extracted = await chrome.runtime
         .sendMessage({
           type: "EXTRACT_TAB_CONTEXT",
-          tabId: state.activeTab.tabId,
+          tabId: activeTab.tabId,
           compact: quickNav,
         })
         .catch(() => null);
@@ -3908,21 +3942,19 @@ async function executeAgentPromptTurn({
     Boolean(AGENT_CATALOG.find((a) => a.id === agentId)?.directApi) ||
     agentId === "ollama" ||
     agentId === "llamacpp";
+  const usesOpenCodeServe =
+    !state.bridgeOnline && agentId === "opencode" && state.opencodeServeOnline;
 
-  let resolvedAttachTab = attachTab === undefined ? state.attachTab : Boolean(attachTab);
-  if (resolvedAttachTab) {
-    // Never send a cached paint-only tab or a stale page snapshot: wait for a
-    // live tab from the background service worker, or send without tab context.
-    const liveTab = await resolveLiveTabForSend();
-    if (liveTab) {
-      state.activeTab = liveTab;
-      state.activeTabLive = true;
-    } else {
-      state.activeTab = null;
-      state.activeTabLive = false;
-      resolvedAttachTab = false;
-    }
-  }
+  const requestedAttachTab = attachTab === undefined ? state.attachTab : Boolean(attachTab);
+  // Built-in tools bind to the active tab even when tab attachment is off, so
+  // direct/OpenCode-Serve turns always need a live captured tab id.
+  const turnTab = await resolveTurnTab({
+    attachTab: requestedAttachTab,
+    needsTools: useDirectLlm || usesOpenCodeServe,
+  });
+  const resolvedAttachTab = turnTab.attachTab;
+  const boundTab = turnTab.boundTab;
+  const boundTabId = turnTab.boundTabId;
   const pageContextAllowed = Boolean(state.settings.includePageContext);
 
   const effectivePrompt = rawPrompt || "Describe and analyze the attached screenshot.";
@@ -3960,6 +3992,7 @@ async function executeAgentPromptTurn({
     includeProfile,
     attachTab: resolvedAttachTab,
     skipPageSnapshot: webLookupMode,
+    activeTab: boundTab,
   });
   const imagesPayload = attachedImages.map(({ dataUrl, mimeType, base64, width, height }) => ({
     dataUrl,
@@ -4080,7 +4113,7 @@ async function executeAgentPromptTurn({
         ),
         finalPrompt,
         images: imagesPayload,
-        tabId: state.activeTab?.tabId,
+        tabId: boundTabId,
         pageContextAllowed,
         webTools: webToolsConfig,
         webLookupMode,
@@ -4122,7 +4155,7 @@ async function executeAgentPromptTurn({
     return turnResult();
   }
 
-  if (!state.bridgeOnline && agentId === "opencode" && state.opencodeServeOnline) {
+  if (usesOpenCodeServe) {
     attachExternalAbort(new AbortController());
     try {
       const result = await runDirectChat({
@@ -4132,8 +4165,8 @@ async function executeAgentPromptTurn({
         profile: activeProfile,
         // Reuse the bound OpenCode Serve session so follow-ups keep context.
         sessionId: activeSessionId,
-        // Captured now, so a later confirmation is bound to the tab this turn targets.
-        tabId: state.activeTab?.tabId,
+        // Captured once for this turn, so later state refreshes cannot swap it.
+        tabId: boundTabId,
         finalPrompt,
         images: imagesPayload,
         signal: state.abortController.signal,
