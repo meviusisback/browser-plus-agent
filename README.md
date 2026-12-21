@@ -485,9 +485,11 @@ The bridge discovers `ardia` in `PATH`, `~/.local/bin`, `$XDG_BIN_HOME`, and
 XDG data locations such as `$XDG_DATA_HOME/ardia-gpui/ProgramsV3/cli`; only
 regular executable files are accepted. Status is cached (10s TTL) so the Side
 Panel's polls do not spawn `ardia` on every poll, the Side Panel's fast
-`/api/browse/status` poll serves that cached status without triggering a
-background CLI refresh, and the service worker's 1 s active-tab poll refreshes
-Ardia status at most once every 10 s. An explicit refresh
+`/api/browse/status` poll serves only fresh cached status (an expired entry
+falls back to the SWR refresh path and is not returned as ready until a fresh
+snapshot exists), and the service worker's 1 s active-tab poll refreshes
+Ardia status at most once every 10 s while expiring a stored status on refresh
+failure. An explicit refresh
 (`GET /api/ardia/status?refresh=1`) uses the force path and still honours the
 2s force window and single-flight, so repeated clicks cannot spawn unbounded
 `ardia` processes. `/api/discover?refresh=1` does not bypass that window.

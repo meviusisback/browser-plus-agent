@@ -487,8 +487,30 @@ describe("createStaleWhileRevalidateCache", () => {
 
     assert.equal(calls, 2);
     assert.equal(rejections.length, 0);
-    // A failed background refresh keeps the last good value.
+    // A failed background refresh keeps stale data for SWR get(), but peek() is TTL-aware.
+    assert.equal(cache.peek(), null, "expired cache must not be reported as fresh");
+  });
+
+  it("peek() returns fresh data and null once the TTL has elapsed", async () => {
+    const clock = makeClock();
+    let calls = 0;
+    const cache = createStaleWhileRevalidateCache({
+      ttlMs: 1_000,
+      fetcher: async () => {
+        calls += 1;
+        return { value: calls };
+      },
+      now: clock.now,
+    });
+
+    assert.equal(cache.peek(), null);
+    await cache.get();
     assert.deepEqual(cache.peek(), { value: 1 });
+    clock.advance(999);
+    assert.deepEqual(cache.peek(), { value: 1 });
+    clock.advance(1);
+    assert.equal(cache.peek(), null, "stale data must fall back to get()");
+    assert.deepEqual(await cache.get(), { value: 1 }, "SWR path can still serve stale immediately");
   });
 
   it("invalidate() drops the cache and forces a new fetch", async () => {

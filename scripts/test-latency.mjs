@@ -19,6 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  ACTIVE_TAB_KEY,
   AGENT_CATALOG,
   BRIDGE_TOKEN_KEY,
   DEFAULTS,
@@ -478,7 +479,7 @@ describe("bounded per-turn history and context", () => {
 describe("Ardia active-tab poll throttling", () => {
   it("reuses cached status across 1 s poll ticks and refreshes only after the window", async () => {
     const fetchCalls = [];
-    const state = { checkedAt: 0, status: null, inflight: null };
+    const state = { attemptedAt: 0, checkedAt: 0, status: null, inflight: null };
     const { resolveArdiaActiveTab } = loadFunctions(BACKGROUND, ["resolveArdiaActiveTab"], {
       readArdiaBrowserConfirmation: async () => true,
       looksLikeArdiaTabModel: async () => true,
@@ -549,14 +550,190 @@ describe("Ardia active-tab poll throttling", () => {
     }
   });
 
+  it("expires stored Ardia status on failed refresh and throttles retries", async () => {
+    const fetchCalls = [];
+    let fail = false;
+    const state = { attemptedAt: 0, checkedAt: 0, status: null, inflight: null };
+    const fetchImpl = async (url, options) => {
+      fetchCalls.push({ url, options });
+      if (fail) return { ok: false, status: 503, async json() { return {}; } };
+      return {
+        ok: true,
+        async json() {
+          return {
+            ok: true,
+            ardia: {
+              status: "ready",
+              activeTabId: "tab-abc-1",
+              tabs: [
+                { id: "tab-abc-1", url: "https://docs.example.test/", title: "Docs", active: true },
+              ],
+            },
+          };
+        },
+      };
+    };
+    const { resolveArdiaActiveTab } = loadFunctions(BACKGROUND, ["resolveArdiaActiveTab"], {
+      readArdiaBrowserConfirmation: async () => true,
+      looksLikeArdiaTabModel: async () => true,
+      settings: { bridgeUrl: "http://127.0.0.1:4773" },
+      DEFAULTS: { bridgeUrl: "http://127.0.0.1:4773" },
+      bridgeToken: "token-abc",
+      buildBridgeHeaders: (url, token) => ({ Authorization: `Bearer ${token}` }),
+      ARDIA_ACTIVE_TAB_REFRESH_MS: readConstant(BACKGROUND, "ARDIA_ACTIVE_TAB_REFRESH_MS"),
+      ardiaActiveTabState: state,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      getActiveArdiaTab,
+      matchActiveArdiaTab,
+      fetch: fetchImpl,
+      chrome: {
+        storage: { local: { get: async () => ({}), set: async () => {} } },
+        tabs: {
+          query: async () => [{ id: 7, url: "https://docs.example.test/", title: "Docs" }],
+        },
+      },
+    });
+
+    const realNow = Date.now;
+    let now = 100_000;
+    Date.now = () => now;
+    try {
+      assert.equal((await resolveArdiaActiveTab())?.id, 7);
+      assert.equal(fetchCalls.length, 1);
+      assert.equal(state.checkedAt, 100_000, "checkedAt is set on success");
+      assert.equal(state.attemptedAt, 100_000);
+
+      now = 111_000;
+      fail = true;
+      assert.equal(await resolveArdiaActiveTab(), null, "failed refresh expires the old readiness");
+      assert.equal(fetchCalls.length, 2);
+      assert.equal(state.status, null, "last good status is cleared on failure");
+      assert.equal(state.checkedAt, 0, "failed refresh does not stamp checkedAt");
+
+      now = 112_000;
+      assert.equal(await resolveArdiaActiveTab(), null);
+      assert.equal(fetchCalls.length, 2, "retry is throttled inside the refresh window");
+
+      now = 121_000;
+      fail = false;
+      assert.equal((await resolveArdiaActiveTab())?.id, 7, "status recovers after a successful retry");
+      assert.equal(fetchCalls.length, 3);
+      assert.equal(state.checkedAt, 121_000);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
   it("keeps the bridge browse poll on cached Ardia status and bounds bridge history", () => {
     assert.match(
       SERVER,
       /url\.pathname === "\/api\/browse\/status"[\s\S]*?ardiaDiscoverer\.peek\(\)/,
       "browse poll must not trigger an Ardia CLI refresh on every tick",
     );
+    assert.match(
+      SERVER,
+      /cachedArdia \? Promise\.resolve\(cachedArdia\) : ardiaDiscoverer\.status\(\)/,
+      "expired peek falls back to the SWR status path",
+    );
+    assert.match(
+      SERVER,
+      /const ardia = cachedArdia \|\| ardiaDiscoverer\.peek\(\)/,
+      "expired/stale SWR data is not returned until a fresh snapshot exists",
+    );
     assert.match(SERVER, /boundTurnHistory\(body\.history, TURN_CONTEXT_LIMITS\)/);
     assert.match(SERVER, /boundedHistory/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live active-tab send guard (F1)
+// ---------------------------------------------------------------------------
+
+describe("live active-tab send guard", () => {
+  function makeTabHarness({ sendMessage, cachedTab = null } = {}) {
+    const state = {
+      activeTab: cachedTab,
+      activeTabLive: false,
+      activeTabRefreshInFlight: null,
+    };
+    let renders = 0;
+    const { refreshActiveTab, resolveLiveTabForSend } = loadFunctions(
+      SIDEPANEL,
+      ["refreshActiveTab", "resolveLiveTabForSend"],
+      {
+        state,
+        ACTIVE_TAB_KEY,
+        renderTabContext: () => {
+          renders += 1;
+        },
+        chrome: {
+          runtime: { sendMessage: sendMessage || (async () => ({ injectable: false })) },
+          storage: {
+            local: {
+              get: async () => (cachedTab ? { [ACTIVE_TAB_KEY]: cachedTab } : {}),
+            },
+          },
+        },
+      },
+    );
+    return { state, refreshActiveTab, resolveLiveTabForSend, renders: () => renders };
+  }
+
+  it("awaits the in-flight init refresh and rejects the cached tab when it fails", async () => {
+    const stale = { tabId: 9, url: "https://stale.example.test/", title: "Stale" };
+    const live = { tabId: 2, url: "https://live.example.test/", title: "Live" };
+    const h = makeTabHarness({ cachedTab: stale });
+    h.state.activeTab = stale;
+    h.state.activeTabRefreshInFlight = Promise.resolve(false);
+    assert.equal(await h.resolveLiveTabForSend(), null);
+    assert.equal(h.state.activeTab, null, "failed in-flight refresh must not leave cached tab for send");
+    assert.equal(h.state.activeTabLive, false);
+
+    h.state.activeTab = stale;
+    h.state.activeTabRefreshInFlight = Promise.resolve().then(() => {
+      h.state.activeTab = live;
+      h.state.activeTabLive = true;
+      return true;
+    });
+    assert.deepEqual(await h.resolveLiveTabForSend(), live, "successful in-flight refresh is awaited and used");
+  });
+
+  it("strict send refresh never falls back to cached storage on failure, and uses live tabs on success", async () => {
+    const stale = { tabId: 9, url: "https://stale.example.test/", title: "Stale" };
+    const live = { tabId: 2, url: "https://live.example.test/", title: "Live" };
+    let mode = "non-injectable";
+    const h = makeTabHarness({
+      cachedTab: stale,
+      sendMessage: async () => {
+        if (mode === "throw") throw new Error("background unavailable");
+        if (mode === "live") return { injectable: true, tab: live };
+        return { injectable: false };
+      },
+    });
+
+    h.state.activeTab = stale;
+    assert.equal(await h.resolveLiveTabForSend(), null, "non-injectable response cannot fall back to cache");
+    assert.equal(h.state.activeTab, null);
+
+    h.state.activeTab = stale;
+    mode = "throw";
+    assert.equal(await h.resolveLiveTabForSend(), null, "background failure cannot fall back to cache");
+    assert.equal(h.state.activeTab, null);
+
+    mode = "live";
+    assert.deepEqual(await h.resolveLiveTabForSend(), live);
+    assert.equal(h.state.activeTabLive, true);
+    h.state.activeTab = stale;
+    assert.deepEqual(await h.refreshActiveTab({ strict: true }), true);
+    assert.deepEqual(h.state.activeTab, live);
+  });
+
+  it("send path awaits live tab resolution and turns tab attachment off on failure", () => {
+    assert.match(SIDEPANEL, /const liveTab = await resolveLiveTabForSend\(\)/);
+    assert.match(SIDEPANEL, /resolvedAttachTab = false;/);
+    assert.match(SIDEPANEL, /state\.activeTab = null;\s*\n\s*state\.activeTabLive = false;\s*\n\s*resolvedAttachTab = false;/);
   });
 });
 

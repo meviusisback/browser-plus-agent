@@ -182,6 +182,23 @@ rl.on("line", (line) => {
 rl.on("close", () => process.exit(0));
 `;
 
+const FAKE_PI_SLOW = `#!/usr/bin/env node
+import readline from "node:readline";
+const out = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  let ev;
+  try { ev = JSON.parse(line); } catch { return; }
+  if (ev.type !== "prompt") return;
+  setTimeout(() => {
+    out({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "S" } });
+    out({ type: "message_end", message: { role: "assistant", content: [ { type: "text", text: "S" } ] } });
+    out({ type: "agent_end" });
+  }, 180);
+});
+rl.on("close", () => process.exit(0));
+`;
+
 const FAKE_AGY = `#!/usr/bin/env node
 import fs from "node:fs";
 import readline from "node:readline";
@@ -837,6 +854,132 @@ describe("pool lifecycle", () => {
     });
     assert.equal(next.usedWarmWorker, true, "first New-chat turn uses the pre-warmed fresh worker");
     assert.equal(pool.getStats().workers[0].pid, fresh.pid);
+    await pool.shutdownAll();
+  });
+
+  it("fresh warmup retires same-agent conversation workers across config variants", async () => {
+    const piDir = makeBinDir({ pi: FAKE_PI });
+    const pool = makePool({ binDir: piDir });
+    const warmA = await pool.warmup({ agentId: "pi", model: "m1" });
+    assert.equal(warmA.ok, true, warmA.error);
+    const pidA = warmA.pid;
+    const first = await pool.runTurn({
+      agentId: "pi",
+      message: "old one",
+      model: "m1",
+      requestId: "req-fresh-variant-a",
+    });
+    assert.equal(first.usedWarmWorker, true);
+
+    const warmB = await pool.warmup({ agentId: "pi", model: "m2" });
+    assert.equal(warmB.ok, true, warmB.error);
+    assert.equal(pool.getStats().total, 2, "variant B retained while A is idle");
+
+    const fresh = await pool.warmup({ agentId: "pi", model: "m2", fresh: true });
+    assert.equal(fresh.ok, true, fresh.error);
+    assert.equal(fresh.reused, true, "current config has no conversation and stays warm");
+    assert.equal(fresh.pid, warmB.pid);
+    assert.equal(
+      await waitFor(() => !isAlive(pidA)),
+      true,
+      "fresh must retire old conversation workers even in other config variants",
+    );
+    assert.equal(pool.getStats().total, 1);
+    await pool.shutdownAll();
+  });
+
+  it("retires idle same-agent workers from a different profile", async () => {
+    const piDir = makeBinDir({ pi: FAKE_PI });
+    const pool = makePool({ binDir: piDir });
+    const profileA = await pool.warmup({ agentId: "pi", model: "m1", profile: "profile-a" });
+    assert.equal(profileA.ok, true, profileA.error);
+    const pidA = profileA.pid;
+    const profileB = await pool.warmup({ agentId: "pi", model: "m1", profile: "profile-b" });
+    assert.equal(profileB.ok, true, profileB.error);
+    assert.notEqual(profileB.pid, pidA);
+    assert.equal(await waitFor(() => !isAlive(pidA)), true, "other-profile worker must not stay warm");
+    assert.equal(pool.getStats().total, 1);
+    assert.equal(pool.getStats().workers[0].profile, "profile-b");
+    await pool.shutdownAll();
+  });
+
+  it("binds unknown-session workers to one requested session and gates later sessions", async () => {
+    const piDir = makeBinDir({ pi: FAKE_PI });
+    const pool = makePool({ binDir: piDir });
+    const warm = await pool.warmup({ agentId: "pi" });
+    assert.equal(warm.ok, true, warm.error);
+    const pid = warm.pid;
+    await pool.runTurn({ agentId: "pi", message: "first", requestId: "req-sess-1" });
+    const same = await pool.runTurn({
+      agentId: "pi",
+      message: "same chat",
+      sessionId: "chat-A",
+      requestId: "req-sess-2",
+    });
+    assert.equal(same.usedWarmWorker, true, "first non-empty session binds the warmed worker");
+    assert.equal(pool.getStats().workers[0].pid, pid);
+
+    const other = await pool.runTurn({
+      agentId: "pi",
+      message: "different chat",
+      sessionId: "chat-B",
+      requestId: "req-sess-3",
+    });
+    assert.equal(other.usedWarmWorker, false, "a different session must not match the bound worker");
+    assert.notEqual(pool.getStats().workers[0].pid, pid);
+    assert.equal(await waitFor(() => !isAlive(pid)), true);
+    await pool.shutdownAll();
+  });
+
+  it("spawn-time session gate rejects a worker spawned for a different session", async () => {
+    const piDir = makeBinDir({ pi: FAKE_PI });
+    const pool = makePool({ binDir: piDir });
+    const warm = await pool.warmup({ agentId: "pi", model: "m", sessionId: "spawn-A" });
+    assert.equal(warm.ok, true, warm.error);
+    const pidA = warm.pid;
+    const first = await pool.runTurn({
+      agentId: "pi",
+      message: "one",
+      model: "m",
+      sessionId: "spawn-A",
+      requestId: "req-spawn-a",
+    });
+    assert.equal(first.usedWarmWorker, true);
+    assert.equal(pool.getStats().workers[0].pid, pidA);
+
+    const other = await pool.runTurn({
+      agentId: "pi",
+      message: "two",
+      model: "m",
+      sessionId: "spawn-B",
+      requestId: "req-spawn-b",
+    });
+    assert.equal(other.usedWarmWorker, false, "different spawned session must not reuse the worker");
+    assert.notEqual(pool.getStats().workers[0].pid, pidA);
+    assert.equal(await waitFor(() => !isAlive(pidA)), true);
+    await pool.shutdownAll();
+  });
+
+  it("prunes idle variants on completeTurn after concurrent busy turns fall under the cap", async () => {
+    const slowDir = makeBinDir({ pi: FAKE_PI_SLOW });
+    const pool = makePool({ binDir: slowDir, maxConfigVariants: 2 });
+    const results = await Promise.all(
+      ["m1", "m2", "m3"].map((model, index) =>
+        pool.runTurn({
+          agentId: "pi",
+          message: "go",
+          model,
+          sessionId: `busy-${index}`,
+          requestId: `req-busy-${index}`,
+        }),
+      ),
+    );
+    assert.equal(results.length, 3);
+    assert.ok(
+      pool.getStats().total <= DEFAULT_MAX_CONFIG_VARIANTS,
+      `busy-to-idle completion must leave at most ${DEFAULT_MAX_CONFIG_VARIANTS} workers, got ${pool.getStats().total}`,
+    );
+    assert.ok(pool.getStats().total >= 1);
     await pool.shutdownAll();
   });
 

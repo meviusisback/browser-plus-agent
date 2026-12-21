@@ -1988,6 +1988,7 @@ async function handleChat(req, res, body) {
         model: safeArgs.model,
         reasoning: safeArgs.effort,
         profile: safeArgs.profile,
+        fresh: body.fresh === true,
         imageFiles: materialized.files,
         requestId,
         signal: controller.signal,
@@ -2465,13 +2466,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/browse/status") {
-      // Fast relay poll: HTTP only for Browse; Ardia status is read from its TTL
-      // cache without triggering background CLI refreshes on every poll.
+      // Fast relay poll: HTTP only for Browse; Ardia status is read from fresh TTL
+      // cache only. Expired data falls through to the SWR status path and is only
+      // returned once a fresh (non-expired) snapshot exists, so repeated refresh
+      // failures cannot serve a stale ready snapshot indefinitely.
       const cachedArdia = ardiaDiscoverer.peek();
-      const [browse, ardia] = await Promise.all([
+      const [browse] = await Promise.all([
         browseDiscoverer.discover({ includeCliSetup: false }),
         cachedArdia ? Promise.resolve(cachedArdia) : ardiaDiscoverer.status(),
       ]);
+      const ardia = cachedArdia || ardiaDiscoverer.peek();
       sendJson(req, res, 200, { ok: true, browse, ardia });
       return;
     }

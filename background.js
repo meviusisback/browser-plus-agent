@@ -81,7 +81,7 @@ let bridgeToken = "";
 let debounceTimer = 0;
 let activeTabPollTimer = 0;
 let restoringCookies = false;
-const ardiaActiveTabState = { checkedAt: 0, status: null, inflight: null };
+const ardiaActiveTabState = { attemptedAt: 0, checkedAt: 0, status: null, inflight: null };
 const embedPanelPorts = new Set();
 const embedContentPorts = new Set();
 const agentRunPorts = new Set();
@@ -826,11 +826,16 @@ async function resolveArdiaActiveTab() {
 
   const bridgeUrl = (settings.bridgeUrl || DEFAULTS.bridgeUrl).replace(/\/$/, "");
   const now = Date.now();
-  const needsRefresh =
-    ardiaActiveTabState.checkedAt === 0 ||
-    now - ardiaActiveTabState.checkedAt >= ARDIA_ACTIVE_TAB_REFRESH_MS;
-  if (needsRefresh) {
-    ardiaActiveTabState.checkedAt = now;
+  const statusFresh =
+    Boolean(ardiaActiveTabState.status) &&
+    ardiaActiveTabState.checkedAt > 0 &&
+    now - ardiaActiveTabState.checkedAt < ARDIA_ACTIVE_TAB_REFRESH_MS;
+  const canAttempt =
+    !statusFresh &&
+    (ardiaActiveTabState.attemptedAt === 0 ||
+      now - ardiaActiveTabState.attemptedAt >= ARDIA_ACTIVE_TAB_REFRESH_MS);
+  if (canAttempt) {
+    ardiaActiveTabState.attemptedAt = now;
     if (!ardiaActiveTabState.inflight) {
       const run = (async () => {
         const controller = new AbortController();
@@ -854,7 +859,13 @@ async function resolveArdiaActiveTab() {
       let tracked;
       tracked = run
         .then((status) => {
-          if (status) ardiaActiveTabState.status = status;
+          if (status) {
+            ardiaActiveTabState.status = status;
+            ardiaActiveTabState.checkedAt = Date.now();
+          } else {
+            ardiaActiveTabState.status = null;
+            ardiaActiveTabState.checkedAt = 0;
+          }
           return status;
         })
         .finally(() => {
@@ -865,7 +876,11 @@ async function resolveArdiaActiveTab() {
   }
   if (ardiaActiveTabState.inflight) await ardiaActiveTabState.inflight;
 
-  const active = getActiveArdiaTab(ardiaActiveTabState.status);
+  const statusStillFresh =
+    Boolean(ardiaActiveTabState.status) &&
+    ardiaActiveTabState.checkedAt > 0 &&
+    Date.now() - ardiaActiveTabState.checkedAt < ARDIA_ACTIVE_TAB_REFRESH_MS;
+  const active = statusStillFresh ? getActiveArdiaTab(ardiaActiveTabState.status) : null;
   if (!active) return null;
   const tabs = await chrome.tabs.query({});
   return matchActiveArdiaTab(active, tabs);

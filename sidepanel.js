@@ -329,6 +329,8 @@ const state = {
   pendingScreenshots: [],
   capturingScreenshot: false,
   handledCaptureIds: new Set(),
+  activeTabLive: false,
+  activeTabRefreshInFlight: null,
 };
 
 init();
@@ -1316,19 +1318,64 @@ function setStatusDot(kind, title) {
 // Active tab context (single unified control in Native Chat)
 // ---------------------------------------------------------------------------
 
-async function refreshActiveTab() {
-  try {
-    const res = await chrome.runtime.sendMessage({ type: "GET_ACTIVE_TAB" });
-    if (res?.injectable && res.tab) {
-      state.activeTab = res.tab;
-    } else {
-      const local = await chrome.storage.local.get(ACTIVE_TAB_KEY);
-      state.activeTab = local[ACTIVE_TAB_KEY] || null;
+async function refreshActiveTab({ strict = false } = {}) {
+  const run = (async () => {
+    let live = false;
+    try {
+      const res = await chrome.runtime.sendMessage({ type: "GET_ACTIVE_TAB" });
+      if (res?.injectable && res.tab) {
+        state.activeTab = res.tab;
+        state.activeTabLive = true;
+        live = true;
+      } else if (strict) {
+        state.activeTab = null;
+        state.activeTabLive = false;
+      } else {
+        const local = await chrome.storage.local.get(ACTIVE_TAB_KEY).catch(() => ({}));
+        state.activeTab = local?.[ACTIVE_TAB_KEY] || null;
+        state.activeTabLive = false;
+      }
+    } catch {
+      if (strict) {
+        state.activeTab = null;
+        state.activeTabLive = false;
+      } else {
+        const local = await chrome.storage.local.get(ACTIVE_TAB_KEY).catch(() => ({}));
+        state.activeTab = local?.[ACTIVE_TAB_KEY] || null;
+        state.activeTabLive = false;
+      }
     }
-  } catch {
+    renderTabContext();
+    return live;
+  })();
+  const tracked = run.finally(() => {
+    if (state.activeTabRefreshInFlight === tracked) state.activeTabRefreshInFlight = null;
+  });
+  state.activeTabRefreshInFlight = tracked;
+  return tracked;
+}
+
+/**
+ * Resolve a live active tab for the send path (never the paint-only cache).
+ * Awaits the in-flight startup refresh; otherwise performs a strict refresh.
+ * On failure clears the tab context so the turn is sent without stale tab data.
+ */
+async function resolveLiveTabForSend() {
+  const inflight = state.activeTabRefreshInFlight;
+  if (inflight) {
+    const ok = await inflight.catch(() => false);
+    if (ok && state.activeTabLive && state.activeTab) return state.activeTab;
     state.activeTab = null;
+    state.activeTabLive = false;
+    renderTabContext();
+    return null;
   }
+  const ok = await refreshActiveTab({ strict: true }).catch(() => false);
+  if (ok && state.activeTabLive && state.activeTab) return state.activeTab;
+  state.activeTab = null;
+  state.activeTabLive = false;
   renderTabContext();
+  return null;
 }
 
 function triggerTabPagePulse() {
@@ -3862,7 +3909,20 @@ async function executeAgentPromptTurn({
     agentId === "ollama" ||
     agentId === "llamacpp";
 
-  const resolvedAttachTab = attachTab === undefined ? state.attachTab : Boolean(attachTab);
+  let resolvedAttachTab = attachTab === undefined ? state.attachTab : Boolean(attachTab);
+  if (resolvedAttachTab) {
+    // Never send a cached paint-only tab or a stale page snapshot: wait for a
+    // live tab from the background service worker, or send without tab context.
+    const liveTab = await resolveLiveTabForSend();
+    if (liveTab) {
+      state.activeTab = liveTab;
+      state.activeTabLive = true;
+    } else {
+      state.activeTab = null;
+      state.activeTabLive = false;
+      resolvedAttachTab = false;
+    }
+  }
   const pageContextAllowed = Boolean(state.settings.includePageContext);
 
   const effectivePrompt = rawPrompt || "Describe and analyze the attached screenshot.";
@@ -4141,6 +4201,7 @@ async function executeAgentPromptTurn({
         profile: activeProfile,
         ollamaNumCtx: state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx,
         reasoning: turnReasoning,
+        fresh: !activeSessionId,
         history:
           agentId === "ollama" || agentId === "llamacpp"
             ? boundTurnHistory(
