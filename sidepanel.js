@@ -69,6 +69,11 @@ import {
   PENDING_SCREENSHOT_KEY,
   sanitizeScreenshotAttachment,
 } from "./lib/screenshot.js";
+import {
+  activityFromPrompt,
+  activityFromStatus,
+  sanitizeTakeoverActivity,
+} from "./lib/takeover-activity.js";
 
 const PROBE_TIMEOUT_MS = 2500;
 const PROBE_RETRY_MS = 15000;
@@ -324,6 +329,7 @@ const state = {
   runStartBrowseTabs: null,
   runFocusedTabs: new Set(),
   runFocusingTabs: new Set(),
+  lastAgentActivity: "",
   toastTimer: 0,
   toolbarCollapsed: false,
   pendingScreenshots: [],
@@ -515,6 +521,7 @@ async function init() {
         chrome.runtime.sendMessage({ type: "AGENT_RUN_STATE", active: true }).catch(() => {});
       } else if (!state.streaming) {
         disconnectAgentRunPort();
+        state.lastAgentActivity = "";
         chrome.runtime.sendMessage({ type: "AGENT_RUN_STATE", active: false }).catch(() => {});
       }
     },
@@ -2567,7 +2574,16 @@ async function refreshBrowseStatus({ finalCheck = false } = {}) {
     state.browseStatus = res.browse;
     if (Object.prototype.hasOwnProperty.call(res, "ardia")) {
       state.ardiaBridgeStale = false;
-      state.ardiaStatus = res.ardia || null;
+      // The fast poll can return a transient null on the one tick after the
+      // bridge's 10s status cache expires (before its fresh snapshot lands).
+      // Keep the last known status so the Ardia chip doesn't flash yellow
+      // green/yellow every 10 seconds; a genuine failure is a non-null status
+      // object (unreachable, cli-control-off, error) and still replaces it.
+      if (res.ardia && typeof res.ardia === "object") {
+        state.ardiaStatus = res.ardia;
+      } else if (!state.ardiaStatus) {
+        state.ardiaStatus = null;
+      }
     } else if (state.bridgeOnline) {
       state.ardiaBridgeStale = true;
     }
@@ -3805,6 +3821,7 @@ async function requestToolConfirmation({ tool, args, tabId }) {
     origin: resolved?.origin || view.origin || "",
     fingerprint: resolved?.fingerprint || null,
   };
+  setAgentActivity("is waiting for your approval…");
 
   return new Promise((resolve) => {
     state.pendingToolConfirm = { resolve, confirmation };
@@ -4025,11 +4042,18 @@ async function executeAgentPromptTurn({
   // L4: one bounded, throttled accumulator per streamed answer.
   const stream = createAssistantStreamController({ target: assistantMsg, render: renderMessages });
   setStreaming(true);
+  setAgentActivity(activityFromPrompt(displayPrompt ?? rawPrompt));
   renderMessages();
   saveLastSession();
 
   let aborted = false;
   let failure = "";
+  let announcedStreamingActivity = false;
+  const noteStreamingActivity = () => {
+    if (announcedStreamingActivity) return;
+    announcedStreamingActivity = true;
+    setAgentActivity("is writing a response…");
+  };
 
   let externalAbortHandler = null;
   const attachExternalAbort = (controller) => {
@@ -4121,10 +4145,12 @@ async function executeAgentPromptTurn({
         signal: state.abortController.signal,
         onDelta: (text) => {
           assistantMsg.status = "";
+          noteStreamingActivity();
           stream.append(text);
         },
         onStatus: (text) => {
           assistantMsg.status = text;
+          setAgentActivity(activityFromStatus(text));
           renderMessages();
         },
         onConfirmTool: requestToolConfirmation,
@@ -4172,10 +4198,12 @@ async function executeAgentPromptTurn({
         signal: state.abortController.signal,
         onDelta: (text) => {
           assistantMsg.status = "";
+          noteStreamingActivity();
           stream.append(text);
         },
         onStatus: (text) => {
           assistantMsg.status = text;
+          setAgentActivity(activityFromStatus(text));
           renderMessages();
         },
         onConfirmTool: requestToolConfirmation,
@@ -4299,9 +4327,11 @@ async function executeAgentPromptTurn({
 
         if (eventName === "delta" && payload.text) {
           assistantMsg.status = "";
+          noteStreamingActivity();
           stream.append(payload.text);
         } else if (eventName === "status" && payload.text) {
           assistantMsg.status = payload.text;
+          setAgentActivity(activityFromStatus(payload.text));
           renderMessages();
         } else if (eventName === "done") {
           if (payload.sessionId) setActiveSessionId(payload.sessionId, agentId, activeProfile);
@@ -4500,6 +4530,15 @@ function connectAgentRunPort() {
   }
 }
 
+function setAgentActivity(activity) {
+  const next = sanitizeTakeoverActivity(activity);
+  if (!next || next === state.lastAgentActivity) return;
+  state.lastAgentActivity = next;
+  chrome.runtime
+    .sendMessage({ type: "AGENT_ACTIVITY", activity: next })
+    .catch(() => {});
+}
+
 function disconnectAgentRunPort() {
   const port = state.agentRunPort;
   state.agentRunPort = null;
@@ -4536,6 +4575,7 @@ function setStreaming(streaming) {
     connectAgentRunPort();
   } else {
     disconnectAgentRunPort();
+    state.lastAgentActivity = "";
   }
   notifyRunState(keepRunLease);
 

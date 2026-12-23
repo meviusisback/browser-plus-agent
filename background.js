@@ -46,6 +46,12 @@ import {
   sanitizeScreenshotAttachment,
 } from "./lib/screenshot.js";
 import { runScreenshotOverlay } from "./lib/screenshot-overlay.js";
+import { runTakeoverOverlay } from "./lib/takeover-overlay.js";
+import {
+  DEFAULT_TAKEOVER_ACTIVITY,
+  activityForBackgroundTool,
+  sanitizeTakeoverActivity,
+} from "./lib/takeover-activity.js";
 
 /** Schemes that are browser internals and never useful as context. */
 const INTERNAL_URL = /^(chrome|edge|about|brave|opera|vivaldi|devtools|chrome-extension|moz-extension|view-source):/i;
@@ -55,6 +61,10 @@ const BLANK_TAB_URL = /^(about:blank|(chrome|edge|brave|opera|vivaldi):\/\/(newt
 
 /** Session storage key so active agent-run state survives MV3 service-worker restarts. */
 const AGENT_RUN_KEY = "browsePlusAgentRun";
+/** Session storage key for tabs currently showing the Browser Plus takeover highlight. */
+const TAKEOVER_TABS_KEY = "browsePlusTakeoverTabs";
+/** Self-expiry window for the on-page highlight; refreshed by the 20 s run heartbeat. */
+const TAKEOVER_OVERLAY_TTL_MS = 45_000;
 const UPGRADED_COOKIES_KEY = "upgradedT3Cookies";
 const COOKIE_RESTORE_ALARM = "restoreT3CookiesFallback";
 const HISTORY_PURGE_ALARM = "purgeExpiredChatHistory";
@@ -995,8 +1005,150 @@ let agentRunLoaded = false;
 /** Background tab IDs created during an active agent run (tabId -> createdAt). */
 const pendingAgentTabs = new Map();
 
+// Browser Plus takeover highlight (glowing frame + "Browser plus <activity>" chip).
+const takeoverTabIds = new Set();
+let takeoverTabsLoaded = false;
+let takeoverGeneration = 0;
+let takeoverActivity = DEFAULT_TAKEOVER_ACTIVITY;
+
+function takeoverOverlayArgs(action) {
+  if (action === "hide") return { action: "hide" };
+  return {
+    action: "show",
+    brand: "Browser plus",
+    activity: takeoverActivity || DEFAULT_TAKEOVER_ACTIVITY,
+    iconUrl: chrome.runtime.getURL("icons/icon48.png"),
+    ttlMs: TAKEOVER_OVERLAY_TTL_MS,
+  };
+}
+
+async function loadTakeoverTabs() {
+  if (takeoverTabsLoaded) return;
+  takeoverTabsLoaded = true;
+  try {
+    const stored = await sessionStorageArea.get(TAKEOVER_TABS_KEY);
+    const ids = stored?.[TAKEOVER_TABS_KEY];
+    if (Array.isArray(ids)) {
+      for (const id of ids) {
+        if (Number.isInteger(id) && id > 0) takeoverTabIds.add(id);
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function persistTakeoverTabs() {
+  await sessionStorageArea
+    .set({ [TAKEOVER_TABS_KEY]: Array.from(takeoverTabIds) })
+    .catch(() => {});
+}
+
+async function executeTakeoverOverlay(tabId, action) {
+  if (typeof tabId !== "number" || tabId <= 0) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: runTakeoverOverlay,
+      args: [takeoverOverlayArgs(action)],
+    });
+    return true;
+  } catch {
+    // No host permission yet, restricted page, or tab already gone: best effort.
+    return false;
+  }
+}
+
+async function showTakeoverOverlay(tab) {
+  await loadTakeoverTabs();
+  if (!tab || typeof tab.id !== "number" || !isInjectable(tab)) return false;
+  if (!(await isAgentRunActive())) return false;
+
+  const generation = takeoverGeneration;
+  const wasTracked = takeoverTabIds.has(tab.id);
+  takeoverTabIds.add(tab.id);
+  if (!wasTracked) await persistTakeoverTabs();
+
+  const ok = await executeTakeoverOverlay(tab.id, "show");
+  if (generation !== takeoverGeneration || !(await isAgentRunActive())) {
+    takeoverTabIds.delete(tab.id);
+    await persistTakeoverTabs();
+    await executeTakeoverOverlay(tab.id, "hide");
+    return false;
+  }
+  return ok;
+}
+
+async function hideTakeoverOverlay(tabId) {
+  await loadTakeoverTabs();
+  const had = takeoverTabIds.delete(tabId);
+  if (had) await persistTakeoverTabs();
+  await executeTakeoverOverlay(tabId, "hide");
+}
+
+async function clearTakeoverOverlays() {
+  await loadTakeoverTabs();
+  takeoverGeneration += 1;
+  const ids = Array.from(takeoverTabIds);
+  takeoverTabIds.clear();
+  await persistTakeoverTabs();
+  await Promise.all(ids.map((id) => executeTakeoverOverlay(id, "hide")));
+}
+
+async function refreshTakeoverOverlays() {
+  await loadTakeoverTabs();
+  if (takeoverTabIds.size === 0) return;
+  if (!(await isAgentRunActive())) {
+    await clearTakeoverOverlays();
+    return;
+  }
+  const ids = Array.from(takeoverTabIds);
+  for (const id of ids) {
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    if (!tab) {
+      takeoverTabIds.delete(id);
+      continue;
+    }
+    if (isInjectable(tab)) {
+      await executeTakeoverOverlay(id, "show");
+    }
+  }
+  await persistTakeoverTabs();
+}
+
+async function refreshTakeoverOverlayForTab(tab) {
+  await loadTakeoverTabs();
+  if (!tab || typeof tab.id !== "number" || !takeoverTabIds.has(tab.id)) return;
+  if (!isInjectable(tab)) {
+    await executeTakeoverOverlay(tab.id, "hide");
+    return;
+  }
+  if (!(await isAgentRunActive())) {
+    await hideTakeoverOverlay(tab.id);
+    return;
+  }
+  await executeTakeoverOverlay(tab.id, "show");
+}
+
+async function setTakeoverActivity(rawActivity) {
+  const next = sanitizeTakeoverActivity(rawActivity) || DEFAULT_TAKEOVER_ACTIVITY;
+  if (next === takeoverActivity) return;
+  takeoverActivity = next;
+  await refreshTakeoverOverlays();
+}
+
 async function setAgentRunState(active) {
+  if (!agentRunLoaded) {
+    try {
+      const stored = await sessionStorageArea.get(AGENT_RUN_KEY);
+      if (stored?.[AGENT_RUN_KEY]) agentRunState = stored[AGENT_RUN_KEY];
+    } catch {
+      /* ignore */
+    }
+    agentRunLoaded = true;
+  }
   const now = Date.now();
+  const wasActive = Boolean(agentRunState.active) && now <= (agentRunState.until || 0);
   agentRunState = {
     active: Boolean(active),
     until: active ? now + 35_000 : 0,
@@ -1004,6 +1156,11 @@ async function setAgentRunState(active) {
   agentRunLoaded = true;
   if (!active) {
     pendingAgentTabs.clear();
+    takeoverActivity = DEFAULT_TAKEOVER_ACTIVITY;
+    clearTakeoverOverlays().catch(() => {});
+  } else {
+    if (!wasActive) takeoverActivity = DEFAULT_TAKEOVER_ACTIVITY;
+    refreshTakeoverOverlays().catch(() => {});
   }
   await sessionStorageArea.set({ [AGENT_RUN_KEY]: agentRunState }).catch(() => {});
 }
@@ -1043,6 +1200,10 @@ async function focusNewAgentTab(tab, { retry = true } = {}) {
   } catch {
     /* tab may still be initializing or closed */
   }
+  const initialUrl = tab.pendingUrl || tab.url || "";
+  if (!shouldIgnoreAgentTabUrl(initialUrl)) {
+    showTakeoverOverlay(tab).catch(() => {});
+  }
   if (retry) {
     // Some extensions (e.g. Browse MCP) attach debugger / group / navigate right after
     // tabs.create(), which can race with or revert an immediate activation.
@@ -1057,6 +1218,7 @@ async function focusNewAgentTab(tab, { retry = true } = {}) {
           if (typeof current.windowId === "number") {
             await chrome.windows.update(current.windowId, { focused: true }).catch(() => {});
           }
+          showTakeoverOverlay(current).catch(() => {});
         } catch {
           /* tab closed */
         }
@@ -1097,7 +1259,13 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       });
     } else if (tab.active && targetUrl && !BLANK_TAB_URL.test(targetUrl)) {
       pendingAgentTabs.delete(tabId);
+      showTakeoverOverlay(tab).catch(() => {});
     }
+  }
+
+  // Re-apply the takeover highlight after navigation / reload while the run is active.
+  if (changeInfo.url || changeInfo.status === "complete") {
+    refreshTakeoverOverlayForTab(tab).catch(() => {});
   }
 
   if (!tab.active) return;
@@ -1108,6 +1276,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   pendingAgentTabs.delete(tabId);
+  hideTakeoverOverlay(tabId).catch(() => {});
 });
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
@@ -1219,6 +1388,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === "AGENT_RUN_STATE") {
     setAgentRunState(Boolean(message.active))
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
+  if (message?.type === "AGENT_ACTIVITY") {
+    setTakeoverActivity(message.activity)
       .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
@@ -1547,6 +1723,7 @@ async function focusTab(tabId, url) {
   if (typeof tab.windowId === "number") {
     await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
   }
+  showTakeoverOverlay(tab).catch(() => {});
   setTimeout(async () => {
     try {
       const current = await chrome.tabs.get(tab.id);
@@ -1555,6 +1732,7 @@ async function focusTab(tabId, url) {
       if (typeof current.windowId === "number") {
         await chrome.windows.update(current.windowId, { focused: true }).catch(() => {});
       }
+      showTakeoverOverlay(current).catch(() => {});
     } catch {
       /* tab closed */
     }
@@ -1680,6 +1858,7 @@ async function executeBrowserTool(toolName, args, requestedTabId, confirmation =
     if (!/^https?:\/\//i.test(rawUrl)) {
       return { ok: false, error: "Only http:// or https:// URLs are allowed." };
     }
+    setTakeoverActivity(activityForBackgroundTool(toolName, args)).catch(() => {});
     let targetTab = null;
     if (args.newTab) {
       targetTab = await chrome.tabs.create({ url: rawUrl, active: true });
@@ -1702,6 +1881,7 @@ async function executeBrowserTool(toolName, args, requestedTabId, confirmation =
     }
     await waitForTabLoad(targetTab.id, 8000);
     const updated = await chrome.tabs.get(targetTab.id).catch(() => targetTab);
+    showTakeoverOverlay(updated || targetTab).catch(() => {});
     return {
       ok: true,
       tabId: targetTab.id,
@@ -1726,10 +1906,14 @@ async function executeBrowserTool(toolName, args, requestedTabId, confirmation =
   }
 
   if (toolName === "click_element" || toolName === "fill_field") {
+    setTakeoverActivity(activityForBackgroundTool(toolName, args)).catch(() => {});
+    showTakeoverOverlay(tab).catch(() => {});
     return runBoundElementAction({ toolName, tabId: tab.id, args, fingerprint: approvedFingerprint });
   }
 
   if (toolName === "scroll_page") {
+    setTakeoverActivity(activityForBackgroundTool(toolName, args)).catch(() => {});
+    showTakeoverOverlay(tab).catch(() => {});
     const direction = String(args.direction || "down").toLowerCase();
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },

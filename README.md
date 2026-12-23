@@ -85,6 +85,7 @@ restarts and reaches both the Native Chat UI and the Embedded Web UI iframe.
 - **Browse Health Check & 3-Step Setup**: Settings checks `browse` CLI, local relay, browser extension pairing, and linked MCP agents, with copyable commands and 1-click MCP setup.
 - **Native Ardia CLI provider (inside Ardia only)**: all Ardia UI/options are hidden in Chrome/Chromium/Vivaldi and a stored `ardia` preference is coerced to OpenCode Browse there. Inside Ardia, detection uses a host-side nonce proof persisted in Ardia's Chromium profile storage (`POST /api/ardia/browser-context`, works with CLI control off) plus a per-profile confirmation marker (`__bpaArdiaBrowserConfirmed`) for offline/old-bridge refreshes; there is no tab-overlap fallback in production. The bridge detects `ardia` on PATH / `~/.local/bin` / XDG locations, caches its status so 1-4s polls never spawn the CLI each time, maps `ardia tabs --flat --json` into the panel's tab model, and can focus an Ardia tab with `ardia tabs activate --json <tab-id>`. Auto is the default provider (inside Ardia with a ready Ardia CLI, else OpenCode Browse); an explicit Ardia CLI choice inside Ardia stays effective even when not ready, so it hides the Side Panel **Browse** chip and sends the Ardia instruction for CLI agents. The Side Panel **Browse** chip is hidden when Ardia CLI is effective and visible when OpenCode Browse is effective. Side Panel and Settings offer provider choice, refresh, setup guidance, copyable snippets/commands, and Ardia tabs controls inside Ardia. It needs no MCP client or per-agent MCP config.
 - **Automatic tab sync**: title and URL update on tab switch, URL change, title change, and window focus, with a toggleable **Auto-sync** switch and per-message tab attachment. Inside Ardia, where each tab is its own Chromium window and tab-switch events are not emitted, the active tab is resolved through the bridge's Ardia CLI status and polled while the Side Panel is open; the active-tab poll refreshes Ardia status at most once every 10 seconds instead of forcing `ardia tabs --flat --json` on every 1 s tick.
+- **Takeover highlight & working chip**: when Browser Plus focuses or drives a tab during an agent run, that page gets a glowing blue frame with a top-center chip that says what it is doing — initially the current request (`is working on “…”`), then live progress from the agent (`is thinking…`, `is opening example.com…`, `is clicking on the page…`, `is waiting for your approval…`, `is writing a response…`) (on pages the extension has host/activeTab access to). The highlight refreshes across navigations and long runs, never blocks clicks, and disappears when the run ends or is stopped.
 - **Fast read-only web lookup for Direct API backends**: enable **web_search + fetch_url** in Settings to give OpenAI/Anthropic/Gemini/Ollama/llama.cpp models two zero-confirmation tools (search via DuckDuckGo, Brave, Tavily, or self-hosted SearXNG; readable `https://` page fetch with SSRF guards). Detected lookup questions route to an optional **Fast lookup model** with reasoning off, fewer tool steps, and no page-snapshot extraction delay, then print a concise answer with source links.
 - **Safe prompt updates (Web UI mode)**: replaces only the leading `[Active Tab: ...]` tag without touching your draft; supports React `<textarea>` and `[contenteditable]` / Lexical / ProseMirror composers.
 - **T3 Code iframe support**: dynamically allows framing only the configured T3 Code origin inside this extension's Side Panel (scoped via `initiatorDomains`), temporarily adjusts only `t3_session*` cookies while the embedded panel is open (restoring original attributes on close/switch), dynamically scopes `content.js` to the extension iframe, and clicks `or start without a project` automatically.
@@ -474,9 +475,11 @@ ardia skills install
 ### 3. Use the CLI
 
 ```bash
-ardia browse here                 # pick the user's active tab and list interactive refs
-ardia browse read https://example.com
-ardia browse snapshot
+ardia browse here                 # bind to the user's active tab first (no new tab)
+ardia browse snapshot            # act/read the bound tab
+# For the active tab, never use `ardia browse open`, `withTab(url)`/`openTab(url)`,
+# or `ardia browse read <url>`: those open a new background tab.
+ardia browse read https://example.com   # only for extra URLs the user asked to read
 ardia tabs --flat --json          # list Ardia tabs as JSON
 ardia tabs activate --json <tab-id>
 ```
@@ -582,6 +585,8 @@ attached to a GitHub release. `dist/` and `*.zip` are git-ignored.
 │   ├── config.js            Shared defaults and URL/tag helpers
 │   ├── latency.js           Bounded history/context and reasoning-effort helpers
 │   ├── direct-llm.js        Direct API / Ollama / llama.cpp clients
+│   ├── takeover-overlay.js  On-page glowing highlight + dynamic activity chip
+│   ├── takeover-activity.js  Plain-English activity text for the takeover chip
 │   └── markdown.js          Dependency-free Markdown renderer and sanitizer
 ├── bridge/server.mjs        Local multi-agent discovery and streaming bridge
 ├── styles/
@@ -610,7 +615,7 @@ attached to a GitHub release. `dist/` and `*.zip` are git-ignored.
 | `storage` | Store preferences (`chrome.storage.sync`), trusted-context-only secrets/profile (`chrome.storage.local` with `TRUSTED_CONTEXTS` access level), and ephemeral chat/run state (`chrome.storage.session`). |
 | `alarms` | Fallback timer to restore T3 embed session cookies and periodically purge expired 24-hour chat history. |
 | `cookies` | Temporarily set `SameSite=None; Secure` on `t3_session*` cookies for **loopback** T3 origins (remote HTTPS origins require explicitly enabling **Allow temporary cross-site session cookie for remote Embedded Web UI** in Settings) **only while Embedded Web UI mode is visible**, restoring original cookie attributes automatically when the panel is hidden, closed, or switched to Native mode. |
-| `scripting` | Dynamically register `content.js` in Embedded mode, extract opt-in **Live Page Snapshots** (`+Page`), describe confirmation targets, and execute user-confirmed Direct API / Ollama browser tools (`click_element`, `fill_field`, `scroll_page`). |
+| `scripting` | Dynamically register `content.js` in Embedded mode, extract opt-in **Live Page Snapshot**s (`+Page`), describe confirmation targets, execute user-confirmed Direct API / Ollama browser tools (`click_element`, `fill_field`, `scroll_page`), and draw the non-interactive takeover highlight on controlled tabs the extension already has access to. |
 | `declarativeNetRequestWithHostAccess` | Install a **session-scoped** (`updateSessionRules`, never persisted across restarts) rule to remove frame-blocking headers **only** for subframes initiated by this extension (`initiatorDomains: [extensionId]`) targeting the configured T3 origin while Embedded mode is active. No headers are altered browser-wide and `Origin` headers are never stripped. |
 | `host_permissions` (loopback, `app.t3.codes`, OpenAI / Anthropic / Gemini / Brave Search / Tavily / DuckDuckGo HTTP endpoints) & `optional_host_permissions` (`http://*/*`, `https://*/*`) | Reach default local backends, Direct LLM APIs, and search endpoints out of the box, and request per-origin permission via `chrome.permissions.request` when you configure custom endpoints or opt into page context / browser tools on a site. Enabling Direct API web lookup in Settings asks once for `https://*/*` so `fetch_url` can read public pages (localhost, private-network and internal hosts are always refused; requests use `credentials: "omit"`). |
 
