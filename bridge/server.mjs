@@ -373,6 +373,10 @@ const OPENCODE_BRIDGE_PASSWORD = crypto.randomBytes(24).toString("hex");
 /** Stale-while-revalidate discovery cache: a stale read answers instantly and refreshes behind the UI. */
 const MIN_FORCE_DISCOVER_INTERVAL_MS = 2000;
 const DISCOVER_TTL_MS = 5 * 60 * 1000;
+/** `agy` model/agent listing fetches the remote catalog and can take 2-5s cold. */
+const AGY_DISCOVERY_TIMEOUT_MS = 8000;
+/** Progress rows like `Fetching...` / `Fetching models…`, but not IDs like `Fetching-models`. */
+const AGY_PROGRESS_LINE_RE = /^fetching\b.*(?:\.\.\.|…)$/i;
 
 /** Fast HTTP-only Browse discoverer: a side-panel poll must never spawn `browse status --json`. */
 const browseDiscoverer = createFastBrowseDiscoverer({
@@ -956,15 +960,26 @@ function discoverCodexModels() {
   return Array.from(new Set([...found, "gpt-5.3-codex", "gpt-5.2", "o3"]));
 }
 
+/**
+ * Normalize `agy` table output for discovery: strip ANSI escapes, split on
+ * LF/CR/CRLF (progress updates often rewrite via `\r`), trim, and drop
+ * progress rows.
+ */
+function agyOutputLines(stdout) {
+  return stripAnsi(stdout)
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !AGY_PROGRESS_LINE_RE.test(line));
+}
+
 async function discoverAgyModels() {
   const bin = findBinary(["agy"]);
   if (!bin) return [];
-  const res = await execAsync(bin, ["models"], { timeout: 2500 });
+  const res = await execAsync(bin, ["models"], { timeout: AGY_DISCOVERY_TIMEOUT_MS });
   if (!res.ok) return [];
-  return res.stdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !/^error:/i.test(l) && !/^NAME\b/i.test(l) && !/^[-=]+$/.test(l))
+  return agyOutputLines(res.stdout)
+    .filter((l) => !/^error:/i.test(l) && !/^NAME\b/i.test(l) && !/^[-=]+$/.test(l))
     .map((l) => l.split(/\s+/)[0])
     .filter(Boolean);
 }
@@ -1109,13 +1124,12 @@ async function discoverClaudeAgents() {
 async function discoverAgyAgents() {
   const bin = findBinary(["agy"]);
   if (!bin) return [];
-  const res = await execAsync(bin, ["agent"], { timeout: 3500 });
+  const res = await execAsync(bin, ["agent"], { timeout: AGY_DISCOVERY_TIMEOUT_MS });
   if (!res.ok) return [];
   const seen = new Set();
   const agents = [];
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || /^error:/i.test(line) || /^NAME\b/i.test(line) || /^[-=]+$/.test(line)) continue;
+  for (const line of agyOutputLines(res.stdout)) {
+    if (/^error:/i.test(line) || /^NAME\b/i.test(line) || /^[-=]+$/.test(line)) continue;
     const id = line.split(/\s+/)[0];
     if (!id || seen.has(id)) continue;
     seen.add(id);

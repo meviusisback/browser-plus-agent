@@ -204,6 +204,31 @@ for (const arg of process.argv.slice(2)) {
 process.stdout.write(JSON.stringify({ setup: { installed: true, version: "1.2.3", executable: process.argv[1] } }) + "\\n");
 `;
 
+/**
+ * Stub `agy`: slower than the old 2.5s/3.5s discovery timeouts, with ANSI + `\r`
+ * progress output so filtering and timeout handling are exercised end to end.
+ */
+const FAKE_AGY = `#!/usr/bin/env node
+const mode = process.argv[2];
+if (mode === "models") {
+  setTimeout(() => {
+    process.stdout.write(
+      "\\x1b[2KFetching...\\rFetching models...\\nNAME CREDITS\\n----\\nFetching-models 10\\nmodel-alpha 100\\n",
+    );
+    process.exit(0);
+  }, 2600);
+} else if (mode === "agent") {
+  setTimeout(() => {
+    process.stdout.write(
+      "\\x1b[2KFetching...\\rFetching agents...\\nNAME DESCRIPTION\\n----\\nagent-alpha Helper agent\\n",
+    );
+    process.exit(0);
+  }, 3600);
+} else {
+  process.exit(1);
+}
+`;
+
 function writeBin(name, source) {
   const file = path.join(binDir, name);
   writeFileSync(file, source, { mode: 0o755 });
@@ -297,6 +322,7 @@ before(async () => {
   writeBin("claude", FAKE_CLAUDE);
   writeBin("browse", FAKE_BROWSE);
   writeBin("ardia", FAKE_ARDIA);
+  writeBin("agy", FAKE_AGY);
 
   PORT = await freePort();
   TOKEN = "t".repeat(64);
@@ -365,6 +391,19 @@ describe("bridge runtime env", () => {
     assert.equal(last.PYTHONUNBUFFERED, "1");
     assert.equal(last.NO_COLOR, "1");
     assert.equal(last.hasToken, false, "bridge bearer token must never reach a child process");
+  });
+});
+
+describe("agy discovery", () => {
+  it("survives cold-start latency and strips fetching progress rows from models and profiles", async () => {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/discover`, { headers: authHeaders() });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const agy = (body.agents || []).find((agent) => agent.id === "agy");
+    assert.ok(agy, "agy agent should be discovered");
+    assert.equal(agy.installed, true);
+    assert.deepEqual(agy.models, ["Fetching-models", "model-alpha"]);
+    assert.deepEqual(agy.profiles, [{ id: "agent-alpha", label: "agent-alpha" }]);
   });
 });
 
