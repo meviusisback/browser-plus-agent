@@ -1730,7 +1730,9 @@ function warmupActiveAgent({ eager = false, fresh = false } = {}) {
   const model = agentId ? getAgentModel(agentId) : "";
   const profile = agentId ? getAgentProfile(agentId) : "";
   const level = state.settings.reasoningEffort || "";
-  const reasoning = agentId && getAgentReasoningLevels(agentId).includes(level) ? level : "";
+  const reasoning = agentId
+    ? resolveReasoningEffort(agentId, level, { levels: getAgentReasoningLevels(agentId) })
+    : "";
   const ollamaNumCtx = state.settings.ollamaNumCtx || DEFAULTS.ollamaNumCtx;
 
   // Collapse the eager call and the post-discovery call into one request.
@@ -2381,10 +2383,9 @@ function renderModelMenu({ animateEffort = null } = {}) {
   const currentModel = getAgentModel(agentId);
   const levels = getAgentReasoningLevels(agentId);
 
-  let effort = state.settings.reasoningEffort || "";
-  if (!levels.includes(effort)) {
-    effort = "";
-  }
+  // Show the level that will actually be sent: the default (minimal) falls back
+  // to the agent's lightest allowed level when the agent has no minimal level.
+  const effort = resolveReasoningEffort(agentId, state.settings.reasoningEffort || "", { levels });
 
   const shortModel = formatModelShort(currentModel);
   const effortSuffix = EFFORT_PILL_SUFFIX[effort] || "";
