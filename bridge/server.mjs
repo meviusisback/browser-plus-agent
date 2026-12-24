@@ -959,12 +959,20 @@ function discoverCodexModels() {
 async function discoverAgyModels() {
   const bin = findBinary(["agy"]);
   if (!bin) return [];
-  const res = await execAsync(bin, ["models"], { timeout: 2500 });
+  // `agy models` fetches the remote catalog and can take 2-5s on a cold start.
+  const res = await execAsync(bin, ["models"], { timeout: 8000 });
   if (!res.ok) return [];
   return res.stdout
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => l && !/^error:/i.test(l) && !/^NAME\b/i.test(l) && !/^[-=]+$/.test(l))
+    .filter(
+      (l) =>
+        l &&
+        !/^error:/i.test(l) &&
+        !/^fetching\b/i.test(l) &&
+        !/^NAME\b/i.test(l) &&
+        !/^[-=]+$/.test(l),
+    )
     .map((l) => l.split(/\s+/)[0])
     .filter(Boolean);
 }
@@ -1115,7 +1123,15 @@ async function discoverAgyAgents() {
   const agents = [];
   for (const rawLine of res.stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
-    if (!line || /^error:/i.test(line) || /^NAME\b/i.test(line) || /^[-=]+$/.test(line)) continue;
+    if (
+      !line ||
+      /^error:/i.test(line) ||
+      /^fetching\b/i.test(line) ||
+      /^NAME\b/i.test(line) ||
+      /^[-=]+$/.test(line)
+    ) {
+      continue;
+    }
     const id = line.split(/\s+/)[0];
     if (!id || seen.has(id)) continue;
     seen.add(id);
