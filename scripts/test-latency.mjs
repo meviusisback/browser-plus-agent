@@ -151,11 +151,21 @@ describe("reasoning effort defaults and fast path", () => {
   const levels = (agentId) =>
     AGENT_CATALOG.find((agent) => agent.id === agentId)?.reasoningLevels || [];
 
-  it("defaults shared settings to low and keeps Auto explicit", () => {
-    assert.equal(DEFAULTS.reasoningEffort, "low");
-    assert.equal(DEFAULT_REASONING_EFFORT, "low");
+  it("defaults shared settings to minimal and keeps Auto explicit", () => {
+    assert.equal(DEFAULTS.reasoningEffort, "minimal");
+    assert.equal(DEFAULT_REASONING_EFFORT, "minimal");
+    // Pi/OMP support minimal natively.
+    assert.equal(
+      resolveReasoningEffort("pi", DEFAULTS.reasoningEffort, { levels: levels("pi") }),
+      "minimal",
+    );
+    // Agents without minimal fall back to their lowest allowed level.
     assert.equal(
       resolveReasoningEffort("claude", DEFAULTS.reasoningEffort, { levels: levels("claude") }),
+      "low",
+    );
+    assert.equal(
+      resolveReasoningEffort("opencode", DEFAULTS.reasoningEffort, { levels: levels("opencode") }),
       "low",
     );
     // Explicit Auto ("") remains the agent's own default.
@@ -165,9 +175,14 @@ describe("reasoning effort defaults and fast path", () => {
   it("respects each agent's allowed levels for explicit and default values", () => {
     assert.equal(resolveReasoningEffort("claude", "high", { levels: levels("claude") }), "high");
     assert.equal(resolveReasoningEffort("claude", "xhigh", { levels: levels("claude") }), "");
+    assert.equal(resolveReasoningEffort("pi", "minimal", { levels: levels("pi") }), "minimal");
     assert.equal(
       resolveReasoningEffort("claude", "", { levels: levels("claude"), applyDefault: true }),
       "low",
+    );
+    assert.equal(
+      resolveReasoningEffort("pi", "", { levels: levels("pi"), applyDefault: true }),
+      "minimal",
     );
     assert.equal(
       resolveReasoningEffort("openai-api", "", { levels: levels("openai-api"), applyDefault: true }),
@@ -215,7 +230,7 @@ describe("reasoning effort defaults and fast path", () => {
     assert.match(readSource("options.html"), /id="reasoningEffort"/);
   });
 
-  it("Options saves the selected default effort and repairs invalid values to low", async () => {
+  it("Options saves the selected default effort and repairs invalid values to minimal", async () => {
     const runSave = async (selected) => {
       const syncWrites = [];
       const ui = {
@@ -342,7 +357,7 @@ describe("bounded per-turn history and context", () => {
     assert.ok(bounded.at(-1).content.startsWith("turn-7 "));
   });
 
-  it("Direct API requests bound history and default omitted effort to low", async () => {
+  it("Direct API requests bound history and default omitted effort to the lightest allowed level", async () => {
     const realFetch = globalThis.fetch;
     const requests = [];
     try {
@@ -389,7 +404,7 @@ describe("bounded per-turn history and context", () => {
 
       assert.equal(requests.length, 1);
       const body = requests[0].body;
-      assert.equal(body.reasoning_effort, "low", "omitted effort defaults to low on supporting models");
+      assert.equal(body.reasoning_effort, "low", "omitted effort defaults to the lightest allowed level (openai-api has no minimal)");
       assert.ok(body.messages.length <= 1 + TURN_CONTEXT_LIMITS.maxHistoryMessages + 1);
       const replayed = body.messages.slice(1, -1);
       assert.ok(replayed.length > 0 && replayed.length <= TURN_CONTEXT_LIMITS.maxHistoryMessages);
